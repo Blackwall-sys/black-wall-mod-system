@@ -26,12 +26,30 @@ pub(crate) unsafe extern "C" fn tramp_autocontinue(_c: *mut c_void, _f: *mut c_v
 /// `BwmsAutoContinueDoBoot() -> Bool` — o que o `BwmsTryContinue` consulta: a opção `continuar_automatico`, mas só enquanto o boot
 /// não resolveu a tarefa dele (`inicio::boot::menu_do_boot_resolvido`): num menu seguinte o load não é automático, porque sairia sem
 /// splash. O `BwmsAutoContinue()` segue dizendo a opção, que é o que o seletor "Pular boot" mostra.
-pub(crate) unsafe extern "C" fn tramp_autocontinue_do_boot(c: *mut c_void, f: *mut c_void, out: *mut c_void, rt: i64) {
-    if crate::inicio::boot::menu_do_boot_resolvido() {
-        write_bool_ret(out, false);
-        return;
-    }
-    tramp_autocontinue(c, f, out, rt);
+pub(crate) unsafe extern "C" fn tramp_autocontinue_do_boot(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
+    let on = crate::configuracao::do_mod::config().modo() == 2
+        && !crate::inicio::boot::menu_do_boot_resolvido()
+        && !crate::inicio::boot::autocontinue_suppressed_stale_boot()
+        && crate::inicio::boot::aguardar_metadados_do_ultimo_save();
+    write_bool_ret(out, on);
+}
+
+pub(crate) unsafe extern "C" fn tramp_modo_de_boot(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
+    write_uint_ret(out, crate::configuracao::do_mod::config_lida_agora().modo() as u64, 4);
+}
+
+pub(crate) unsafe extern "C" fn tramp_gravar_modo_de_boot(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let gravou = args.first().is_some_and(|(modo, _)| {
+        match crate::configuracao::do_mod::gravar_modo_de_boot(*modo as u32) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::log_dev!("[pular-boot] não gravei o modo no bwms.toml: {e}");
+                false
+            }
+        }
+    });
+    write_bool_ret(out, gravou);
 }
 
 // ===== Seletor "Pular boot" da tela de configurações: a escolha vai para o `bwms.toml` (vale no próximo boot) =====
@@ -100,21 +118,16 @@ pub(crate) unsafe extern "C" fn tramp_fire_start_state(_c: *mut c_void, _f: *mut
 /// prova/telemetria: uma linha por boot quando o pular-até-o-jogo acionou. Também alimenta a barra
 /// de progresso REAL da splash (ver `selfboot::boot_progress`, 2026-07-12).
 pub(crate) unsafe extern "C" fn tramp_ac_fired(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
-    crate::inicio::boot::note_autocontinue_fired();
-    crate::log_dev!("[autocontinue] disparou -> carregando o último save (LoadModdedSave/LoadLastCheckpoint)");
-    write_bool_ret(out, true);
+    let iniciou = crate::inicio::boot::note_autocontinue_fired();
+    if iniciou {
+        crate::log_dev!("[autocontinue] disparou -> carregando o último save (LoadModdedSave/LoadLastCheckpoint)");
+    }
+    write_bool_ret(out, iniciou);
 }
 
-/// `BwmsMenuReadySplashOff() -> Bool` — o menu ficou pronto e não há load automático a fazer: autocontinue desligado (ou suprimido pelo
-/// dead-man's switch), nenhum save, o save 0 inválido, ou um menu depois que o boot resolveu a tarefa (`menu_do_boot_resolvido`). Sem
-/// load não existe fim de load para tirar o splash.
+/// Encerra o splash ao chegar ao menu ou antes de apresentar a verificação nativa de um save modado.
 pub(crate) unsafe extern "C" fn tramp_menu_ready_splash_off(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
-    crate::inicio::boot::marcar_menu_do_boot_resolvido();
-    // Na volta ao menu (sessão seguinte) o splash já está desligado: sem linha, para a prova não contar a 2ª sessão.
-    if crate::inicio::boot::boot_splash_active() {
-        crate::inicio::boot::boot_splash_off();
-        crate::veredito_dev!("[splash] fora: menu pronto, sem load a fazer, t={}s", crate::inicio::boot::boot_elapsed_secs());
-    }
+    crate::inicio::boot::pedir_fim_do_splash_do_menu();
     write_bool_ret(out, true);
 }
 
@@ -126,10 +139,11 @@ pub(crate) unsafe extern "C" fn tramp_engagement_on(_c: *mut c_void, _f: *mut c_
     write_bool_ret(out, true);
 }
 
-/// `BwmsEngagementOff() -> Bool` — chamado no OnUninitialize da engagement → marca a engagement como encerrada. Não mexe no splash:
-/// com ele armado o lever dispensou a engagement, e a tarefa do boot (menu pronto ou load) ainda não terminou.
+/// `BwmsEngagementOff() -> Bool` — marca a saída da tela inicial. Se o menu já pediu o fim do
+/// splash, a saída libera a tela nativa.
 pub(crate) unsafe extern "C" fn tramp_engagement_off(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
     crate::terminal::overlay::set_engagement_active(false);
+    crate::inicio::boot::sinalizar_saida_da_tela_inicial();
     write_bool_ret(out, true);
 }
 
@@ -179,6 +193,7 @@ pub(crate) unsafe extern "C" fn tramp_fire_start(_c: *mut c_void, frame: *mut c_
     // que dirige e0 e emite 610/800. O reload dispara ANTES do uso de [SM+0xb8], então payload nulo não bloqueia.
     let b8 = (sm.add(0xb8) as *const u64).read();
     (sm.add(0xd4) as *mut u8).write(2);
+    crate::inicio::boot::sinalizar_inicio_do_save_system();
     let _ = ctx;
     // Arma o dead-man's switch (ver tramp_fire_start_state): o fim do load do save (3ª phase 5) e o exit() hookado
     // limpam este marcador (inicio::boot::clear_boot_attempt_marker) — se o processo não chegar lá (crash/hang/kill -9),
@@ -385,6 +400,7 @@ unsafe fn disparar_alavanca_direta(origem: &'static str) -> bool {
     let gate_now = l.gate572;
     let b8 = (sm.add(0xb8) as *const u64).read();
     (sm.add(0xd4) as *mut u8).write(2);
+    crate::inicio::boot::sinalizar_inicio_do_save_system();
     if let Some(m) = boot_attempt_marker() {
         let _ = std::fs::write(&m, b"");
     }
@@ -493,25 +509,39 @@ fn alavanca_liberada_pela_ordem(origem: &str) -> bool {
     liberada
 }
 
-/// Solta a alavanca adiada: com o `OnApply` do menu terminado, ou com o teto vencido. Barato quando não há alavanca adiada (2 leituras
-/// atômicas); chamado pelo `cp77_tick` depois do bloco do `OnApply`.
+const ALAVANCA_INTERVALO_DE_TENTATIVA_MS: u64 = 250;
+
+fn pode_tentar_no_tick(tempo_ms: u64, proxima_ms: u64, pedido: Option<(OrdemNoMenu, u64)>) -> bool {
+    tempo_ms >= proxima_ms && match pedido {
+        Some((ordem, espera_s)) => decidir_alavanca(ordem, espera_s) != DecisaoDaAlavanca::Adia,
+        None => tempo_ms >= super::boot::ALAVANCA_REPOUSO_MIN_MS,
+    }
+}
+
+/// Completa a espera de repouso quando o getter não volta e solta a alavanca adiada pelo `OnApply`.
+/// Guardas transitórias da engagement adiam a tentativa seguinte sem cancelar o pedido.
 pub(crate) unsafe fn ordem_tick() {
     use std::sync::atomic::Ordering;
-    if !ALAVANCA_PENDENTE.load(Ordering::Acquire) || FIRE_START_DONE.load(Ordering::Relaxed) {
+    use super::boot;
+    static PROXIMA_TENTATIVA_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if FIRE_START_DONE.load(Ordering::Relaxed) || boot::menu_do_boot_resolvido() {
         return;
     }
-    let pedida_ha_s = ALAVANCA_PEDIDA_EM.get().map_or(0, |t| t.elapsed().as_secs());
-    if decidir_alavanca(ordem_no_menu(), pedida_ha_s) == DecisaoDaAlavanca::Adia {
+    let pedido_em = ALAVANCA_PEDIDA_EM.get();
+    let Some(inicio) = boot::repouso_da_alavanca().or(pedido_em) else { return };
+    let tempo_ms = inicio.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let pedido = if ALAVANCA_PENDENTE.load(Ordering::Acquire) {
+        pedido_em.map(|t| (ordem_no_menu(), t.elapsed().as_secs()))
+    } else {
+        None
+    };
+    if !pode_tentar_no_tick(tempo_ms, PROXIMA_TENTATIVA_MS.load(Ordering::Relaxed), pedido) {
         return;
     }
-    // Uma tentativa: com a engagement fora do repouso as guardas barram, e ler o SM a cada tick seria uma syscall por tick.
-    ALAVANCA_PENDENTE.store(false, Ordering::Release);
-    if !disparar_alavanca_direta("tick") {
-        crate::veredito_dev!(
-            "[ordem] VEREDITO-ORDEM-ALAVANCA alavanca adiada não disparou em t={}s: guardas da engagement barraram (OnApply do menu {:?}) = 0",
-            crate::inicio::boot::boot_elapsed_secs(),
-            ordem_no_menu()
-        );
+    PROXIMA_TENTATIVA_MS.store(tempo_ms.saturating_add(ALAVANCA_INTERVALO_DE_TENTATIVA_MS), Ordering::Relaxed);
+    if disparar_alavanca_direta("tick") {
+        ALAVANCA_PENDENTE.store(false, Ordering::Release);
     }
 }
 
@@ -609,7 +639,7 @@ fn veredito_da_alavanca(origem: &str) {
 
 #[cfg(test)]
 mod ordem_no_menu_teste {
-    use super::{decidir_alavanca, fora_do_repouso, DecisaoDaAlavanca, OrdemNoMenu, ALAVANCA_ESPERA_MAX_S};
+    use super::{decidir_alavanca, fora_do_repouso, pode_tentar_no_tick, DecisaoDaAlavanca, OrdemNoMenu, ALAVANCA_ESPERA_MAX_S};
     use crate::inicio::boot::FaseDaSessao;
 
     #[test]
@@ -625,6 +655,19 @@ mod ordem_no_menu_teste {
         assert_eq!(decidir_alavanca(OrdemNoMenu::Aberta, 0), DecisaoDaAlavanca::Adia);
         assert_eq!(decidir_alavanca(OrdemNoMenu::Aberta, ALAVANCA_ESPERA_MAX_S - 1), DecisaoDaAlavanca::Adia);
         assert_eq!(decidir_alavanca(OrdemNoMenu::Aberta, ALAVANCA_ESPERA_MAX_S), DecisaoDaAlavanca::DisparaECancelaOnApply);
+    }
+
+    #[test]
+    fn tick_tenta_sem_nova_leitura_da_engagement_e_reagenda_uma_falha_transitoria() {
+        let minimo = crate::inicio::boot::ALAVANCA_REPOUSO_MIN_MS;
+        assert!(!pode_tentar_no_tick(minimo - 1, 0, None));
+        assert!(pode_tentar_no_tick(minimo, 0, None));
+        let feito = Some((OrdemNoMenu::OnApplyFeito, 0));
+        let nova = minimo + super::ALAVANCA_INTERVALO_DE_TENTATIVA_MS;
+        assert!(!pode_tentar_no_tick(nova - 1, nova, feito));
+        assert!(pode_tentar_no_tick(nova, nova, feito));
+        let em_curso = Some((OrdemNoMenu::OnApplyEmCurso, ALAVANCA_ESPERA_MAX_S + 1));
+        assert!(!pode_tentar_no_tick(nova, nova, em_curso));
     }
 
     #[test]
@@ -754,6 +797,8 @@ pub(crate) unsafe fn session_ready_tick() {
         return;
     }
     let pregame = estado & 1 != 0;
+    #[cfg(feature = "lua")]
+    crate::mods_lua::jogador_anexado(pregame);
     use crate::inicio::sessao_do_jogo as sessao;
     for (restored, fim_pendente) in pendentes {
         // O mundo anterior saiu sem `Session/End` (sem `OnWorldDetached` do jogo nem despawn visto no tick): o dele vem antes do `Ready` deste,

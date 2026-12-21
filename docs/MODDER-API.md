@@ -5,7 +5,7 @@
 - **Vem do jogo de verdade (CD Projekt Red)** — classes/métodos vanilla (`PlayerPuppet`, `GameInstance`, etc.), o `native func`/`@wrapMethod`/`@addMethod` do redscript em cima delas: **nome bate exatamente igual ao Windows, sem exceção.** É o contrato real do jogo, não uma escolha nossa.
 - **Vem do BWMS** — API própria, com **nome e forma próprios**. Se o seu mod do Windows chama nomes que não são do jogo, a seção "Identificadores que a ponte responde" abaixo lista os que funcionam sem adaptar e a API própria para o resto — curta, só o essencial pra trocar a chamada.
 
-Jogo: Cyberpunk 2077 **2.5** (Steam, Mac). A 2.3.1 deixou de ser suportada.
+O **BWMS 0.1.5c BETA** reconhece as versões para macOS da Steam 2.51, Steam 2.5.0 e GOG 2.5.0. Verifique os recursos de que o mod precisa antes de distribuir.
 
 ## Como usar (funções utilitárias próprias do BWMS)
 
@@ -188,6 +188,10 @@ Se seu mod declara uma dessas (ou qualquer outra `native func`/`native class` qu
 
 **Sem adaptar (ponte):**
 - `import Codeware.UI.*`
+- `import ArchiveXL.DynamicAppearance.*` para câmera, mangas e condições de aparência. Os atalhos também reconhecem `&FPP`, `&TPP`, `&Full` e `&Part`.
+- `ToScriptable`, `ToSerializable`, `ResourceAsyncRef` e `ResourceRef`. Uma referência por caminho e uma referência carregada têm representações diferentes. Use o tipo do recurso ao converter para `Variant`.
+- `CallbackSystem.RegisterStaticCallback` recebe o nome da classe ou o objeto. Use `SetRunMode` para limitar as chamadas e `SetLifetime` para definir a duração da inscrição.
+- `BwmsSerializable.GetEntryCount()` e `GetEntry(index)` para `CDistantLightsResource`. A referência à entrada depende do recurso em memória. Um índice inválido devolve `null`.
 - `inkCustomController`, `inkComponent`
 - `SimpleButton`, `HubTextInput`
 - `InMenuPopup` (+ `Content`/`Footer`/`PopupButton`)

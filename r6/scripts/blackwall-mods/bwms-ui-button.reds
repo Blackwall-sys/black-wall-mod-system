@@ -1,27 +1,3 @@
-// bwms-ui-button.reds — botão de mod, construído sobre `BwmsUIController`.
-//
-// O QUE ENTREGA: um botão que um mod monta em duas linhas, com estado visual de hover/press e um
-// callback de clique — sem o mod ter que saber como a engine roteia evento de widget.
-//
-// A ARMADILHA QUE ISTO EVITA (bug real): callback registrado no game
-// controller em vez de no WIDGET nunca dispara, e não há erro no log. Aqui os quatro eventos
-// (`OnEnter`/`OnLeave`/`OnPress`/`OnRelease` — nomes confirmados no código do jogo) são ligados
-// pelo `BwmsUIController.OnSelf`, que garante o alvo certo e ainda enfileira se a raiz ainda não
-// existir.
-//
-// KEEP-ALIVE: todo filho (fundo e rótulo) fica em campo `ref<>` forte. Guardar só `wref<>` faz o
-// widget sumir sem aviso — a lição mais cara desta camada.
-//
-// DEPENDÊNCIAS confirmadas por grep ANTES de escrever (`cp77-symbols/redscript-all.reds`):
-//   - `inkCanvas extends inkCompoundWidget` (`:204025`), `inkRectangle` (`:264447`),
-//     `inkText extends inkLeafWidget` (`:200611`)
-//   - `inkWidget.SetSize`/`SetVisible`/`SetInteractive`/`SetOpacity`/`SetMargin` (`:54690`+)
-//   - eventos `OnEnter`/`OnLeave`/`OnPress`/`OnRelease` (usados 33/33/248/353× pelo jogo)
-
-// REGRA DESTA CAMADA (2026-08-22): **nenhum tamanho em pixel absoluto.** Quem instala pode estar
-// em 1366x768, 1080p, 1440p, 4K ou ultrawide, em janela ou tela cheia. Um botão de 320x56 fixos
-// fica razoável em 1080p, minúsculo em 4K e enorme em 720p. Todo tamanho aqui é uma medida BASE
-// (pensada em 1080p) multiplicada pelo fator da tela real — `ScreenHelper.GetSmartScale`.
 public class BwmsButton extends BwmsUIController {
 
     private let m_scale: Float;
@@ -35,9 +11,6 @@ public class BwmsButton extends BwmsUIController {
     private let m_clickTarget: wref<IScriptable>;
     private let m_clickFn: CName;
 
-    // --- Construção --------------------------------------------------------------------------
-
-    // Forma recomendada: com o `game`, o botão se dimensiona para a tela de quem está jogando.
     public static func Create(text: String, game: GameInstance) -> ref<BwmsButton> {
         let btn: ref<BwmsButton> = new BwmsButton();
         btn.m_text = text;
@@ -47,8 +20,6 @@ public class BwmsButton extends BwmsUIController {
         return btn;
     }
 
-    // Sem `game` não há como saber a tela — assume 1080p e diz isso aqui, em vez de fingir que
-    // o tamanho está certo. Use a forma acima sempre que tiver a instância do jogo.
     public static func CreateUnscaled(text: String) -> ref<BwmsButton> {
         let btn: ref<BwmsButton> = new BwmsButton();
         btn.m_text = text;
@@ -58,22 +29,18 @@ public class BwmsButton extends BwmsUIController {
         return btn;
     }
 
-    // Medidas BASE, em unidades de 1080p. Quem quiser outro tamanho chama `SetBaseSize`.
     public static func BaseWidth() -> Float = 320.0
     public static func BaseHeight() -> Float = 56.0
     public static func BasePadX() -> Float = 16.0
     public static func BasePadY() -> Float = 14.0
 
     private func Scale() -> Float {
-        // Um controller construído direto (sem `Create`) tem escala 0 — trata como 1.0 em vez de
-        // colapsar o widget para tamanho zero, que some da tela sem erro nenhum.
         if this.m_scale <= 0.0 {
             return 1.0;
         }
         return this.m_scale;
     }
 
-    // Redimensiona em unidades de 1080p; a escala da tela é aplicada por cima.
     public func SetBaseSize(width: Float, height: Float) -> Void {
         let k: Float = this.Scale();
         if IsDefined(this.m_bg) {
@@ -116,7 +83,6 @@ public class BwmsButton extends BwmsUIController {
     }
 
     protected cb func OnInitialize() -> Bool {
-        // No WIDGET, via controller — ver a armadilha descrita no topo.
         this.OnSelf(n"OnEnter", n"OnBtnEnter");
         this.OnSelf(n"OnLeave", n"OnBtnLeave");
         this.OnSelf(n"OnPress", n"OnBtnPress");
@@ -124,8 +90,6 @@ public class BwmsButton extends BwmsUIController {
         this.Repaint();
         return true;
     }
-
-    // --- API do mod --------------------------------------------------------------------------
 
     public func SetText(text: String) -> Void {
         this.m_text = text;
@@ -138,8 +102,6 @@ public class BwmsButton extends BwmsUIController {
         return this.m_text;
     }
 
-    // Quem é avisado no clique. Um alvo por botão — mais de um vira lista, e lista de callback
-    // sem dono é fonte de vazamento.
     public func OnClick(target: ref<IScriptable>, functionName: CName) -> Void {
         this.m_clickTarget = target;
         this.m_clickFn = functionName;
@@ -161,8 +123,6 @@ public class BwmsButton extends BwmsUIController {
     public func IsHovered() -> Bool {
         return this.m_hovered;
     }
-
-    // --- Eventos -----------------------------------------------------------------------------
 
     protected cb func OnBtnEnter(evt: ref<inkPointerEvent>) -> Bool {
         this.m_hovered = true;
@@ -186,8 +146,6 @@ public class BwmsButton extends BwmsUIController {
         return true;
     }
 
-    // O clique conta no RELEASE, não no press: é o que o usuário espera (dá pra desistir
-    // arrastando o cursor pra fora antes de soltar).
     protected cb func OnBtnRelease(evt: ref<inkPointerEvent>) -> Bool {
         let wasPressed: Bool = this.m_pressed;
         this.m_pressed = false;
@@ -203,14 +161,11 @@ public class BwmsButton extends BwmsUIController {
         if IsDefined(target) && NotEquals(this.m_clickFn, n"") {
             let root: ref<inkWidget> = this.GetRoot();
             if IsDefined(root) {
-                // Reusa o despacho da própria engine: emite o evento no widget, que entrega ao
-                // alvo registrado. Evita inventar mecanismo de chamada dinâmica.
                 root.CallCustomCallback(this.m_clickFn);
             }
         }
     }
 
-    // Estado visual num lugar só — hover/press/disabled não se contradizem.
     private func Repaint() -> Void {
         if !IsDefined(this.m_bg) {
             return;

@@ -6,9 +6,488 @@
 //! / precisa-port-nativo) + detecção de dependências + flags de risco (path-traversal, scripts,
 //! binários, symlinks, tipos especiais, itens não lidos).
 
+use crate::instalacao::apply::{arquivos_da_pasta_mods, PASTA_MODS};
 use crate::instalacao::tabelas_de_runtime::SECOES_SEM_TABELA;
 use crate::instalacao::xl::SecaoXl;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+
+fn nome_de_framework(nome: &std::ffi::OsStr) -> bool {
+    framework_conhecido(nome).is_some()
+}
+
+fn framework_conhecido(nome: &std::ffi::OsStr) -> Option<&'static str> {
+    ["ArchiveXL", "Codeware", "TweakXL"].into_iter().find(|f| nome.eq_ignore_ascii_case(f))
+}
+
+fn framework_windows_do_nome(nome: &std::ffi::OsStr) -> Option<&'static str> {
+    if nome.eq_ignore_ascii_case("mod_settings") { Some("Mod Settings") } else { framework_conhecido(nome) }
+}
+
+fn framework_da_dll(arquivo: &Path) -> Option<&'static str> {
+    arquivo.extension()?.eq_ignore_ascii_case("dll").then_some(())?;
+    framework_windows_do_nome(arquivo.file_stem()?)
+}
+
+/// Cópias oficiais de Windows colocadas diretamente em `red4ext/plugins`, para o diagnóstico.
+/// Uma DLL reconhecida em uma pasta de outro mod não caracteriza aquele bundle como o framework.
+pub fn frameworks_windows_nos_plugins(jogo: &Path) -> BTreeMap<PathBuf, &'static str> {
+    let mut encontrados = BTreeMap::new();
+    let plugins = jogo.join("red4ext/plugins");
+    for entrada in std::fs::read_dir(plugins).into_iter().flatten().flatten() {
+        let caminho = entrada.path();
+        if caminho.is_file() {
+            if let Some(framework) = framework_da_dll(&caminho) {
+                encontrados.insert(caminho, framework);
+            }
+        } else if let Some(framework) = framework_windows_do_nome(&entrada.file_name()) {
+            let tem_dll = std::fs::read_dir(&caminho).into_iter().flatten().flatten().any(|arquivo| {
+                let arquivo = arquivo.path();
+                framework_da_dll(&arquivo) == Some(framework) && arquivo.is_file()
+            });
+            if tem_dll {
+                encontrados.insert(caminho, framework);
+            }
+        }
+    }
+    encontrados
+}
+
+fn script_do_mod_settings_windows(caminho: &Path) -> bool {
+    let Some(nome) = caminho.file_name() else { return false };
+    let packed = nome.eq_ignore_ascii_case("packed.reds");
+    if !packed && !nome.eq_ignore_ascii_case("module.reds") {
+        return false;
+    }
+    if std::fs::metadata(caminho).map_or(true, |m| !m.is_file() || m.len() > 1024 * 1024) {
+        return false;
+    }
+    let Ok(texto) = std::fs::read_to_string(caminho) else { return false };
+    let mut linhas = texto.trim_start_matches('\u{feff}').lines().map(str::trim);
+    if !packed {
+        return linhas.find(|l| !l.is_empty() && !l.starts_with("//")) == Some("module ModSettingsModule");
+    }
+    let mut linhas = linhas.skip_while(|l| *l != "public native class ModSettings extends IScriptable {").skip(1);
+    linhas.next() == Some("public native static func GetInstance() -> ref<ModSettings>;")
+        && linhas.next() == Some("public native static func GetMods() -> array<CName>;")
+}
+
+fn pasta_de_plugin_windows(arquivo: &Path) -> Option<(&Path, bool)> {
+    let pai = arquivo.parent()?;
+    let scripts = pai.file_name()?.eq_ignore_ascii_case("Scripts");
+    let pasta = if scripts { pai.parent()? } else { pai };
+    let plugins = pasta.parent()?;
+    let red4ext = plugins.parent()?;
+    if !plugins.file_name()?.eq_ignore_ascii_case("plugins") || !red4ext.file_name()?.eq_ignore_ascii_case("red4ext") {
+        return None;
+    }
+    Some((pasta, scripts))
+}
+
+/// A DLL oficial ou o script de entrada identifica um framework de Windows mesmo em um ZIP reempacotado.
+fn pasta_de_framework_windows(arquivo: &Path) -> Option<(&Path, &'static str)> {
+    let nome = arquivo.file_name()?;
+    let (pasta, scripts) = pasta_de_plugin_windows(arquivo)?;
+    let pasta_nome = pasta.file_name()?;
+    if !scripts && pasta_nome.eq_ignore_ascii_case("mod_settings") {
+        return (nome.eq_ignore_ascii_case("mod_settings.dll") || script_do_mod_settings_windows(arquivo))
+            .then_some((pasta, "Mod Settings"));
+    }
+    let framework = framework_conhecido(pasta_nome)?;
+    let esperado = if scripts { format!("{framework}.Global.reds") } else { format!("{framework}.dll") };
+    nome.eq_ignore_ascii_case(&esperado).then_some((pasta, framework))
+}
+
+/// O usuário pode copiar só a pasta do plugin para Mods/. Sem a estrutura do ZIP,
+/// a DLL e o script de entrada juntos distinguem o pacote Windows de um mod com o mesmo nome.
+fn pasta_de_framework_direta<'a>(raiz: &Path, raiz_e_pacote: bool, dll: &'a Path) -> Option<(&'a Path, &'static str)> {
+    let framework = framework_da_dll(dll)?;
+    let nome = dll.file_stem()?;
+    let pasta = dll.parent()?;
+    if pasta == raiz {
+        // Na varredura de uma coleção, preservar o comportamento da pasta original
+        // sem deixar uma DLL solta excluir toda a raiz da coleção.
+        if !raiz_e_pacote && !pasta.file_name()?.eq_ignore_ascii_case(nome) {
+            return None;
+        }
+    } else if pasta.parent() != Some(raiz) {
+        return None;
+    }
+    let entradas = |pasta: &Path| std::fs::read_dir(pasta).into_iter().flatten().flatten();
+    if framework == "Mod Settings" {
+        return entradas(pasta)
+            .any(|entrada| entrada.file_type().is_ok_and(|tipo| tipo.is_file()) && script_do_mod_settings_windows(&entrada.path()))
+            .then_some((pasta, framework));
+    }
+    let global = format!("{framework}.Global.reds");
+    entradas(pasta)
+        .filter(|entrada| entrada.file_name().eq_ignore_ascii_case("Scripts") && entrada.file_type().is_ok_and(|tipo| tipo.is_dir()))
+        .flat_map(|scripts| entradas(&scripts.path()))
+        .any(|entrada| entrada.file_name().eq_ignore_ascii_case(&global) && entrada.file_type().is_ok_and(|tipo| tipo.is_file()))
+        .then_some((pasta, framework))
+}
+
+fn framework_do_script(caminho: &Path) -> Option<&'static str> {
+    let arquivo = caminho.file_name()?;
+    const NOMES: &[(&str, &str)] = &[
+        ("ArchiveXL.DynamicAppearance.reds", "ArchiveXL"),
+        ("ArchiveXL.Global.reds", "ArchiveXL"),
+        ("ArchiveXL.reds", "ArchiveXL"),
+        ("Codeware.Global.reds", "Codeware"),
+        ("Codeware.Localization.reds", "Codeware"),
+        ("Codeware.UI.reds", "Codeware"),
+        ("Codeware.UI.TextInput.reds", "Codeware"),
+        ("Codeware.reds", "Codeware"),
+        ("TweakXL.Global.reds", "TweakXL"),
+        ("TweakXL.reds", "TweakXL"),
+    ];
+    NOMES.iter().find_map(|(nome, framework)| arquivo.eq_ignore_ascii_case(nome).then_some(*framework))
+        .or_else(|| script_do_mod_settings_windows(caminho).then_some("Mod Settings"))
+}
+
+/// Identifica o script oficial mesmo quando o manifesto aponta diretamente para o arquivo ou a pasta Scripts.
+pub fn script_de_framework_windows(arquivo: &Path) -> Option<&'static str> {
+    let framework = framework_do_script(arquivo)?;
+    if let Some((pasta, _)) = pasta_de_plugin_windows(arquivo) {
+        let nome = pasta.file_name()?;
+        if framework_conhecido(nome) == Some(framework) || (framework == "Mod Settings" && nome.eq_ignore_ascii_case("mod_settings")) {
+            return Some(framework);
+        }
+    }
+    let em_r6_scripts = arquivo.ancestors().skip(1).any(|pasta| {
+        pasta.file_name().is_some_and(|n| n.eq_ignore_ascii_case("scripts"))
+            && pasta.parent().and_then(Path::file_name).is_some_and(|n| n.eq_ignore_ascii_case("r6"))
+    });
+    em_r6_scripts.then_some(framework)
+}
+
+/// Exclui a pasta de um bundle oficial ou só o script quando ele foi movido para r6/scripts.
+pub(crate) fn frameworks_windows(raiz: &Path, raiz_e_pacote: bool, arquivos: impl IntoIterator<Item = impl AsRef<Path>>) -> BTreeMap<PathBuf, &'static str> {
+    let mut bundles = BTreeMap::new();
+    let mut scripts = BTreeMap::new();
+    for arquivo in arquivos {
+        let arquivo = arquivo.as_ref();
+        if !arquivo.starts_with(raiz) {
+            continue;
+        }
+        if let Some((pasta, nome)) = pasta_de_framework_windows(arquivo)
+            .filter(|(pasta, _)| pasta.starts_with(raiz))
+            .or_else(|| pasta_de_framework_direta(raiz, raiz_e_pacote, arquivo))
+        {
+            bundles.insert(pasta.to_path_buf(), nome);
+        } else if let Some(nome) = script_de_framework_windows(arquivo) {
+            scripts.insert(arquivo.to_path_buf(), nome);
+        }
+    }
+    scripts.retain(|arquivo, _| !arquivo.ancestors().skip(1).any(|pasta| bundles.contains_key(pasta)));
+    bundles.append(&mut scripts);
+    bundles
+}
+
+/// Cópia solta de um framework que pode ser carregada como plugin no Mac.
+pub fn plugin_de_framework(caminho: &Path) -> bool {
+    fn nome_do_binario(caminho: &Path) -> bool {
+        if !caminho.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dylib")) {
+            return false;
+        }
+        let Some(nome) = caminho.file_stem().and_then(|stem| stem.to_str()) else { return false };
+        let nome = match nome.split_at_checked(3) {
+            Some((prefixo, resto)) if prefixo.eq_ignore_ascii_case("lib") => resto,
+            _ => nome,
+        };
+        nome_de_framework(nome.as_ref())
+    }
+
+    nome_do_binario(caminho)
+        || (std::fs::symlink_metadata(caminho).is_ok_and(|m| m.is_symlink())
+            && caminho.canonicalize().is_ok_and(|alvo| nome_do_binario(&alvo)))
+}
+
+/// O RED4ext publica estes três pontos de entrada. Ler a tabela evita chamar os inicializadores de uma dylib de outro carregador.
+pub fn usa_abi_red4ext(path: &Path) -> Option<bool> {
+    let dados = ler_plugin_para_inspecao(path)?;
+    usa_abi_red4ext_no_macho(crate::enderecos::fatia_arm64(&dados)?)
+}
+
+fn ler_plugin_para_inspecao(path: &Path) -> Option<Vec<u8>> {
+    const LIMITE_DE_INSPECAO: u64 = 64 * 1024 * 1024;
+    use std::io::Read;
+
+    let metadados = std::fs::metadata(path).ok()?;
+    if !metadados.is_file() || metadados.len() > LIMITE_DE_INSPECAO {
+        return None;
+    }
+    let arquivo = std::fs::File::open(path).ok()?;
+    let mut dados = Vec::new();
+    arquivo.take(LIMITE_DE_INSPECAO + 1).read_to_end(&mut dados).ok()?;
+    (dados.len() as u64 <= LIMITE_DE_INSPECAO).then_some(dados)
+}
+
+fn simbolos_publicos_no_macho(macho: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+    let (simbolos, n, texto, tamanho_texto) = crate::enderecos::tabela_de_simbolos(macho)?;
+    let simbolos = usize::try_from(simbolos).ok()?;
+    let texto = usize::try_from(texto).ok()?;
+    let tabela = macho.get(simbolos..simbolos.checked_add(n.checked_mul(16)?)?)?;
+    let nomes = macho.get(texto..texto.checked_add(tamanho_texto)?)?;
+    Some(tabela.chunks_exact(16).filter_map(move |linha| {
+        // nlist_64 com N_SECT | N_EXT, sem N_PEXT ou flags de depuração.
+        if linha[4] != 0x0f {
+            return None;
+        }
+        let nome = u32::from_le_bytes(linha[..4].try_into().ok()?) as usize;
+        let nome = nomes.get(nome..)?;
+        let fim = nome.iter().position(|&c| c == 0)?;
+        Some(&nome[..fim])
+    }))
+}
+
+fn usa_abi_red4ext_no_macho(macho: &[u8]) -> Option<bool> {
+    let mut red4ext = 0;
+    for nome in simbolos_publicos_no_macho(macho)? {
+        red4ext |= match nome {
+            b"_bwms_plugin_main" => return Some(false),
+            b"_Main" => 1,
+            b"_Query" => 2,
+            b"_Supports" => 4,
+            _ => 0,
+        };
+    }
+    Some(red4ext == 7)
+}
+
+fn exporta_entrada_do_bwms(macho: &[u8]) -> bool {
+    const ENTRADA: &[u8] = b"_bwms_plugin_main";
+    if let Some(exportacoes) = crate::macho::exportacoes_do_dyld(macho) {
+        return exportacoes.and_then(|dados| crate::macho::exportacao_propria(dados, ENTRADA)) == Some(true);
+    }
+    simbolos_publicos_no_macho(macho).is_some_and(|mut simbolos| simbolos.any(|nome| nome == ENTRADA))
+}
+
+pub enum IncompatibilidadeDePlugin {
+    Intel,
+    Red4ext,
+}
+
+/// Identifica bibliotecas Intel ou com ABI incompatível sem carregá-las.
+pub fn incompatibilidade_de_plugin(caminho: &Path) -> Option<IncompatibilidadeDePlugin> {
+    let dados = ler_plugin_para_inspecao(caminho)?;
+    if let Some(arm64) = crate::enderecos::fatia_arm64(&dados) {
+        return (usa_abi_red4ext_no_macho(arm64) == Some(true)).then_some(IncompatibilidadeDePlugin::Red4ext);
+    }
+    let intel = crate::enderecos::fatia_para_cpu(&dados, 0x0100_0007)?;
+    matches!(crate::macho::u32le(intel, 12)?, 6 | 8).then_some(IncompatibilidadeDePlugin::Intel)
+}
+
+/// Binários candidatos a registrar funções REDscript. O carregador dá diagnóstico
+/// próprio aos plugins RED4ext, que não podem fornecer natives ao BWMS.
+pub fn plugins_candidatos_a_natives(dir: &Path) -> Vec<PathBuf> {
+    let mut plugins: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entrada| entrada.path())
+        .filter(|caminho| caminho.extension().is_some_and(|ext| ext == "dylib"))
+        .filter(|caminho| caminho.is_file() && !plugin_de_framework(caminho) && usa_abi_red4ext(caminho) != Some(true))
+        .collect();
+    plugins.sort();
+    plugins
+}
+
+/// A janela de registro de natives abre durante a chamada a `bwms_plugin_main`.
+/// Uma biblioteca auxiliar pode ser carregada e ainda assim não fornecer natives à ponte.
+pub fn ler_plugin_arm64(caminho: &Path) -> Option<Vec<u8>> {
+    let dados = std::fs::read(caminho).ok()?;
+    let fatia = crate::enderecos::fatia_arm64(&dados)?;
+    // MH_DYLIB e MH_BUNDLE são os tipos que o dyld aceita para dlopen.
+    if !matches!(crate::macho::u32le(fatia, 12)?, 6 | 8) || !exporta_entrada_do_bwms(fatia) {
+        return None;
+    }
+    if fatia.len() == dados.len() {
+        Some(dados)
+    } else {
+        Some(fatia.to_vec())
+    }
+}
+
+fn mesmo_conteudo(a: &Path, b: &Path) -> io::Result<bool> {
+    let mut a = BufReader::new(File::open(a)?);
+    let mut b = BufReader::new(File::open(b)?);
+    loop {
+        let bytes_a = a.fill_buf()?;
+        let bytes_b = b.fill_buf()?;
+        let tamanho = bytes_a.len().min(bytes_b.len());
+        if tamanho == 0 {
+            return Ok(bytes_a.is_empty() && bytes_b.is_empty());
+        }
+        if bytes_a[..tamanho] != bytes_b[..tamanho] {
+            return Ok(false);
+        }
+        a.consume(tamanho);
+        b.consume(tamanho);
+    }
+}
+
+/// Consulta cópias de scripts que já chegam ao SCC pela instalação manual.
+/// Candidatos de mesmo tamanho só são descartados com identidade física ou bytes iguais.
+#[derive(Default)]
+pub struct ScriptsInstalados {
+    por_tamanho: BTreeMap<u64, Vec<(PathBuf, u64, u64)>>,
+}
+
+impl ScriptsInstalados {
+    pub fn inserir(&mut self, caminho: PathBuf, meta: &std::fs::Metadata) {
+        if meta.is_file() {
+            self.por_tamanho.entry(meta.len()).or_default().push((caminho, meta.dev(), meta.ino()));
+        }
+    }
+
+    pub fn original_de(&self, caminho: &Path, meta: &std::fs::Metadata) -> Option<&Path> {
+        if !meta.is_file() {
+            return None;
+        }
+        self.por_tamanho.get(&meta.len())?.iter()
+            .find(|(original, dev, ino)| (*dev, *ino) == (meta.dev(), meta.ino())
+                || mesmo_conteudo(original, caminho).unwrap_or(false))
+            .map(|(original, _, _)| original.as_path())
+    }
+}
+
+/// Cópias de frameworks que podem disputar as classes do BWMS. A DLL sozinha não é carregada no Mac.
+/// Devolve caminhos relativos ao jogo para o instalador e o relatório de scripts.
+pub fn frameworks_em_conflito(jogo: &Path) -> Vec<PathBuf> {
+    fn tem_dylib(pasta: &Path) -> bool {
+        std::fs::read_dir(pasta).into_iter().flatten().flatten().any(|entrada| {
+            let caminho = entrada.path();
+            (caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("dylib")) && caminho.is_file())
+                || (entrada.file_type().is_ok_and(|t| t.is_dir()) && tem_dylib(&caminho))
+        })
+    }
+
+    let mut conflitos = Vec::new();
+    let mut scripts_dos_plugins = ScriptsInstalados::default();
+    let plugins = Path::new("red4ext/plugins");
+    for entrada in std::fs::read_dir(jogo.join(plugins)).into_iter().flatten().flatten() {
+        let caminho = entrada.path();
+        if let Some(framework) = framework_windows_do_nome(&entrada.file_name()) {
+            // Um nome alternativo pode ser um hard link ou uma cópia. Compare apenas
+            // com os scripts dos plugins reconhecidos que têm o mesmo tamanho.
+            for pasta in [&caminho, &caminho.join("Scripts")] {
+                for arquivo in std::fs::read_dir(pasta).into_iter().flatten().flatten() {
+                    let Ok(meta) = arquivo.metadata() else { continue };
+                    if meta.is_file() && meta.len() > 0 && script_de_framework_windows(&arquivo.path()) == Some(framework) {
+                        scripts_dos_plugins.inserir(arquivo.path(), &meta);
+                    }
+                }
+            }
+        }
+        let arquivo = caminho.is_file() && caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("dylib"));
+        let conflito = if arquivo {
+            plugin_de_framework(&caminho)
+        } else {
+            caminho.file_name().is_some_and(nome_de_framework) && tem_dylib(&caminho)
+        };
+        if conflito {
+            conflitos.push(plugins.join(entrada.file_name()));
+        }
+    }
+    let copia_de_plugin = |caminho: &Path, meta: &std::fs::Metadata| {
+        scripts_dos_plugins.original_de(caminho, meta).is_some()
+    };
+    // Pastas com o nome do framework podem conter scripts de mods que usam a ponte.
+    let scripts = jogo.join("r6/scripts");
+    for (caminho, meta) in FrameworksIsolados::default().fontes(&scripts) {
+        if !meta.is_file() || !caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("reds")) {
+            continue;
+        }
+        if framework_do_script(&caminho).is_some()
+            || (std::fs::symlink_metadata(&caminho).is_ok_and(|m| m.is_symlink())
+                && caminho.canonicalize().is_ok_and(|alvo| framework_do_script(&alvo).is_some()))
+            || copia_de_plugin(&caminho, &meta)
+        {
+            conflitos.push(caminho.strip_prefix(jogo).unwrap_or(&caminho).to_path_buf());
+        }
+    }
+    if !scripts_dos_plugins.por_tamanho.is_empty() {
+        let mods = jogo.join(PASTA_MODS);
+        for caminho in arquivos_da_pasta_mods(&mods) {
+            if caminho.extension().is_some_and(|e| e == "reds")
+                && std::fs::metadata(&caminho).is_ok_and(|meta| meta.is_file() && copia_de_plugin(&caminho, &meta))
+            {
+                conflitos.push(caminho.strip_prefix(jogo).unwrap_or(&caminho).to_path_buf());
+            }
+        }
+    }
+    conflitos.sort();
+    conflitos
+}
+
+#[derive(Default)]
+pub struct FrameworksIsolados {
+    caminhos: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl FrameworksIsolados {
+    pub fn detectar(jogo: &Path) -> Self {
+        Self::dos_relativos(jogo, frameworks_em_conflito(jogo))
+    }
+
+    fn dos_relativos(jogo: &Path, relativos: impl IntoIterator<Item = PathBuf>) -> Self {
+        let caminhos = relativos.into_iter()
+            .map(|relativo| {
+                let caminho = jogo.join(relativo);
+                let real = caminho.canonicalize().ok();
+                (caminho, real)
+            })
+            .collect();
+        Self { caminhos }
+    }
+
+    pub fn ativo(&self) -> bool {
+        !self.caminhos.is_empty()
+    }
+
+    pub fn caminho_excluido(&self, caminho: &Path) -> bool {
+        if !self.ativo() {
+            return false;
+        }
+        if self.caminhos.iter().any(|(origem, _)| caminho.starts_with(origem)) {
+            return true;
+        }
+        caminho.canonicalize().ok().is_some_and(|real| {
+            self.caminhos.iter().any(|(_, origem)| origem.as_ref().is_some_and(|origem| real.starts_with(origem)))
+        })
+    }
+
+
+    /// Percorre na ordem do SCC, seguindo links de pasta e cortando ciclos.
+    pub fn fontes(&self, scripts: &Path) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> + '_ {
+        let mut vistas = HashSet::new();
+        let mut pendentes = vec![scripts.to_path_buf()];
+        std::iter::from_fn(move || {
+            while let Some(caminho) = pendentes.pop() {
+                if self.caminho_excluido(&caminho) {
+                    continue;
+                }
+                let Ok(m) = std::fs::metadata(&caminho) else { continue };
+                if m.is_dir() && vistas.insert((m.dev(), m.ino())) {
+                    if let Ok(entradas) = std::fs::read_dir(&caminho) {
+                        let caminhos: Vec<_> = entradas.flatten().map(|e| e.path()).collect();
+                        pendentes.extend(caminhos.into_iter().rev());
+                    }
+                }
+                return Some((caminho, m));
+            }
+            None
+        })
+    }
+
+    pub fn relativos<'a>(&'a self, jogo: &'a Path) -> impl Iterator<Item = &'a Path> {
+        self.caminhos.iter().map(move |(p, _)| p.strip_prefix(jogo).unwrap_or(p))
+    }
+}
 
 /// As 4 classes de mod (fronteira conteúdo declarativo ↔ código executável).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +659,7 @@ const DEP_NATIVO: &str = "nativo";
 
 /// Detecta dependências de framework olhando os arquivos (não executa nada). O nome é o do tipo de arquivo que pede
 /// runtime; o detalhe diz o que o BWMS faz com o arquivo.
-fn detect_deps(files: &[FileEntry]) -> Vec<Dep> {
+fn detect_deps(files: &[&FileEntry]) -> Vec<Dep> {
     let mut deps = Vec::new();
     let mut add = |name: &str, detail: &str| deps.push(Dep { name: name.into(), detail: detail.into() });
     if files.iter().any(|f| f.kind == FileKind::Xl) {
@@ -290,9 +769,9 @@ fn scan_risks(root: &Path, files: &mut [FileEntry], nodes: &[NodeKind]) -> Vec<S
 /// Parseia os `.xl` do pacote e descreve o que cada um faz, pela lista única de seções
 /// (`XlFile::secoes`), mais as seções que o parser não reconhece. Path A: o(s) `.archive` carregam
 /// pelo GLOB nativo (provado in-game); o runtime do BWMS aplica as seções que têm tabela (`tabelas_de_runtime`), o jogo aplica o `factories` (`xl_no_jogo`), e as de
-/// `tabelas_de_runtime::SECOES_SEM_TABELA` ganham nota própria, porque ficam sem efeito no jogo.
+/// seções sem tabela têm nota própria. A entrega das máscaras de roupa depende da sincronização no boot.
 /// Devolve `(notas, avisos)`: os avisos são o que fica de fora (`ModReport::avisos_do_xl`).
-fn analyze_xl(root: &Path, files: &[FileEntry]) -> (Vec<String>, Vec<String>) {
+fn analyze_xl(root: &Path, files: &[&FileEntry]) -> (Vec<String>, Vec<String>) {
     let mut notes = Vec::new();
     let mut avisos = Vec::new();
     for f in files.iter().filter(|f| f.kind == FileKind::Xl) {
@@ -312,8 +791,10 @@ fn analyze_xl(root: &Path, files: &[FileEntry]) -> (Vec<String>, Vec<String>) {
             }
         };
         let secoes = xl.secoes();
-        let (sem_tabela, com_tabela): (Vec<&SecaoXl>, Vec<&SecaoXl>) =
-            secoes.iter().filter(|s| s.entradas > 0).partition(|s| SECOES_SEM_TABELA.contains(&s.chave));
+        let (tags, demais): (Vec<&SecaoXl>, Vec<&SecaoXl>) =
+            secoes.iter().filter(|s| s.entradas > 0).partition(|s| s.chave == "overrides.tags");
+        let (sem_tabela, com_tabela): (Vec<_>, Vec<_>) =
+            demais.into_iter().partition(|s| SECOES_SEM_TABELA.contains(&s.chave));
         // O `factories` não tem tabela: o próprio jogo o aplica pelo `.json` que o BWMS grava (`xl_no_jogo`).
         let (no_jogo, com_tabela): (Vec<&SecaoXl>, Vec<&SecaoXl>) = com_tabela.into_iter().partition(|s| s.chave == "factories");
         let lista = |ss: &[&SecaoXl]| ss.iter().map(|s| format!("{} ×{}", s.chave, s.entradas)).collect::<Vec<_>>().join(", ");
@@ -323,7 +804,13 @@ fn analyze_xl(root: &Path, files: &[FileEntry]) -> (Vec<String>, Vec<String>) {
                 lista(&no_jogo)
             ));
         }
-        if com_tabela.is_empty() && sem_tabela.is_empty() && no_jogo.is_empty() {
+        if !tags.is_empty() {
+            notes.push(format!(
+                ".xl '{rel}': {} → as máscaras de roupa podem ser aplicadas se a configuração for gravada em {}. Confira o relatório de Mods após abrir o jogo.",
+                lista(&tags), crate::instalacao::xl_no_jogo::CONFIG_TAGS_DE_ROUPA
+            ));
+        }
+        if com_tabela.is_empty() && sem_tabela.is_empty() && no_jogo.is_empty() && tags.is_empty() {
             notes.push(format!(
                 ".xl '{rel}': sem operações de runtime — o(s) .archive carregam via Path A (provado in-game)."
             ));
@@ -363,13 +850,26 @@ pub fn classify(root: &Path) -> ModReport {
         .collect();
     risks.extend(scan_risks(root, &mut files, &nodes)); // pode reclassificar Mach-O
     let class = class_of(&files);
-    let deps = detect_deps(&files);
+    let regulares = files.iter().zip(&nodes).filter_map(|(f, n)| matches!(n, NodeKind::File).then_some(f));
+    let frameworks = frameworks_windows(root, true, regulares.clone().map(|f| root.join(&f.rel)));
+    let excluidos: Vec<_> = frameworks.keys().filter_map(|p| p.strip_prefix(root).ok()).collect();
+    let ativos: Vec<_> = regulares.filter(|f| !excluidos.iter().any(|p| f.rel.starts_with(p))).collect();
+    let deps = detect_deps(&ativos);
     let compat = compat_of(class, &deps);
-    let (mut notes, avisos_do_xl) = analyze_xl(root, &files);
+    let (mut notes, avisos_do_xl) = analyze_xl(root, &ativos);
+    for (copia, framework) in frameworks {
+        let caminho = copia.strip_prefix(root).unwrap_or(&copia);
+        let caminho = if caminho.as_os_str().is_empty() { Path::new(&name) } else { caminho };
+        if caminho.extension().is_some_and(|e| e.eq_ignore_ascii_case("reds")) {
+            notes.push(format!("O BWMS ignora o script duplicado de {framework} em '{}'.", caminho.display()));
+        } else {
+            notes.push(format!("O BWMS ignora o pacote Windows de {framework} em '{}' na pasta Mods, incluindo scripts, archives e .xl.", caminho.display()));
+        }
+    }
     // Sem esta nota o .lua some calado de quem lê só as notas.
     // A nota fala só do .lua. O destino do resto não é dela: o gate de risco pode barrar o pacote
     // inteiro, e o resto do mod (ex.: o settings.json do mod Lua) tem as regras da pasta Mods.
-    let n_lua = files.iter().filter(|f| f.kind == FileKind::Lua).count();
+    let n_lua = ativos.iter().filter(|f| f.kind == FileKind::Lua).count();
     if n_lua > 0 {
         notes.push(format!("{n_lua} .lua — mod Lua: o BWMS roda pela pasta Mods; o que depende de .dll não."));
     }
@@ -397,6 +897,148 @@ mod tests {
         for rel in ["r6/tweaks/a/z.toml", "red4ext/plugins/p/config.toml"] {
             assert_eq!(kind_of(Path::new(rel)), FileKind::Other, "{rel}");
         }
+    }
+
+    #[test]
+    fn pacote_windows_nao_promete_carregar_xl_mas_preserva_o_mod_ao_lado() {
+        let g = std::env::temp_dir().join(format!("bwms-classify-archive-xl-windows-{}", std::process::id()));
+        let axl = g.join("red4ext/plugins/ArchiveXL");
+        touch(&axl.join("Scripts/ArchiveXL.Global.reds"), "public native class ArchiveXL {}");
+        touch(&axl.join("Bundle/windows.xl"), "factories:\n  - mods\\windows.csv\n");
+        touch(&g.join("archive/pc/mod/equipment.xl"), "factories:\n  - mods\\equipment.csv\n");
+
+        let r = classify(&g);
+        assert_eq!(r.files.len(), 3);
+        assert!(r.notes.iter().any(|n| n.contains("ignora o pacote Windows de ArchiveXL")));
+        assert!(r.notes.iter().any(|n| n.contains("equipment.xl") && n.contains("o próprio jogo aplica")));
+        assert!(r.notes.iter().all(|n| !n.contains("windows.xl")));
+        assert!(r.deps.iter().all(|d| d.name != "redscript"));
+        std::fs::remove_dir_all(&g).unwrap();
+    }
+
+    #[test]
+    fn copia_e_hard_link_de_scripts_oficiais_nao_entram_no_scc_pelo_nome_alternativo() {
+        let jogo = std::env::temp_dir().join(format!("bwms-classify-hard-links-{}", std::process::id()));
+        let scripts = jogo.join("r6/scripts");
+        let oficial = jogo.join("red4ext/plugins/Codeware/Scripts/Codeware.Global.reds");
+        let outro = jogo.join("red4ext/plugins/Codeware/Scripts/OutfitIntegration.reds");
+        let base = scripts.join("API-Base.reds");
+        let copia = scripts.join("API-Copia.reds");
+        let tamanho_igual = scripts.join("API-Integracao.reds");
+        let integracao = scripts.join("Wardrobe.reds");
+        let em_mods = jogo.join("Mods/Compat/r6/scripts");
+        let copia_em_mods = em_mods.join("Ponte-UI.reds");
+        let integracao_em_mods = em_mods.join("Integracao.reds");
+        let conteudo = format!("public native class Codeware {{}}\n//{}", " ".repeat(9000));
+        touch(&oficial, &conteudo);
+        touch(&outro, "module OutfitIntegration");
+        touch(&tamanho_igual, &format!("{}!", &conteudo[..conteudo.len() - 1]));
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::hard_link(&oficial, &base).unwrap();
+        std::fs::copy(&oficial, &copia).unwrap();
+        std::fs::hard_link(&outro, &integracao).unwrap();
+        std::fs::create_dir_all(&em_mods).unwrap();
+        std::fs::copy(&oficial, &copia_em_mods).unwrap();
+        std::fs::copy(&tamanho_igual, &integracao_em_mods).unwrap();
+
+        assert_eq!(frameworks_em_conflito(&jogo), [
+            PathBuf::from("Mods/Compat/r6/scripts/Ponte-UI.reds"),
+            PathBuf::from("r6/scripts/API-Base.reds"),
+            PathBuf::from("r6/scripts/API-Copia.reds"),
+        ]);
+        let frameworks = FrameworksIsolados::detectar(&jogo);
+        let mut fontes: Vec<_> = frameworks.fontes(&scripts).filter(|(_, m)| m.is_file()).map(|(p, _)| p).collect();
+        fontes.sort();
+        assert_eq!(fontes, [tamanho_igual, integracao]);
+        assert!(frameworks.caminho_excluido(&copia_em_mods));
+        assert!(!frameworks.caminho_excluido(&integracao_em_mods));
+        assert_eq!(std::fs::read_to_string(&base).unwrap(), conteudo);
+        assert_eq!(std::fs::read_to_string(&copia).unwrap(), conteudo);
+        assert_eq!(std::fs::read_to_string(&copia_em_mods).unwrap(), conteudo);
+        std::fs::remove_dir_all(jogo).unwrap();
+    }
+
+    #[test]
+    fn bundle_windows_posto_direto_em_mods_requer_dll_e_script_do_framework() {
+        let g = std::env::temp_dir().join(format!("bwms-classify-frameworks-diretos-{}", std::process::id()));
+        let mods = g.join("Mods");
+        for framework in ["ArchiveXL", "Codeware", "TweakXL"] {
+            let pasta = mods.join(framework);
+            touch(&pasta.join(format!("{framework}.dll")), "DLL");
+            touch(&pasta.join(format!("Scripts/{framework}.Global.reds")), "// entrada do framework");
+            touch(&pasta.join("Bundle/vanilla.xl"), "factories:\n  - mods\\windows.csv\n");
+        }
+        let settings = mods.join("Mod Settings 0.2.38");
+        touch(&settings.join("mod_settings.dll"), "DLL");
+        touch(&settings.join("Module.reds"), "module ModSettingsModule");
+        let archivexl_renomeado = mods.join("ArchiveXL 1.28.8");
+        touch(&archivexl_renomeado.join("ArchiveXL.dll"), "DLL");
+        touch(&archivexl_renomeado.join("Scripts/ArchiveXL.Global.reds"), "// entrada do framework");
+        // Arquivos soltos não podem excluir a pasta Mods inteira.
+        touch(&mods.join("mod_settings.dll"), "DLL");
+        touch(&mods.join("Module.reds"), "module ModSettingsModule");
+        let comum = mods.join("Roupas");
+        touch(&comum.join("roupa.archive"), "archive");
+        touch(&comum.join("roupa.xl"), "factories:\n  - mods\\roupa.csv\n");
+        let aninhado = comum.join("ArchiveXL");
+        touch(&aninhado.join("ArchiveXL.dll"), "DLL");
+        touch(&aninhado.join("Scripts/ArchiveXL.Global.reds"), "// arquivo da subpasta do mod");
+
+        let leitura = crate::instalacao::apply::ler_pasta_mods(&g);
+        assert_eq!(leitura.frameworks_windows, BTreeMap::from([
+            (mods.join("ArchiveXL"), "ArchiveXL"),
+            (mods.join("Codeware"), "Codeware"),
+            (mods.join("TweakXL"), "TweakXL"),
+            (archivexl_renomeado, "ArchiveXL"),
+            (settings.clone(), "Mod Settings"),
+        ]));
+        assert!(classify(&settings).notes.iter().any(|n| n.contains("em 'Mod Settings 0.2.38'")));
+        assert!(leitura.arquivos.contains(&comum.join("roupa.archive")));
+        assert!(leitura.arquivos.contains(&comum.join("roupa.xl")));
+        assert!(leitura.arquivos.contains(&aninhado.join("Scripts/ArchiveXL.Global.reds")));
+
+        // O nome da pasta ou somente um dos marcadores não basta para isolar um mod.
+        let axl = mods.join("ArchiveXL");
+        std::fs::remove_file(axl.join("ArchiveXL.dll")).unwrap();
+        assert!(!crate::instalacao::apply::ler_pasta_mods(&g).frameworks_windows.contains_key(&axl));
+        touch(&axl.join("ArchiveXL.dll"), "DLL");
+        std::fs::remove_file(axl.join("Scripts/ArchiveXL.Global.reds")).unwrap();
+        touch(&axl.join("roupa.archive"), "archive");
+        touch(&axl.join("roupa.xl"), "factories:\n  - mods\\roupa.csv\n");
+        let leitura = crate::instalacao::apply::ler_pasta_mods(&g);
+        assert!(!leitura.frameworks_windows.contains_key(&axl));
+        assert!(leitura.arquivos.contains(&axl.join("roupa.archive")));
+        assert!(leitura.arquivos.contains(&axl.join("roupa.xl")));
+        std::fs::remove_dir_all(g).unwrap();
+    }
+
+    #[test]
+    fn pacote_com_scripts_movidos_preserva_os_outros_arquivos() {
+        let g = std::env::temp_dir().join(format!("bwms-classify-scripts-movidos-{}", std::process::id()));
+        let codeware = g.join("r6/scripts/Compat/Codeware.Global.reds");
+        let mod_real = g.join("r6/scripts/Compat/Wardrobe.reds");
+        let settings = g.join("r6/scripts/Compat/packed.reds");
+        let homonimo = g.join("extras/Codeware.Global.reds");
+        touch(&codeware, "public native class Codeware {}");
+        touch(&mod_real, "module Wardrobe");
+        touch(&settings, "module OutroMod");
+        touch(&homonimo, "arquivo fora de r6/scripts");
+        let leitura = crate::instalacao::apply::ler_mods_da_raiz(&g);
+        assert_eq!(leitura.frameworks_windows.get(&codeware), Some(&"Codeware"));
+        assert_eq!(leitura.frameworks_windows.len(), 1);
+        assert_eq!(leitura.arquivos, [homonimo, mod_real, settings]);
+        let r = classify(&g);
+        assert!(r.notes.iter().any(|n| n.contains("script duplicado de Codeware") && n.contains("r6/scripts/Compat/Codeware.Global.reds")));
+        std::fs::remove_dir_all(&g).unwrap();
+    }
+
+    #[test]
+    fn mod_settings_sem_dll_e_reconhecido_no_diretorio_do_pacote() {
+        let g = std::env::temp_dir().join(format!("bwms-classify-mod-settings-scripts-{}", std::process::id()));
+        touch(&g.join("red4ext/plugins/mod_settings/module.reds"), "module ModSettingsModule");
+        let r = classify(&g);
+        assert!(r.notes.iter().any(|n| n.contains("ignora o pacote Windows de Mod Settings")));
+        std::fs::remove_dir_all(&g).unwrap();
     }
 
     #[test]
@@ -439,11 +1081,29 @@ mod tests {
             let r = classify(&g);
             assert!(r.notes.iter().any(|n| n.contains(secao)), "{secao}: {:?}", r.notes);
             assert!(!r.notes.iter().any(|n| n.contains("sem operações")), "{secao}: {:?}", r.notes);
-            // a nota diz quem aplica pela lista do install: seção sem tabela não pode sair como aplicada
-            let esperado = if SECOES_SEM_TABELA.contains(secao) { "ainda não aplica" } else { "runtime do BWMS aplica" };
+            let esperado = match *secao {
+                "overrides.tags" => crate::instalacao::xl_no_jogo::CONFIG_TAGS_DE_ROUPA,
+                chave if SECOES_SEM_TABELA.contains(&chave) => "ainda não aplica",
+                _ => "runtime do BWMS aplica",
+            };
             assert!(r.notes.iter().any(|n| n.contains(secao) && n.contains(esperado)), "{secao}: {:?}", r.notes);
             let _ = std::fs::remove_dir_all(&g);
         }
+    }
+
+    #[test]
+    fn xl_com_tags_nao_promete_aplicacao_e_nao_oculta_limite_de_animations() {
+        let g = std::env::temp_dir().join(format!("bwms-classify-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&g);
+        touch(&g.join("x.archive"), "FAKE");
+        touch(&g.join("m.xl"), "overrides:\n  tags:\n    minha_tag:\n      manga: [ 1 ]\nanimations:\n  - entity: player_ma_tpp\n    set: m\\a.anims\n");
+        let r = classify(&g);
+        let tags: Vec<_> = r.notes.iter().filter(|n| n.contains("overrides.tags")).collect();
+        assert_eq!(tags.len(), 1, "{:?}", r.notes);
+        assert!(tags[0].contains("se a configuração for gravada"), "{:?}", r.notes);
+        assert!(!tags[0].contains("sem efeito"));
+        assert!(r.notes.iter().any(|n| n.contains("animations ×1") && n.contains("sem efeito")));
+        let _ = std::fs::remove_dir_all(&g);
     }
 
     #[test]

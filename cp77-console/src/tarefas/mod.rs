@@ -29,8 +29,19 @@ pub(crate) struct JobDeScript {
 }
 
 pub(crate) struct FilaDeScript {
-    pub(crate) fila: [u64; 16],
+    pub(crate) fila: crate::jogo::fila::FilaDeJobs,
     pub(crate) pendentes: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    dono: Option<DonoDaFila>,
+}
+
+struct DonoDaFila([u64; 2]);
+
+impl Drop for DonoDaFila {
+    fn drop(&mut self) {
+        if self.0[1] != 0 {
+            unsafe { crate::jogo::objetos::soltar_fraco(&mut self.0) };
+        }
+    }
 }
 
 pub(crate) static FILAS_DE_SCRIPT: Mutex<Vec<(u64, Box<FilaDeScript>)>> = Mutex::new(Vec::new());
@@ -92,56 +103,116 @@ pub(crate) fn fila_de_script_tirar(id: u64) -> Option<Box<FilaDeScript>> {
 }
 
 /// Um job de `funcao` no objeto, com um Handle forte dele até o corpo rodar.
-pub(crate) unsafe fn job_despachar(fila: &mut FilaDeScript, obj: *mut c_void, funcao: *mut c_void, args: [i32; 2], quantos: usize, com_grupo: bool) {
+unsafe fn job_despachar(
+    fila: &mut crate::jogo::fila::FilaDeJobs,
+    pendentes: &std::sync::Arc<std::sync::atomic::AtomicU32>,
+    obj: *mut c_void,
+    funcao: *mut c_void,
+    args: [i32; 2],
+    quantos: usize,
+    com_grupo: bool,
+) -> bool {
     let mut objeto = [0u64; 2];
     rtti::make_handle(objeto.as_mut_ptr() as *mut c_void, obj);
-    fila.pendentes.fetch_add(1, Ordering::SeqCst);
-    let job = Box::new(JobDeScript { objeto, funcao, args, quantos, com_grupo, pendentes: fila.pendentes.clone() });
-    crate::jogo::fila::fila_despachar_solto(&mut fila.fila, job_de_script_corpo, Box::into_raw(job) as *mut c_void);
+    if objeto[0] == 0 || objeto[1] == 0 {
+        crate::jogo::objetos::soltar_handle(&mut objeto);
+        return false;
+    }
+    pendentes.fetch_add(1, Ordering::SeqCst);
+    let job = Box::new(JobDeScript { objeto, funcao, args, quantos, com_grupo, pendentes: pendentes.clone() });
+    crate::jogo::fila::fila_despachar_solto(fila, job_de_script_corpo, Box::into_raw(job) as *mut c_void);
+    true
 }
 
 /// `BwmsJobQueueCreate(group) -> Uint64`: fila nova (grupo 0) ou no grupo do job atual; devolve o id.
 pub(crate) unsafe extern "C" fn tramp_job_queue_create(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let a = rtti::read_params_consuming(current_native_func(), frame);
     let grupo = a.first().map_or(0, |(v, _)| *v);
-    let fila = Box::new(FilaDeScript { fila: crate::jogo::fila::fila_de_jobs(grupo as *const c_void), pendentes: Default::default() });
+    write_uint_ret(out, criar_fila_de_script(grupo, None), 8);
+}
+
+pub(crate) unsafe extern "C" fn tramp_job_queue_create_managed(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let (a, dono_do_argumento) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    let grupo = a.get(1).map_or(0, |(v, _)| *v);
+    let mut dono = DonoDaFila([0; 2]);
+    let valido = dono_do_argumento.as_ref().is_some_and(|d| rtti::make_weak_handle(dono.0.as_mut_ptr().cast(), d.objeto()));
+    let id = if valido { criar_fila_de_script(grupo, Some(dono)) } else { 0 };
+    write_uint_ret(out, id, 8);
+}
+
+unsafe fn criar_fila_de_script(grupo: u64, dono: Option<DonoDaFila>) -> u64 {
+    let Some(fila) = crate::jogo::fila::fila_de_jobs(grupo as *const c_void) else { return 0 };
+    let mut fila = Box::new(FilaDeScript {
+        fila,
+        pendentes: Default::default(),
+        dono,
+    });
     let id = JOB_PROXIMO_ID.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut filas) = FILAS_DE_SCRIPT.lock() {
         filas.push((id, fila));
+        return id;
     }
-    write_uint_ret(out, id, 8);
+    crate::jogo::fila::fila_fechar(&mut fila.fila);
+    0
+}
+
+pub(crate) fn fechar_filas_sem_dono() {
+    static VOLTAS: AtomicU64 = AtomicU64::new(0);
+    if !crate::tempo::a_cada(VOLTAS.fetch_add(1, Ordering::Relaxed), 120) {
+        return;
+    }
+    let expiradas: Vec<_> = {
+        let Ok(mut filas) = FILAS_DE_SCRIPT.lock() else { return };
+        filas.extract_if(.., |(_, fila)| {
+            fila.dono.as_ref().is_some_and(|dono| unsafe { !crate::jogo::objetos::fraco_vivo(dono.0[1]) })
+        }).collect()
+    };
+    for (_, mut fila) in expiradas {
+        // Cada job despachado ainda detém seu próprio objeto quando a fila fecha.
+        unsafe { crate::jogo::fila::fila_fechar(&mut fila.fila) };
+    }
 }
 
 /// `BwmsJobQueueDispatch(queue, job, size, batch) -> Bool`: sem tamanho, `Handle()` ou `Handle(group)`; com tamanho, `Handle(from, to[, group])` por lote
 /// (lote 0 = até 16 jobs) e `Finish(size[, group])` ou `Finish()` depois. Falso sem fila, sem objeto ou com assinatura que não bate.
 pub(crate) unsafe extern "C" fn tramp_job_queue_dispatch(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let a = rtti::read_params_consuming(current_native_func(), frame);
+    use crate::jogo::fila::fila_despachar_etapa;
+
+    let (a, referencia) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 1, None);
     let g = |k: usize| a.get(k).map_or(0, |(v, _)| *v);
-    let (id, obj, tamanho, lote) = (g(0), g(1) as *mut c_void, g(2) as u32 as i32, g(3) as u32 as i32);
-    let ok = !obj.is_null()
-        && rtti::sane(obj)
-        && fila_de_script(id, |fila| {
+    let (id, tamanho, lote) = (g(0), g(2) as u32 as i32, g(3) as u32 as i32);
+    let ok = referencia.as_ref().is_some_and(|referencia| {
+        let obj = referencia.objeto();
+        fila_de_script(id, |fila| {
+            let pendentes = &fila.pendentes;
+            let fila = &mut fila.fila;
             if tamanho <= 0 {
                 let Some((handle, grupo)) = job_metodo(obj, "Handle", 0) else { return false };
-                job_despachar(fila, obj, handle, [0, 0], 0, grupo);
-                return true;
+                return fila_despachar_etapa(fila, |fila| job_despachar(fila, pendentes, obj, handle, [0, 0], 0, grupo));
             }
             let Some((handle, grupo)) = job_metodo(obj, "Handle", 2) else { return false };
             let fim = job_metodo(obj, "Finish", 1).map(|(f, g)| (f, 1, g)).or_else(|| job_metodo(obj, "Finish", 0).map(|(f, g)| (f, 0, g)));
-            let passo = if lote > 0 { lote } else { (tamanho + 15) / 16 }.max(1);
-            let mut de = 0;
-            while de < tamanho {
-                let ate = (de + passo).min(tamanho);
-                job_despachar(fila, obj, handle, [de, ate], 2, grupo);
-                de = ate;
+            let passo = if lote > 0 { lote } else { (tamanho - 1) / 16 + 1 };
+            if !fila_despachar_etapa(fila, |fila| {
+                let mut de: i32 = 0;
+                while de < tamanho {
+                    let ate = de.saturating_add(passo).min(tamanho);
+                    if !job_despachar(fila, pendentes, obj, handle, [de, ate], 2, grupo) {
+                        return false;
+                    }
+                    de = ate;
+                }
+                true
+            }) {
+                return false;
             }
             if let Some((finish, quantos, grupo_fim)) = fim {
-                crate::jogo::fila::fila_sincronizar(&mut fila.fila);
-                job_despachar(fila, obj, finish, [tamanho, 0], quantos, grupo_fim);
+                return fila_despachar_etapa(fila, |fila| job_despachar(fila, pendentes, obj, finish, [tamanho, 0], quantos, grupo_fim));
             }
             true
         })
-        .unwrap_or(false);
+        .unwrap_or(false)
+    });
     write_bool_ret(out, ok);
 }
 
@@ -204,7 +275,11 @@ pub(crate) unsafe fn jobhandle_concluido(job: u64) -> bool {
     if job == 0 {
         return true;
     }
-    let concluido: unsafe extern "C" fn(*const u64) -> bool = std::mem::transmute(crate::rebase(crate::jogo::fila::TAREFA_TERMINOU_VM));
+    let endereco = crate::rebase(crate::jogo::fila::TAREFA_TERMINOU_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let concluido: unsafe extern "C" fn(*const u64) -> bool = std::mem::transmute(endereco);
     concluido(&job)
 }
 
@@ -225,7 +300,11 @@ pub(crate) unsafe fn jobhandle_esperar(job: u64, ms: u64) -> bool {
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn jobhandle_soltar(job: &mut u64) {
     if *job != 0 {
-        let destruir: unsafe extern "C" fn(*mut u64) = std::mem::transmute(crate::rebase(JOBHANDLE_DESTRUIR_VM));
+        let endereco = crate::rebase(JOBHANDLE_DESTRUIR_VM);
+        if endereco.is_null() {
+            return;
+        }
+        let destruir: unsafe extern "C" fn(*mut u64) = std::mem::transmute(endereco);
         destruir(job);
         *job = 0;
     }
@@ -238,9 +317,8 @@ pub(crate) unsafe fn jobhandle_soltar(job: &mut u64) {
 // `SyncWait`. `SyncWaitUntilFinished` aqui é no-op porque o trabalho já terminou quando `DispatchJob` devolve. Classe facade 100% estática
 // (`register_type_min` + `register_facade_methods`): sem instância, sem forja com parent.
 pub(crate) unsafe extern "C" fn tramp_jobqueue_dispatchjob(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let job = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (_, referencia) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    let job = referencia.as_ref().map_or(std::ptr::null_mut(), rtti::ReferenciaDoArgumento::objeto);
     let mut ok = false;
     if !job.is_null() && rtti::sane(job) {
         if let Some(rf) = rtti::resolve_in_class(rtti::class_of(job), "Handle") {
@@ -274,4 +352,27 @@ pub unsafe fn register_jobqueue_facade(reg: &Registry) -> String {
     )
 }
 
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::rtti::ReferenciaDoArgumento;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn argumento_temporario_vive_ate_o_job_receber_sua_propria_referencia() {
+        let objeto = Box::new(0u64);
+        let bloco = [AtomicU32::new(1), AtomicU32::new(1)];
+        let handle = [(&*objeto as *const u64) as u64, bloco.as_ptr() as u64];
+
+        let referencia = unsafe { ReferenciaDoArgumento::reter(handle) }.expect("referência viva antes do destrutor do frame");
+        assert_eq!(bloco[0].fetch_sub(1, Ordering::SeqCst), 2, "a VM pode soltar a única ref do chamador");
+        assert_eq!(bloco[0].load(Ordering::SeqCst), 1);
+        assert_eq!(referencia.objeto() as u64, handle[0]);
+
+        assert!(unsafe { crate::jogo::objetos::travar_fraco(handle[1]) }, "o despachante retém o job");
+        drop(referencia);
+        assert_eq!(bloco[0].fetch_sub(1, Ordering::SeqCst), 1, "só o handle do despachante continua vivo");
+        assert!(unsafe { ReferenciaDoArgumento::reter(handle) }.is_none(), "não ressuscita a referência expirada");
+    }
+}
 

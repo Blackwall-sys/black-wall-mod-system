@@ -1,27 +1,6 @@
-// bwms-text-input.reds — campo de texto do BWMS, 2026-09-13.
-//
-// PARA QUE SERVE: digitar texto numa UI de mod — nome de preset, busca numa lista, valor de uma opção. Com foco, o campo recebe a tecla pelo
-// `OnBwmsInputKey` (`#176`), edita pelo modelo do BWMS (`BwmsTextEdit`: buffer, cursor e seleção em codepoint, no Rust) e desenha texto, seleção e caret
-// com as larguras do `BwmsTextMeasurer` (115c).
-//
-// TECLAS (só no aperto): caractere insere; Backspace e Delete apagam, a seleção primeiro; setas andam, por palavra com Ctrl e estendendo a seleção com
-// Shift; Home e End vão às pontas; Ctrl+A seleciona tudo; Ctrl+C copia, Ctrl+X recorta e Ctrl+V cola pelo clipboard do jogo (`#100`); Enter avisa quem
-// ouve `OnSubmit`. `HandleKey` é a mesma decisão pra quem já tem a tecla na mão. Campo desabilitado ignora tecla.
-//
-// FOCO: o motor só entrega tecla ao widget com foco, e só grava o foco num widget que aceita foco. `Focus(controller)` liga a marca e pede o foco a um
-// game controller qualquer; `Blur(controller)` devolve.
-//
-// VARIANTES: `DecorateFrame` recebe a moldura antes do primeiro layout (camadas penduradas no índice 0 ficam atrás do texto) e `OnStateChanged` roda a
-// cada mudança de foco, hover ou desabilitado. `m_padding` afasta o texto da borda. `BwmsHubTextInput` é a variante com a cara dos menus do jogo.
-//
-// DONO: como toda `BwmsUIController`, o widget guarda o controller só por referência fraca — quem cria o campo segura um `ref<BwmsTextInput>`.
-//
-// USO: `let campo = BwmsTextInput.Create(420.0, 38); campo.Mount(raiz); campo.OnChange(this, n"OnTexto"); campo.Focus(controller);`
-//
-// Sem `Viewport` próprio: o conteúdo desloca por `SetTranslation` com o deslocamento que o modelo calcula.
-
 public class BwmsTextInput extends BwmsUIController {
     private let m_editor: ref<BwmsTextEdit>;
+    private let m_limiteDeTexto: Int32;
     private let m_measurer: ref<BwmsTextMeasurer>;
     private let m_content: ref<inkCanvas>;
     private let m_text: ref<inkText>;
@@ -40,6 +19,7 @@ public class BwmsTextInput extends BwmsUIController {
     protected let m_padding: Float;
     protected let m_fontSize: Int32;
     protected let m_focused: Bool;
+    private let m_selectAllOnFocus: Bool;
     protected let m_hovered: Bool;
     protected let m_disabled: Bool;
 
@@ -71,10 +51,17 @@ public class BwmsTextInput extends BwmsUIController {
         frame.SetInteractive(true);
         frame.SetSupportFocus(true);
 
+        let viewport: ref<inkScrollArea> = new inkScrollArea();
+        viewport.SetName(n"bwms_viewport");
+        viewport.SetAnchor(inkEAnchor.Fill);
+        viewport.SetMargin(this.m_padding, 0.0, this.m_padding, 0.0);
+        viewport.SetUseInternalMask(true);
+        viewport.Reparent(frame);
+
         let content: ref<inkCanvas> = new inkCanvas();
         content.SetName(n"content");
         content.SetSize(new Vector2(this.m_width, this.m_height));
-        content.Reparent(frame);
+        content.Reparent(viewport);
 
         let selection: ref<inkRectangle> = new inkRectangle();
         selection.SetName(n"selection");
@@ -111,10 +98,13 @@ public class BwmsTextInput extends BwmsUIController {
 
     protected cb func OnInitialize() -> Bool {
         this.OnSelf(n"OnBwmsInputKey", n"OnKey");
+        this.OnSelf(n"OnFocusReceived", n"BwmsAoReceberFoco");
+        this.OnSelf(n"OnFocusLost", n"BwmsAoPerderFoco");
         this.OnSelf(n"OnHoverOver", n"OnFrameHoverOver");
         this.OnSelf(n"OnHoverOut", n"OnFrameHoverOut");
         let measurer: ref<BwmsTextMeasurer> = BwmsTextMeasurer.Create();
         measurer.SetFont(BwmsTextMeasurer.DefaultFont(), this.m_fontSize);
+        measurer.SetLetterCase(this.m_text.GetLetterCase());
         measurer.Mount(this.m_frame);
         measurer.OnReady(this, n"OnMeasured");
         this.m_measurer = measurer;
@@ -123,6 +113,8 @@ public class BwmsTextInput extends BwmsUIController {
     }
 
     protected cb func OnUninitialize() -> Bool {
+        this.AtualizarFoco(false);
+        this.m_selectAllOnFocus = false;
         if IsDefined(this.m_editor) {
             this.m_editor.Fechar();
             this.m_editor = null;
@@ -130,41 +122,90 @@ public class BwmsTextInput extends BwmsUIController {
         return true;
     }
 
-    // O editor do campo. `OnUninitialize` solta o id e o `MountAt` não roda `OnCreate` de novo: um campo remontado abre um editor
-    // novo no primeiro uso, em vez de editar um id que o Rust já soltou (no-op).
     private func Editor() -> ref<BwmsTextEdit> {
         if !IsDefined(this.m_editor) {
             this.m_editor = BwmsTextEdit.Abrir();
+            if this.m_limiteDeTexto > 0 {
+                this.m_editor.DefinirLimite(this.m_limiteDeTexto);
+            }
         }
         return this.m_editor;
     }
 
-    // Camadas extras na moldura, antes do primeiro layout. A base não tem nenhuma.
     protected func DecorateFrame(frame: ref<inkCanvas>) -> Void {}
 
-    // Foco, hover ou desabilitado mudou. A base só mostra ou esconde o caret.
     protected func OnStateChanged() -> Void {
         this.m_caret.SetVisible(this.m_focused && !this.m_disabled);
+        if !this.m_focused || this.m_disabled {
+            this.m_selection.SetVisible(false);
+        }
     }
 
-    // --- Foco e estado ------------------------------------------------------------------------
-
     public func Focus(controller: ref<inkGameController>) -> Void {
+        if this.m_disabled || !IsDefined(controller) || !IsDefined(this.m_frame) {
+            return;
+        }
         this.m_frame.SetSupportFocus(true);
         controller.RequestSetFocus(this.m_frame);
-        this.m_focused = true;
-        this.OnStateChanged();
-        this.Layout();
+        let foco: Int32 = BwmsInkSystemFocusIs(this.m_frame);
+        if foco == 1 {
+            this.AtualizarFoco(true);
+        }
+    }
+
+    public func RequestSetFocus() -> Void {
+        if !this.m_disabled && IsDefined(this.m_frame) && BwmsInkSystemSetFocus(this.m_frame) {
+            this.AtualizarFoco(true);
+        }
     }
 
     public func Blur(controller: ref<inkGameController>) -> Void {
-        controller.RequestSetFocus(null);
-        this.m_focused = false;
+        let foco: Int32 = BwmsInkSystemFocusIs(this.m_frame);
+        if foco == 1 && IsDefined(controller) {
+            controller.RequestSetFocus(null);
+            foco = BwmsInkSystemFocusIs(this.m_frame);
+        }
+        if foco == -1 || foco == 0 {
+            this.AtualizarFoco(false);
+        }
+    }
+
+    protected cb func BwmsAoReceberFoco(evt: ref<inkEvent>) -> Bool {
+        this.AtualizarFoco(true);
+        return false;
+    }
+
+    protected cb func BwmsAoPerderFoco(evt: ref<inkEvent>) -> Bool {
+        this.AtualizarFoco(false);
+        return false;
+    }
+
+    protected func AtualizarFoco(focado: Bool) -> Void {
+        if (focado && this.m_disabled) || Equals(this.m_focused, focado) {
+            return;
+        }
+        this.m_focused = focado;
         this.OnStateChanged();
+        if focado {
+            this.LayoutSeMedido();
+        }
     }
 
     public func SetDisabled(disabled: Bool) -> Void {
         this.m_disabled = disabled;
+        if disabled {
+            this.m_focused = false;
+            this.m_hovered = false;
+        }
+        if IsDefined(this.m_frame) {
+            if disabled {
+                let foco: Int32 = BwmsInkSystemFocusIs(this.m_frame);
+                if foco == 1 {
+                    BwmsInkSystemResetFocus();
+                }
+            }
+            this.m_frame.SetSupportFocus(!disabled);
+        }
         this.OnStateChanged();
     }
 
@@ -176,12 +217,22 @@ public class BwmsTextInput extends BwmsUIController {
         return this.m_hovered;
     }
 
+    public func SetWidth(width: Float) -> Void {
+        if !(width > 0.0) || !IsDefined(this.m_frame) || !IsDefined(this.m_content) {
+            return;
+        }
+        this.m_width = width;
+        this.m_frame.SetWidth(width);
+        this.m_content.SetWidth(width);
+        this.LayoutSeMedido();
+    }
+
     public func IsDisabled() -> Bool {
         return this.m_disabled;
     }
 
     protected cb func OnFrameHoverOver(evt: ref<inkPointerEvent>) -> Bool {
-        this.m_hovered = true;
+        this.m_hovered = !this.m_disabled;
         this.OnStateChanged();
         return false;
     }
@@ -192,15 +243,43 @@ public class BwmsTextInput extends BwmsUIController {
         return false;
     }
 
-    // --- Texto --------------------------------------------------------------------------------
-
     public func SetText(text: String) -> Void {
-        this.Editor().DefinirTexto(text);
+        this.DefinirTexto(text, false);
+    }
+
+    protected final func DefinirTexto(text: String, cursorNoInicio: Bool) -> Void {
+        let editor: ref<BwmsTextEdit> = this.Editor();
+        editor.DefinirTexto(text);
+        if cursorNoInicio {
+            editor.DefinirCursor(0);
+        }
         this.Refresh();
+    }
+
+    public func SetMaxLength(maxLength: Int32) -> Void {
+        let editor: ref<BwmsTextEdit> = this.Editor();
+        this.m_limiteDeTexto = maxLength;
+        let mudou: Int32 = editor.DefinirLimite(maxLength);
+        if (mudou & BwmsTextEditMudou.Texto()) != 0 {
+            this.Refresh();
+        }
+    }
+
+    public func GetMaxLength() -> Int32 {
+        return this.m_limiteDeTexto;
     }
 
     public func GetText() -> String {
         return this.Editor().Texto();
+    }
+
+    protected func DefinirCaixaVisual(caixa: textLetterCase) -> Void {
+        if Equals(this.m_text.GetLetterCase(), caixa) {
+            return;
+        }
+        this.m_text.SetLetterCase(caixa);
+        this.m_measurer.SetLetterCase(caixa);
+        this.m_measurer.Queue(this.GetText());
     }
 
     public func GetSelectedText() -> String {
@@ -211,6 +290,64 @@ public class BwmsTextInput extends BwmsUIController {
         return this.Editor().Cursor();
     }
 
+    public func SetCaretPosition(position: Int32) -> Void {
+        let mudou: Int32 = this.Editor().DefinirCursor(position);
+        if mudou != 0 {
+            this.LayoutSeMedido();
+        }
+    }
+
+    public func PosicionarCursorNoClique(posicao: Vector2) -> Void {
+        let texto: String = this.GetText();
+        let limite: Int32 = this.Editor().Comprimento();
+        if this.m_measurer.IsBusy() || this.m_measurer.Offset(texto, limite) < 0.0 {
+            return;
+        }
+        let x: Float = WidgetUtils.GlobalToLocal(this.m_content, posicao).X;
+        let inicio: Int32 = 0;
+        while inicio < limite {
+            let meio: Int32 = inicio + (limite - inicio) / 2;
+            let esquerda: Float = this.m_measurer.Offset(texto, meio);
+            let direita: Float = this.m_measurer.Offset(texto, meio + 1);
+            if x <= (esquerda + direita) * 0.5 {
+                limite = meio;
+            } else {
+                inicio = meio + 1;
+            }
+        }
+        this.SetCaretPosition(inicio);
+    }
+
+    public func SetCaretToEnd() -> Void {
+        let mudou: Int32 = this.Editor().Mover(BwmsTextEditMov.Fim(), false);
+        if mudou != 0 {
+            this.LayoutSeMedido();
+        }
+    }
+
+    public func SetCaretToStart() -> Void {
+        let mudou: Int32 = this.Editor().Mover(BwmsTextEditMov.Inicio(), false);
+        if mudou != 0 {
+            this.LayoutSeMedido();
+        }
+    }
+
+    public func SelectAll() -> Void {
+        if this.m_focused {
+            this.SelecionarComCaretNoInicio();
+            this.LayoutSeMedido();
+        } else {
+            this.m_selectAllOnFocus = true;
+        }
+    }
+
+    private func SelecionarComCaretNoInicio() -> Void {
+        let editor: ref<BwmsTextEdit> = this.Editor();
+        editor.Mover(BwmsTextEditMov.Fim(), false);
+        editor.Mover(BwmsTextEditMov.Inicio(), true);
+        this.m_selectAllOnFocus = false;
+    }
+
     public func GetSelectionStart() -> Int32 {
         return this.Editor().SelecaoInicio();
     }
@@ -219,7 +356,6 @@ public class BwmsTextInput extends BwmsUIController {
         return this.Editor().SelecaoFim();
     }
 
-    // Posição do caret no conteúdo, em unidades de layout, e o deslocamento do conteúdo (negativo com o caret além da borda direita).
     public func GetCaretOffset() -> Float {
         return this.m_caretX;
     }
@@ -238,8 +374,6 @@ public class BwmsTextInput extends BwmsUIController {
         this.m_submitFn = functionName;
     }
 
-    // --- Teclas -------------------------------------------------------------------------------
-
     protected cb func OnKey(evt: ref<BwmsInkKeyEvent>) -> Bool {
         let action: Int32 = EnumInt(evt.GetAction());
         if action != 1 {
@@ -254,9 +388,16 @@ public class BwmsTextInput extends BwmsUIController {
         return handled;
     }
 
+    protected func PrepararCaractere(caractere: String) -> String {
+        return caractere;
+    }
+
     public func HandleKey(key: Int32, character: String, isCharacter: Bool, shift: Bool, ctrl: Bool) -> Bool {
         if this.m_disabled {
             return false;
+        }
+        if this.m_focused && this.m_selectAllOnFocus {
+            this.SelecionarComCaretNoInicio();
         }
         let handled: Bool = true;
         let changed: Int32 = 0;
@@ -271,7 +412,6 @@ public class BwmsTextInput extends BwmsUIController {
             let cut: String = this.Editor().Recortar();
             if StrLen(cut) > 0 {
                 BwmsSetClipboardText(cut);
-                // Recorte não vazio tirou a seleção do texto: texto e caret mudaram.
                 changed = BwmsTextEditMudou.Texto() | BwmsTextEditMudou.Caret();
             }
         } else if ctrl && key == 86 {
@@ -297,29 +437,20 @@ public class BwmsTextInput extends BwmsUIController {
                 BwmsCallMethod(target, this.m_submitFn);
             }
         } else if isCharacter && !ctrl {
-            changed = this.Editor().Inserir(character);
+            let caractere: String = this.PrepararCaractere(character);
+            changed = this.Editor().Inserir(caractere);
         } else {
             handled = false;
         }
-        // Texto mudou: widget, medidor e quem ouve `OnChange`. Só caret ou seleção, com o medidor ocioso: layout na hora, com as larguras que ele
-        // já tem. Com o medidor ocupado, o `OnMeasured` do fim da fila faz o layout: aqui o `Offset` de um caractere pendente depois do caret dá
-        // -1 e zeraria o deslocamento. Nada: nada (Home no início, Ctrl+C, Enter), sem refazer o desenho nem avisar quem ouve.
         let textChanged: Int32 = BwmsTextEditMudou.Texto();
         if (changed & textChanged) != 0 {
             this.Refresh();
         } else if changed != 0 {
-            let measuring: Bool = this.m_measurer.IsBusy();
-            if !measuring {
-                this.Layout();
-            }
+            this.LayoutSeMedido();
         }
         return handled;
     }
 
-    // --- Desenho ------------------------------------------------------------------------------
-
-    // Texto novo no widget e na fila do medidor; o layout sai quando as larguras chegam (na hora, se todas já são conhecidas). Avisa quem ouve
-    // `OnChange`.
     private func Refresh() -> Void {
         let text: String = this.Editor().Texto();
         this.m_text.SetText(text);
@@ -331,11 +462,20 @@ public class BwmsTextInput extends BwmsUIController {
     }
 
     protected cb func OnMeasured() -> Bool {
-        this.Layout();
+        this.LayoutSeMedido();
         return true;
     }
 
-    // Caret, seleção e deslocamento pelas larguras medidas. Com algum caractere ainda sem largura, espera o próximo aviso do medidor.
+    private func LayoutSeMedido() -> Void {
+        if this.m_focused && this.m_selectAllOnFocus {
+            this.SelecionarComCaretNoInicio();
+        }
+        if this.m_measurer.IsBusy() {
+            return;
+        }
+        this.Layout();
+    }
+
     private func Layout() -> Void {
         let text: String = this.Editor().Texto();
         let cursor: Int32 = this.Editor().Cursor();
@@ -349,10 +489,10 @@ public class BwmsTextInput extends BwmsUIController {
         let scroll: Float = BwmsTextEditScroll(contentWidth, window, caretX, BwmsTextInput.CaretWidth(), this.m_scroll);
         this.m_scroll = scroll;
         this.m_caretX = caretX;
-        this.m_content.SetTranslation(this.m_padding + scroll, 0.0);
+        this.m_content.SetTranslation(scroll, 0.0);
         this.m_caret.SetTranslation(caretX, 0.0);
         let hasSelection: Bool = this.Editor().TemSelecao();
-        if hasSelection {
+        if hasSelection && this.m_focused && !this.m_disabled {
             let start: Float = this.m_measurer.Offset(text, this.Editor().SelecaoInicio());
             let end: Float = this.m_measurer.Offset(text, this.Editor().SelecaoFim());
             this.m_selection.SetTranslation(start, 0.0);

@@ -38,6 +38,7 @@ pub struct ResourcePatch {
     pub props: Vec<String>,
     pub includes: Vec<String>,
     pub excludes: Vec<String>,
+    pub order: i32,
 }
 
 /// Um par de `resource.link`: o loader que pede `pedido` recebe `servido`. Um por item, na ordem do YAML. A forma do YAML decide qual lado é a
@@ -99,6 +100,15 @@ pub struct PuppetStateConfig {
 pub struct CustomizationConfig {
     pub male_options: Vec<String>,
     pub female_options: Vec<String>,
+    pub olhos: Vec<CustomizacaoOlho>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomizacaoOlho {
+    pub feminino: bool,
+    pub caminho: String,
+    pub aparencia: String,
+    pub icone: String,
 }
 
 /// Uma entrada de `animations[]`. `entity`: nomes de
@@ -241,7 +251,7 @@ pub struct QuestPhaseMod {
 
 /// Um override de tag de garment (`overrides.tags.<tag>.<component>` → máscara de chunks;
 /// a chave de TOPO real é `overrides`, não `garment`, lida direto da raiz do documento).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GarmentOverrideTag {
     pub tag: String,
     pub components: Vec<(String, ChunkMask)>,
@@ -400,7 +410,7 @@ fn parse_resource(node: &Node, xl: &mut XlFile) {
         for (path, def) in patch {
             let mut p = ResourcePatch { patch: path.clone(), ..Default::default() };
             if def.as_map().is_some() {
-                // forma mapa: { props: [..], targets: [..] }
+                // forma mapa: { props: [..], targets: [..], order: 0 }
                 if let Some(props) = def.get("props") {
                     p.props = to_str_list(props);
                 }
@@ -410,6 +420,12 @@ fn parse_resource(node: &Node, xl: &mut XlFile) {
                         p.excludes = list;
                     } else {
                         p.includes = list;
+                    }
+                }
+                if let Some(order) = def.get("order") {
+                    match order.as_str().and_then(|s| s.parse::<i32>().ok()) {
+                        Some(n) => p.order = n,
+                        None => xl.issues.push(format!("resource.patch.{path}.order: inteiro inválido (usando 0)")),
                     }
                 }
             } else if def.as_seq().is_some() {
@@ -492,8 +508,8 @@ fn mascara_da_lista(show: bool, itens: &[Node]) -> Result<ChunkMask, &'static st
     to_u8_list(itens).and_then(|chunks| ChunkMask::from_chunks(show, &chunks)).ok_or(CHUNK_INVALIDO)
 }
 
-/// Valor de um componente de `overrides.tags.<tag>`: lista nua = esconder; mapa = `hide` (se presente, mesmo inválido) senão `show`, com lista
-/// de chunks ou número (os bits dos chunks); texto numérico = a máscara já pronta, gravada crua.
+/// Valor de um componente de `overrides.tags.<tag>`: lista nua = esconder; mapa = `hide` (se presente, mesmo inválido) senão `show`.
+/// Um número dentro ou fora do mapa já é a máscara final. Só uma lista de chunks precisa ser convertida.
 fn mascara_do_componente(valor: &Node) -> Result<ChunkMask, &'static str> {
     match &valor.kind {
         Kind::Seq(itens) => mascara_da_lista(false, itens),
@@ -506,9 +522,7 @@ fn mascara_do_componente(valor: &Node) -> Result<ChunkMask, &'static str> {
             };
             match &op.kind {
                 Kind::Seq(itens) => mascara_da_lista(show, itens),
-                Kind::Scalar(s) => {
-                    parse_u64(s).map(|bits| ChunkMask { show, mask: crate::override_state::mascara_de_bits(show, bits) }).ok_or(MASCARA_INVALIDA)
-                }
+                Kind::Scalar(s) => parse_u64(s).map(|mask| ChunkMask { show, mask }).ok_or(MASCARA_INVALIDA),
                 Kind::Map(_) => Err(MASCARA_INVALIDA),
             }
         }
@@ -607,7 +621,12 @@ fn parse_quest_phase(node: &Node, xl: &mut XlFile) {
 /// `player.bodyTypes`.
 fn parse_puppet_state(node: &Node, xl: &mut XlFile) {
     let Some(body_types) = node.get("bodyTypes") else { return };
-    let list = lista_com_aviso(body_types, "player.bodyTypes", &mut xl.issues);
+    let mut list = lista_com_aviso(body_types, "player.bodyTypes", &mut xl.issues);
+    let antes = list.len();
+    list.retain(|nome| crate::tabelas::TipoDeCorpo::valido(nome.trim()));
+    if antes != list.len() {
+        xl.issues.push("player.bodyTypes: nomes de tipos de corpo inválidos foram ignorados".into());
+    }
     if !list.is_empty() {
         xl.puppet_state = Some(PuppetStateConfig { body_types: list });
     }
@@ -617,8 +636,29 @@ fn parse_puppet_state(node: &Node, xl: &mut XlFile) {
 fn parse_customization(node: &Node, xl: &mut XlFile) {
     let male = node.get("male").map(|n| lista_com_aviso(n, "customizations.male", &mut xl.issues)).unwrap_or_default();
     let female = node.get("female").map(|n| lista_com_aviso(n, "customizations.female", &mut xl.issues)).unwrap_or_default();
-    if !male.is_empty() || !female.is_empty() {
-        xl.customization = Some(CustomizationConfig { male_options: male, female_options: female });
+    let mut olhos = Vec::new();
+    for (feminino, chave) in [(false, "maleEyes"), (true, "femaleEyes")] {
+        let Some(entradas) = node.get(chave) else { continue };
+        let Some(entradas) = entradas.as_seq() else {
+            xl.issues.push(format!("customizations.{chave}: use uma lista de opções"));
+            continue;
+        };
+        for (i, entrada) in entradas.iter().enumerate() {
+            let campo = |nome| entrada.get(nome).and_then(Node::as_str).map(str::trim).unwrap_or_default();
+            let descricao = crate::tabelas::OlhoExtra {
+                feminino, caminho: campo("resource"), aparencia: campo("appearance"), icone: campo("icon"),
+            };
+            if !descricao.valida() || entrada.get("icon").is_some_and(|n| n.as_str().is_none()) {
+                xl.issues.push(format!("customizations.{chave}[{i}]: informe resource (.app) e appearance (nome único) válidos"));
+                continue;
+            }
+            olhos.push(CustomizacaoOlho {
+                feminino, caminho: descricao.caminho.into(), aparencia: descricao.aparencia.into(), icone: descricao.icone.into(),
+            });
+        }
+    }
+    if !male.is_empty() || !female.is_empty() || !olhos.is_empty() {
+        xl.customization = Some(CustomizationConfig { male_options: male, female_options: female, olhos });
     }
 }
 
@@ -993,8 +1033,8 @@ impl XlFile {
             secao("player.bodyTypes", puppet_state.as_ref().map_or(0, |ps| ps.body_types.len()), puppet_state.iter().map(|ps| ps.body_types.join(", ")).collect()),
             secao(
                 "customizations",
-                customization.as_ref().map_or(0, |c| c.male_options.len() + c.female_options.len()),
-                customization.iter().map(|c| format!("{} male, {} female", c.male_options.len(), c.female_options.len())).collect(),
+                customization.as_ref().map_or(0, |c| c.male_options.len() + c.female_options.len() + c.olhos.len()),
+                customization.iter().map(|c| format!("{} male, {} female, {} eyes", c.male_options.len(), c.female_options.len(), c.olhos.len())).collect(),
             ),
             secao(
                 "animations",
@@ -1183,15 +1223,15 @@ mod tests {
         assert!(xl.issues[1].starts_with("resource.fix.u.mesh: formato inválido (entrada ignorada)"), "{}", xl.issues[1]);
         assert!(!crate::instalacao::tabelas_de_runtime::emit_resfixes(&xl).lines().any(|l| !l.starts_with('#')));
 
-        // chunk que não é número, fora de 0..=63, e `hide` inválido ao lado de `show` válido: o componente sai, e o válido fica; número no op
-        // = os bits dos chunks, `hide` invertido
+        // Um chunk inválido, fora da faixa ou com hide malformado remove só o componente correspondente.
+        // Uma máscara numérica válida permanece igual nos dois modos.
         let xl = parse_xl("overrides:\n  tags:\n    t:\n      c0: [ x ]\n      c1:\n        hide: [ 70 ]\n      c2:\n        hide: x\n        show: [ 1 ]\n      c3: [ 1, 63 ]\n      c4:\n        hide: 5\n      c5:\n        show: 0x6\n").unwrap();
         assert_eq!(xl.garment_overrides.len(), 1);
         assert_eq!(
             xl.garment_overrides[0].components,
             vec![
                 ("c3".to_string(), ChunkMask { show: false, mask: !((1u64 << 1) | (1u64 << 63)) }),
-                ("c4".to_string(), ChunkMask { show: false, mask: !5u64 }),
+                ("c4".to_string(), ChunkMask { show: false, mask: 5 }),
                 ("c5".to_string(), ChunkMask { show: true, mask: 6 }),
             ]
         );
@@ -1651,6 +1691,32 @@ mod tests {
         let c = xl.customization.unwrap();
         assert_eq!(c.male_options, vec!["a.app"]);
         assert_eq!(c.female_options, vec!["b.app"]);
+    }
+
+    #[test]
+    fn olhos_adicionais_vem_do_xl_e_da_tabela_com_nome_unico() {
+        let src = r"customizations:
+  male: base.inkcharcustomization
+  femaleEyes:
+    - resource: mod/teste.app
+      appearance: mod_eye_001
+      icon: UIIcon.ModEye
+    - resource: mod/sem-extensao
+      appearance: ausente
+  maleEyes:
+    - resource: mod/masculino.app
+      appearance: mod_eye_002
+";
+        let xl = parse_xl(src).unwrap();
+        assert_eq!(xl.issues.len(), 1);
+        let texto = crate::instalacao::tabelas_de_runtime::emit_customization_table(&xl, "mod");
+        let olhos: Vec<_> = crate::tabelas::ler(&texto, crate::tabelas::OlhoExtra::ler).flatten().collect();
+        assert_eq!(olhos.len(), 2);
+        assert!(!olhos[0].feminino);
+        assert!(olhos[0].icone.is_empty());
+        assert!(olhos[1].feminino);
+        assert_eq!((olhos[1].caminho, olhos[1].aparencia, olhos[1].icone), ("mod/teste.app", "mod_eye_001", "UIIcon.ModEye"));
+        assert_eq!(crate::tabelas::ler(&texto, crate::tabelas::Customizacao::ler).flatten().next().unwrap().caminho, "base.inkcharcustomization");
     }
 
     #[test]

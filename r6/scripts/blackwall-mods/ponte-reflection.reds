@@ -1,23 +1,3 @@
-// -----------------------------------------------------------------------------
-// Reflexão — `Reflection`/`ReflectionClass`/`ReflectionProp`/`ReflectionFunc`/`ReflectionEnum` como classes de script
-// -----------------------------------------------------------------------------
-//
-// Como `native class`/`native struct` sem pai vanilla na cadeia, essas classes exigiriam forja de RTTI de tipo desconhecido.
-// Aqui são classes COMUNS (sem `native`, sem RegisterType) que guardam um ponteiro opaco (`Uint64`)
-// pro `CClass*`/`CProperty*`/`CBaseFunction*`/`CEnum*` real que o Rust resolve, sobre as globais `BwmsRefl*` abaixo.
-//
-// Sem `module` de propósito: declaração nativa dentro de `module X.Y` ganha o prefixo no `fullName`, o bind não casa com o nome que o
-// Rust registra e o jogo trava no boot.
-//
-// Formas:
-// - `GetProperties() -> array<ref<ReflectionProp>>` vira `GetPropertyCount()` + `GetPropertyByIndex(i)`.
-// - `ReflectionFunc.Call` só chama SEM argumentos (retorno truncado pra `Bool`).
-// - `ReflectionClass.GetFunction` não distingue estático de instância: devolve o 1º com o nome, nos dois arrays (funcs@+0x48/
-//   staticFuncs@+0x58).
-// - `GetType`/`IsNative`/`IsAbstract`, `GetConstants` de bitfield e a família de enumerar tudo (`GetClasses`/`GetTypes`/
-//   `GetDerivedClasses`/`GetEnums`/`GetBitfields`/`GetGlobalFunctions`) não estão aqui; o tipo interno de um composto sai da global
-//   `BwmsGetInnerTypeName`.
-
 native func BwmsReflGetClass(name: CName) -> Uint64;
 native func BwmsReflGetEnum(name: CName) -> Uint64;
 native func BwmsReflGetGlobalFunction(name: CName) -> Uint64;
@@ -30,13 +10,6 @@ native func BwmsReflClassGetFunction(cls: Uint64, name: CName) -> Uint64;
 native func BwmsReflPropGetName(prop: Uint64) -> CName;
 native func BwmsReflPropGetValueFloat(obj: ref<IScriptable>, prop: Uint64) -> Float;
 native func BwmsReflPropSetValueFloat(obj: ref<IScriptable>, prop: Uint64, value: Float) -> Bool;
-// Acessores de enum/Int32 e CName, os tipos que os campos de widget/UI usam além de `Bool` e `Float`:
-// **enum e Int32** (letterCase,
-// justification, os dois alinhamentos, overflow policy) e **CName** (fontStyle, textIdKey).
-// `-1` é o código de falha do Int32 de propósito: `0` confundiria "falhou" com "é o 1º membro do
-// enum". `BwmsReflPropIsSet` responde "essa property de PONTEIRO está preenchida?" devolvendo só
-// um Bool — nunca o handle cru, porque handle de tipo não verificado vira chamada virtual num
-// objeto que não é aquilo (a lição do `depot_resources_by_class`).
 native func BwmsReflPropGetValueInt32(obj: ref<IScriptable>, prop: Uint64) -> Int32;
 native func BwmsReflPropSetValueInt32(obj: ref<IScriptable>, prop: Uint64, value: Int32) -> Bool;
 native func BwmsReflPropGetValueCName(obj: ref<IScriptable>, prop: Uint64) -> Uint64;
@@ -48,10 +21,6 @@ native func BwmsReflFuncGetName(func: Uint64) -> CName;
 native func BwmsReflFuncCall(func: Uint64, obj: ref<IScriptable>) -> Bool;
 native func BwmsReflEnumGetValue(en: Uint64, name: CName) -> Uint64;
 native func BwmsReflMakeHandle(cls: Uint64) -> Uint64;
-// `ReflectionType.GetInnerType()`: tipo interno de um
-// composto (array/handle/weak-handle). `typeName` é o nome literal do IType (ex.
-// `n"array:Float"`/`n"handle:PlayerSystem"` — mesma convenção `"prefixo:Tipo"` já usada por
-// `compose_params_from_types`/`GetType`). Devolve `n""` (hash 0) se não-composto ou não achado.
 native func BwmsGetInnerTypeName(typeName: CName) -> CName;
 
 public class ReflectionProp {
@@ -102,7 +71,6 @@ public class ReflectionFunc {
         return BwmsReflFuncGetName(this.m_ptr);
     }
 
-    // Divergência documentada: só chamada SEM ARGS (ver nota de topo do arquivo).
     public func Call(obj: ref<IScriptable>) -> Bool {
         return BwmsReflFuncCall(this.m_ptr, obj);
     }
@@ -163,8 +131,6 @@ public class ReflectionClass {
         return result;
     }
 
-    // Divergência documentada: substitui `GetProperties()->array<ref<ReflectionProp>>` (ver nota
-    // de topo do arquivo) por count+índice.
     public func GetPropertyCount() -> Int32 {
         return BwmsReflClassGetPropertyCount(this.m_ptr);
     }
@@ -188,8 +154,6 @@ public class ReflectionClass {
         return result;
     }
 
-    // `MakeHandle()` (item #51): devolve o ponteiro OPACO da instância nova
-    // (Uint64, mesma convenção deste arquivo inteiro — não um `ref<T>` de verdade).
     public func MakeHandle() -> Uint64 {
         return BwmsReflMakeHandle(this.m_ptr);
     }

@@ -2,26 +2,30 @@
 //! pedido no nome do item (`Item:Controller`, que telas de mod pedem), a biblioteca externa de um mod no spawn externo e o evento `InkWidget/Spawn`
 //! (com o filtro do `inkWidgetTarget`).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use bwms_primitives::dynarray::{DynArray, TAMANHO as TAMANHO_DYNARRAY};
 
 use crate::cname::cname;
 use crate::ganchos::{instalar_conferindo_prologo, original_publicado};
 use crate::jogo::chamada::sret_chamar;
 use crate::jogo::interface::{
     ASYNC_SPAWN_FROM_EXTERNAL_PROLOGO, ASYNC_SPAWN_FROM_EXTERNAL_VM, ASYNC_SPAWN_FROM_LOCAL_PROLOGO, ASYNC_SPAWN_FROM_LOCAL_VM,
+    BUSCAR_BIBLIOTECA_EXTERNA_PROLOGO, BUSCAR_BIBLIOTECA_EXTERNA_VM,
     ENTREGA_DO_SPAWN_ASSINCRONO_PROLOGO, ENTREGA_DO_SPAWN_ASSINCRONO_VM, SPAWN_FROM_EXTERNAL_PROLOGO, SPAWN_FROM_EXTERNAL_VM, SPAWN_FROM_LOCAL_PROLOGO,
     SPAWN_FROM_LOCAL_VM,
 };
-use crate::jogo::listas::dynarray_no_campo;
-use crate::jogo::objetos::soltar_handle;
+use crate::jogo::objetos::{fraco_vivo, gravar_handle_forte, gravar_handle_fraco, handle_forte_de, soltar_fraco, soltar_handle};
 use crate::register::class_is_kind_of;
 use crate::rtti;
 
 pub(crate) static ORIG_SPAWN_FROM_LOCAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ORIG_SPAWN_FROM_EXTERNAL: AtomicU64 = AtomicU64::new(0);
+static ORIG_BUSCAR_EXTERNA: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ORIG_ASYNC_SPAWN_FROM_LOCAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ORIG_ASYNC_SPAWN_FROM_EXTERNAL: AtomicU64 = AtomicU64::new(0);
 pub(crate) static ORIG_ENTREGA_DO_SPAWN_ASSINCRONO: AtomicU64 = AtomicU64::new(0);
@@ -36,10 +40,10 @@ const BIBLIOTECA_CAMINHO: usize = 0x30;
 /// Elemento do `externalLibraries` (`Ref<inkWidgetLibraryResource>`): caminho em `+0x00` e `SharedPtr` do token em `+0x08`/`+0x10`, o mesmo layout do
 /// `blockRefs` que `arquivos_do_jogo::mesclar_blocos_no_mundo` anexa no Mac.
 const EXTERNA_PASSO: usize = 0x18;
+const EXTERNAS_LIMITE_OFFSET: usize = 0x100;
 
-/// Offset do `externalLibraries` no `inkWidgetLibraryResource`, pelo RTTI do motor (o caminho do `blockRefs` em
-/// `arquivos_do_jogo::guardar_offsets_do_mundo`, que deu o número do desmonte no Mac). 0 = ainda não resolvido; [`EXTERNAS_RECUSADO`] = layout fora do
-/// esperado, injeção desligada.
+/// Offset do `externalLibraries` no `inkWidgetLibraryResource`, pelo RTTI do motor.
+/// 0 = ainda não resolvido; [`EXTERNAS_RECUSADO`] = leitura desligada por layout incompatível.
 pub(crate) static EXTERNAS_OFF: AtomicU64 = AtomicU64::new(0);
 pub(crate) const EXTERNAS_RECUSADO: u64 = u64::MAX;
 
@@ -120,15 +124,22 @@ pub(crate) unsafe fn instalar() {
             antes_da_entrega as *mut c_void,
             &ORIG_ENTREGA_DO_SPAWN_ASSINCRONO,
         ),
+        instalar_conferindo_prologo(
+            BUSCAR_BIBLIOTECA_EXTERNA_VM,
+            BUSCAR_BIBLIOTECA_EXTERNA_PROLOGO,
+            buscar_externa_tramp as *mut c_void,
+            &ORIG_BUSCAR_EXTERNA,
+        ),
     ];
     if resultados.iter().any(Option::is_some) {
         crate::veredito_dev!(
-            "[spawn] hooks SpawnFromLocal {:?}, SpawnFromExternal {:?}, AsyncSpawnFromLocal {:?}, AsyncSpawnFromExternal {:?}, entrega {:?}",
+            "[spawn] hooks SpawnFromLocal {:?}, SpawnFromExternal {:?}, AsyncSpawnFromLocal {:?}, AsyncSpawnFromExternal {:?}, entrega {:?}, FindExternalLibrary {:?}",
             resultados[0],
             resultados[1],
             resultados[2],
             resultados[3],
-            resultados[4]
+            resultados[4],
+            resultados[5]
         );
     }
 }
@@ -138,54 +149,88 @@ pub(crate) fn assincrono_no_ar() -> bool {
     [&ORIG_ASYNC_SPAWN_FROM_LOCAL, &ORIG_ASYNC_SPAWN_FROM_EXTERNAL, &ORIG_ENTREGA_DO_SPAWN_ASSINCRONO].iter().all(|o| o.load(Ordering::Relaxed) != 0)
 }
 
+pub(crate) fn bibliotecas_no_ar() -> bool {
+    assincrono_no_ar() && [&ORIG_SPAWN_FROM_LOCAL, &ORIG_SPAWN_FROM_EXTERNAL, &ORIG_BUSCAR_EXTERNA]
+        .iter().all(|o| o.load(Ordering::Acquire) != 0)
+}
+
 // ===== Spawn assíncrono =====
 
-/// Nomes `Item:Controller` (hash do nome inteiro) e o controller de cada um, que o spawn assíncrono guarda e a entrega consulta. Até `N` nomes; só cresce.
-/// `nova` é `const` porque a tabela vive num `static`.
-pub(crate) struct NomesDaEntrega<const N: usize> {
-    pares: [[AtomicU64; 2]; N],
-    usados: AtomicUsize,
-    escrita: Mutex<()>,
+/// A referência fraca impede a reutilização do bloco de contagem antes que
+/// a entrega consuma o registro ou o tick retire um pedido cancelado.
+struct ControllerPendente {
+    pedido: [u64; 2],
+    nome: u64,
+    controller: u64,
 }
 
-impl<const N: usize> NomesDaEntrega<N> {
-    pub(crate) const fn nova() -> Self {
-        NomesDaEntrega { pares: [const { [AtomicU64::new(0), AtomicU64::new(0)] }; N], usados: AtomicUsize::new(0), escrita: Mutex::new(()) }
+impl Drop for ControllerPendente {
+    fn drop(&mut self) {
+        unsafe { soltar_fraco(&mut self.pedido) };
+    }
+}
+
+struct ControllersDaEntrega {
+    pendentes: Mutex<Option<HashMap<u64, ControllerPendente>>>,
+    tem_pendentes: AtomicBool,
+}
+
+impl ControllersDaEntrega {
+    const fn nova() -> Self {
+        Self { pendentes: Mutex::new(None), tem_pendentes: AtomicBool::new(false) }
     }
 
-    /// Nenhum nome guardado.
     fn vazia(&self) -> bool {
-        self.usados.load(Ordering::Acquire) == 0
+        !self.tem_pendentes.load(Ordering::Acquire)
     }
 
-    /// O controller guardado para o nome inteiro `nome`.
-    fn controller(&self, nome: u64) -> Option<u64> {
-        // Sem trava: as entregas leem de threads de job; `usados` só publica o par depois de escrito.
-        let n = self.usados.load(Ordering::Acquire).min(N);
-        self.pares[..n].iter().find(|p| p[0].load(Ordering::Relaxed) == nome).map(|p| p[1].load(Ordering::Relaxed))
-    }
-
-    /// Guarda `nome` → `controller`; `false` com a tabela cheia.
-    fn registrar(&self, nome: u64, controller: u64) -> bool {
-        let _escrita = self.escrita.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.controller(nome).is_some() {
-            return true;
-        }
-        let n = self.usados.load(Ordering::Relaxed);
-        let Some(par) = self.pares.get(n) else {
+    unsafe fn registrar(&self, pedido: [u64; 2], nome: u64, controller: u64) -> bool {
+        if crate::memoria::read_u64(pedido[1] as usize).is_none_or(|contagem| contagem as u32 == 0) {
             return false;
-        };
-        par[0].store(nome, Ordering::Relaxed);
-        par[1].store(controller, Ordering::Relaxed);
-        self.usados.store(n + 1, Ordering::Release);
+        }
+        let mut estado = self.pendentes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mapa = estado.get_or_insert_with(HashMap::new);
+        if mapa.contains_key(&pedido[1]) || mapa.try_reserve(1).is_err() {
+            return false;
+        }
+        let mut pendente = ControllerPendente { pedido: [0; 2], nome, controller };
+        // O callable ainda segura a referência forte durante esta cópia.
+        gravar_handle_fraco(pendente.pedido.as_mut_ptr(), pedido);
+        mapa.insert(pedido[1], pendente);
+        self.tem_pendentes.store(true, Ordering::Release);
         true
     }
+
+    fn retirar(&self, pedido: [u64; 2], nome: u64) -> Option<ControllerPendente> {
+        let mut estado = self.pendentes.lock().unwrap_or_else(PoisonError::into_inner);
+        let mapa = estado.as_mut()?;
+        let pendente = mapa.get(&pedido[1])?;
+        if pendente.pedido != pedido || pendente.nome != nome {
+            return None;
+        }
+        let retirado = mapa.remove(&pedido[1]);
+        self.tem_pendentes.store(!mapa.is_empty(), Ordering::Release);
+        retirado
+    }
+
+    fn retirar_expirados(&self) {
+        if self.vazia() {
+            return;
+        }
+        let expirados = {
+            let mut estado = self.pendentes.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(mapa) = estado.as_mut() else { return };
+            let expirados = mapa.extract_if(|_, pendente| unsafe { !fraco_vivo(pendente.pedido[1]) })
+                .map(|(_, pendente)| pendente)
+                .collect::<Vec<_>>();
+            self.tem_pendentes.store(!mapa.is_empty(), Ordering::Release);
+            expirados
+        };
+        drop(expirados);
+    }
 }
 
-/// Teto da tabela, folgado sobre os nomes `Item:Controller` de modelo de grade e lista que o boot de 2026-10-18 mostrou nas telas de mod
-/// (7, `proofs/20261018-telas-de-mod-eex-va-vereditos.log`).
-const TETO_DE_NOMES_DA_ENTREGA: usize = 256;
-static NOMES_DA_ENTREGA: NomesDaEntrega<TETO_DE_NOMES_DA_ENTREGA> = NomesDaEntrega::nova();
+static CONTROLLERS_DA_ENTREGA: ControllersDaEntrega = ControllersDaEntrega::nova();
 
 type AsyncLocal = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64) -> u32;
 type AsyncExterno = unsafe extern "C" fn(*mut c_void, *mut c_void, u64, u64, u64) -> u32;
@@ -198,67 +243,149 @@ unsafe extern "C" fn async_spawn_local(lib: *mut c_void, info: *mut c_void, item
     if r & 1 != 0 {
         return r;
     }
-    let no_ar = ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.load(Ordering::Relaxed) != 0;
-    match item_da_entrega(item, &NOMES_DA_ENTREGA, no_ar) {
-        Some(base) => original(lib, info, base, flag),
-        None => r,
-    }
+    refazer_pedido_assincrono(info, item, |base| original(lib, info, base, flag)).unwrap_or(r)
 }
 
 /// Gancho do `AsyncSpawnFromExternal(biblioteca, info, caminho da externa, item, flag)` do motor.
 unsafe extern "C" fn async_spawn_externo(lib: *mut c_void, info: *mut c_void, caminho: u64, item: u64, flag: u64) -> u32 {
-    injetar_dependencia(lib, caminho);
+    async_spawn_externo_com(lib, info, caminho, item, flag, || {
+        if ORIG_ASYNC_SPAWN_FROM_LOCAL.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        biblioteca_externa_para_spawn(lib, caminho).map(|(biblioteca, token, soltar)| {
+            // O spawn local resolve o item dentro da biblioteca externa. A entrega imediata
+            // roda dentro dele e, quando enfileira, AsyncSpawnFromDefPack copia o recurso do
+            // pacote e o callable para o job, sem reter o ponteiro da biblioteca (Steam 2.5).
+            let r = async_spawn_local(biblioteca as *mut c_void, info, item, flag);
+            soltar.soltar(token);
+            r
+        })
+    })
+}
+
+unsafe fn async_spawn_externo_com(lib: *mut c_void, info: *mut c_void, caminho: u64, item: u64, flag: u64, spawn_direto: impl FnOnce() -> Option<u32>) -> u32 {
+    if let Some(r) = spawn_direto() {
+        return r;
+    }
     let original: AsyncExterno = std::mem::transmute(original_publicado(&ORIG_ASYNC_SPAWN_FROM_EXTERNAL));
     let r = original(lib, info, caminho, item, flag);
     if r & 1 != 0 {
         return r;
     }
-    let no_ar = ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.load(Ordering::Relaxed) != 0;
-    match item_da_entrega(item, &NOMES_DA_ENTREGA, no_ar) {
-        Some(base) => original(lib, info, caminho, base, flag),
-        None => r,
-    }
+    refazer_pedido_assincrono(info, item, |base| original(lib, info, caminho, base, flag)).unwrap_or(r)
 }
 
-/// Recusas da tabela da entrega, pro veredito da 1ª de cada: sem o gancho da entrega no ar e tabela cheia.
+/// A primeira recusa de cada tipo, por gancho ausente ou registro recusado.
 #[cfg(feature = "devtools")]
 static RECUSAS_DA_ENTREGA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// O item a pedir de novo no spawn assíncrono para o nome `item`, guardando o nome em `tabela`.
-fn item_da_entrega<const N: usize>(item: u64, tabela: &NomesDaEntrega<N>, entrega_no_ar: bool) -> Option<u64> {
+/// A entrega pode acontecer durante a chamada ou mais tarde em outra thread.
+unsafe fn refazer_pedido_assincrono(info: *mut c_void, item: u64, tentar: impl FnOnce(u64) -> u32) -> Option<u32> {
     let nome = crate::cname::name_of(item)?;
     let (base, controller) = item_e_controller(&nome)?;
     if controller.is_empty() {
-        return Some(base);
+        return Some(tentar(base));
     }
     // Refeito sem a entrega no ar, o item nasceria com o controller do pacote, não com o pedido.
-    if !entrega_no_ar {
+    if ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.load(Ordering::Acquire) == 0 {
         #[cfg(feature = "devtools")]
         if crate::primeiras(&RECUSAS_DA_ENTREGA[0], 1) {
             crate::veredito_dev!("[spawn] assíncrono '{nome}' sem o gancho da entrega no ar: o pedido fica com o retorno da original");
         }
         return None;
     }
-    // O nome entra antes do 2º pedido: com o pacote carregado, a entrega roda dentro dele.
-    if !tabela.registrar(item, cname(controller)) {
+    let controller = cname(controller);
+    // A entrega nativa precisa de uma instância válida. Recuse o fallback antes de enfileirar
+    // o widget base se a classe pedida não está disponível.
+    if !controller_disponivel_para_spawn(controller) {
+        return None;
+    }
+    #[cfg(not(test))]
+    let entrega = crate::rebase(ENTREGA_DO_SPAWN_ASSINCRONO_VM) as u64;
+    #[cfg(test)]
+    let entrega = testes::entrega_falsa as *const () as usize as u64;
+    let pedido = pedido_do_info(info, entrega)?;
+    if !CONTROLLERS_DA_ENTREGA.registrar(pedido, item, controller) {
         #[cfg(feature = "devtools")]
         if crate::primeiras(&RECUSAS_DA_ENTREGA[1], 1) {
-            crate::veredito_dev!("[spawn] assíncrono '{nome}': tabela da entrega cheia ({N} nomes), o pedido fica com o retorno da original");
+            crate::veredito_dev!("[spawn] assíncrono '{nome}': registro do controller recusado, o pedido fica com o retorno da original");
         }
         return None;
     }
-    Some(base)
+    let resultado = tentar(base);
+    if resultado & 1 == 0 {
+        CONTROLLERS_DA_ENTREGA.retirar(pedido, item);
+    }
+    Some(resultado)
+}
+
+// AsyncSpawnFromDefPack confere a tabela de operações em +0x20. O campo
+// em +0x30 distingue o callable em linha do ponteiro no primeiro campo.
+unsafe fn pedido_do_info(info: *mut c_void, entrega: u64) -> Option<[u64; 2]> {
+    let mut bytes = [0u8; 0x34];
+    if entrega == 0 || !crate::memoria::read_chunk(info as usize, &mut bytes) {
+        return None;
+    }
+    let ops = u64::from_le_bytes(bytes[0x20..0x28].try_into().ok()?);
+    if crate::memoria::read_u64(ops as usize)? != entrega {
+        return None;
+    }
+    let flags = u32::from_le_bytes(bytes[0x30..].try_into().ok()?);
+    let callable = if flags & 0x7fff_ffff != 0 {
+        u64::from_le_bytes(bytes[..8].try_into().ok()?) as *const u8
+    } else {
+        info.cast()
+    };
+    pedido_e_bloco(callable)
 }
 
 /// Callable da entrega: o `SharedPtr` do pedido em `+0x10`/`+0x18` (o destrutor `0x10436929c` solta os dois). Pedido: o nome inteiro do item em
 /// `+0x48`, que o processador grava (`0x1043643fc`) e passa ao `AsyncSpawnFrom*`.
 const ENTREGA_PEDIDO: usize = 0x10;
 const PEDIDO_NOME: usize = 0x48;
+// +0x50 guarda o pai. A consulta de biblioteca usa o handle em +0x80
+// e o caminho em +0xa0, que vale zero para o spawn local.
+const PEDIDO_BIBLIOTECA: usize = 0x80;
+const PEDIDO_CAMINHO_EXTERNO: usize = 0xa0;
+
+struct SpawnPendente {
+    biblioteca: u64,
+    item: u64,
+    instancia: [u64; 2],
+}
+
+impl Drop for SpawnPendente {
+    fn drop(&mut self) {
+        unsafe { soltar_handle(&mut self.instancia) }
+    }
+}
+
+static SPAWNS_PENDENTES: Mutex<Vec<SpawnPendente>> = Mutex::new(Vec::new());
+static TEM_SPAWNS_PENDENTES: AtomicBool = AtomicBool::new(false);
+
+/// Entregas do pool são publicadas no próximo tick de script, com a instância ainda viva.
+pub(crate) fn despachar_spawns_assincronos() {
+    BIBLIOTECAS_DAS_RAIZES.retirar_expiradas();
+    CONTROLLERS_DA_ENTREGA.retirar_expirados();
+    if !TEM_SPAWNS_PENDENTES.load(Ordering::Acquire) {
+        return;
+    }
+    let pendentes = {
+        let mut fila = SPAWNS_PENDENTES.lock().unwrap_or_else(PoisonError::into_inner);
+        TEM_SPAWNS_PENDENTES.store(false, Ordering::Release);
+        std::mem::take(&mut *fila)
+    };
+    for p in pendentes {
+        if evento_ligado() {
+            unsafe { disparar_spawn(p.biblioteca, p.item, p.instancia[0] as usize) };
+        }
+    }
+}
 
 /// Gancho da entrega do spawn assíncrono (`ENTREGA_DO_SPAWN_ASSINCRONO_VM`).
 unsafe extern "C" fn antes_da_entrega(entrega: *mut c_void, instancia: *mut [u64; 2]) {
-    if !NOMES_DA_ENTREGA.vazia() {
-        if let Some((inst, _nome, controller)) = troca_da_entrega(entrega as *const u8, instancia, &NOMES_DA_ENTREGA) {
+    if !CONTROLLERS_DA_ENTREGA.vazia() {
+        if let Some((inst, _nome, controller)) = troca_da_entrega(entrega.cast(), instancia, &CONTROLLERS_DA_ENTREGA) {
             #[cfg(feature = "devtools")]
             let inicio = Instant::now();
             let _trocou = trocar_controller(inst, controller);
@@ -266,24 +393,73 @@ unsafe extern "C" fn antes_da_entrega(entrega: *mut c_void, instancia: *mut [u64
             anotar_troca_da_entrega(_nome, inst, _trocou, inicio.elapsed());
         }
     }
+    let pendente = if evento_ligado() { evento_da_entrega(entrega.cast(), instancia) } else { None };
     let original: Entrega = std::mem::transmute(original_publicado(&ORIG_ENTREGA_DO_SPAWN_ASSINCRONO));
     original(entrega, instancia);
+    if let Some(p) = pendente {
+        let mut fila = SPAWNS_PENDENTES.lock().unwrap_or_else(PoisonError::into_inner);
+        fila.push(p);
+        TEM_SPAWNS_PENDENTES.store(true, Ordering::Release);
+    }
 }
 
-/// `(instância, nome inteiro, controller)` da entrega pelo nome do pedido em `tabela`.
-unsafe fn troca_da_entrega<const N: usize>(entrega: *const u8, instancia: *const [u64; 2], tabela: &NomesDaEntrega<N>) -> Option<(*mut u8, u64, u64)> {
-    if entrega.is_null() || instancia.is_null() {
+unsafe fn evento_da_entrega(entrega: *const u8, instancia: *const [u64; 2]) -> Option<SpawnPendente> {
+    if instancia.is_null() {
         return None;
     }
-    // Callable e instância são os argumentos da original, que os lê do mesmo jeito; só o pedido, achado pelo layout, passa pelo kernel.
-    let pedido = (entrega.add(ENTREGA_PEDIDO) as *const u64).read_unaligned();
-    if pedido == 0 {
+    let h = instancia.read_unaligned();
+    if h[0] == 0 || h[1] == 0 {
         return None;
     }
-    let nome = ler_u64((pedido as *const u8).wrapping_add(PEDIDO_NOME))?;
-    let controller = tabela.controller(nome)?;
+    let (biblioteca, item) = dados_do_spawn(entrega)?;
+    if na_game_thread() {
+        disparar_spawn(biblioteca, item, h[0] as usize);
+        return None;
+    }
+    crate::jogo::objetos::travar_fraco(h[1]).then(|| SpawnPendente { biblioteca, item, instancia: h })
+}
+
+unsafe fn pedido_da_entrega(entrega: *const u8) -> Option<*const u8> {
+    if entrega.is_null() {
+        return None;
+    }
+    // O callable é o argumento da original e possui uma referência ao pedido.
+    let pedido = (entrega.add(ENTREGA_PEDIDO) as *const u64).read_unaligned() as *const u8;
+    (!pedido.is_null()).then_some(pedido)
+}
+
+unsafe fn pedido_e_bloco(entrega: *const u8) -> Option<[u64; 2]> {
+    let campo = (entrega as usize).checked_add(ENTREGA_PEDIDO)?;
+    let mut bytes = [0; 16];
+    crate::memoria::read_chunk(campo, &mut bytes).then_some(())?;
+    let pedido = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+    let bloco = u64::from_le_bytes(bytes[8..].try_into().ok()?);
+    (pedido != 0 && bloco != 0 && bloco.is_multiple_of(4)).then_some([pedido, bloco])
+}
+
+unsafe fn dados_do_spawn(entrega: *const u8) -> Option<(u64, u64)> {
+    let pedido = pedido_da_entrega(entrega)?;
+    let nome = ler_u64(pedido.wrapping_add(PEDIDO_NOME))?;
+    let externo = ler_u64(pedido.wrapping_add(PEDIDO_CAMINHO_EXTERNO))?;
+    let biblioteca = if externo == 0 {
+        let lib = ler_u64(pedido.wrapping_add(PEDIDO_BIBLIOTECA))?;
+        caminho_da_biblioteca(lib as *mut c_void)
+    } else {
+        externo
+    };
+    (biblioteca != 0 && nome != 0).then(|| (biblioteca, item_do_evento(nome)))
+}
+
+/// `(instância, nome inteiro, controller)` do pedido que usou o fallback.
+unsafe fn troca_da_entrega(entrega: *const u8, instancia: *const [u64; 2], tabela: &ControllersDaEntrega) -> Option<(*mut u8, u64, u64)> {
+    let pedido = pedido_e_bloco(entrega)?;
+    let nome = ler_u64((pedido[0] as *const u8).wrapping_add(PEDIDO_NOME))?;
+    let pendente = tabela.retirar(pedido, nome)?;
+    if instancia.is_null() {
+        return None;
+    }
     let inst = (*instancia)[0];
-    (inst != 0).then_some((inst as *mut u8, nome, controller))
+    (inst != 0).then_some((inst as *mut u8, nome, pendente.controller))
 }
 
 /// `u64` em `p`, `None` ilegível.
@@ -350,7 +526,9 @@ unsafe extern "C" fn spawn_local_tramp() {
 /// Gancho do `SpawnFromLocal(biblioteca, item)` do motor, saída de 16 B no 3º argumento.
 unsafe extern "C" fn depois_do_spawn_local(lib: *mut c_void, item: u64, saida: *mut [u64; 2]) {
     let original = original_publicado(&ORIG_SPAWN_FROM_LOCAL) as *mut c_void;
-    let spawnar = |nome: u64| sret_chamar(original, [lib as u64, nome, 0, 0], saida as *mut c_void);
+    let spawnar = |nome: u64| {
+        sret_chamar(original, [lib as u64, nome, 0, 0], saida as *mut c_void);
+    };
     spawnar(item);
     if !na_game_thread() {
         #[cfg(feature = "devtools")]
@@ -385,18 +563,41 @@ unsafe extern "C" fn spawn_externo_tramp() {
 /// Gancho do `SpawnFromExternal(biblioteca, caminho da externa, item)` do motor, saída de 16 B no 4º argumento.
 unsafe extern "C" fn depois_do_spawn_externo(lib: *mut c_void, caminho: u64, item: u64, saida: *mut [u64; 2]) {
     let original = original_publicado(&ORIG_SPAWN_FROM_EXTERNAL) as *mut c_void;
-    let spawnar = |nome: u64| sret_chamar(original, [lib as u64, caminho, nome, 0], saida as *mut c_void);
     if !na_game_thread() {
-        spawnar(item);
+        sret_chamar(original, [lib as u64, caminho, item, 0], saida as *mut c_void);
         #[cfg(feature = "devtools")]
         anotar_repasse(1, item, saida);
         return;
     }
-    injetar_dependencia(lib, caminho);
+    let local = ORIG_SPAWN_FROM_LOCAL.load(Ordering::Relaxed);
+    // Sem a segunda consulta o motor anexaria a raiz com uma biblioteca nula no proxy.
+    let externa = if local != 0 && ORIG_BUSCAR_EXTERNA.load(Ordering::Acquire) != 0 {
+        biblioteca_externa_para_spawn(lib, caminho)
+    } else {
+        None
+    };
+    let spawnar = |nome: u64| {
+        let (funcao, args) = match &externa {
+            Some((biblioteca, _, _)) => (local as *mut c_void, [*biblioteca, nome, 0, 0]),
+            None => (original, [lib as u64, caminho, nome, 0]),
+        };
+        sret_chamar(funcao, args, saida as *mut c_void);
+    };
     let marca_anterior = DENTRO_DO_EXTERNO.try_with(|d| d.replace(true)).unwrap_or(false);
     spawnar(item);
     let devolvido = refazer_com_controller(item, saida, spawnar);
     let _ = DENTRO_DO_EXTERNO.try_with(|d| d.set(marca_anterior));
+    if let Some((biblioteca, token, _)) = externa {
+        if (*saida)[0] != 0 {
+            let mut origem = handle_forte_de(lib.cast());
+            let vinculada = origem[0] == lib as u64 && vincular_biblioteca(origem, caminho, (*saida)[0], biblioteca, token);
+            soltar_handle(&mut origem);
+            if !vinculada {
+                crate::veredito_dev!("[spawn] raiz recusada sem vínculo de biblioteca para {caminho:#x}");
+                soltar_handle(&mut *saida);
+            }
+        }
+    }
     let instancia = (*saida)[0];
     if instancia != 0 && evento_ligado() && !marca_anterior {
         disparar_spawn(caminho, item_do_evento(devolvido), instancia as usize);
@@ -406,6 +607,146 @@ unsafe extern "C" fn depois_do_spawn_externo(lib: *mut c_void, caminho: u64, ite
         anotar_spawn(1, item, instancia);
         crate::selftest::c135_ver_spawn_externo(lib, caminho, devolvido, instancia as usize);
     }
+    if let Some((_, token, soltar)) = externa {
+        soltar.soltar(token);
+    }
+}
+
+/// O proxy da camada guarda uma referência fraca à biblioteca. A raiz determina a vida do
+/// recurso sem impedir que a tela feche. A origem fraca distingue endereços reutilizados.
+struct BibliotecaDaRaiz {
+    origem: [u64; 2],
+    caminho: u64,
+    raiz: [u64; 2],
+    biblioteca: [u64; 2],
+}
+
+impl Drop for BibliotecaDaRaiz {
+    fn drop(&mut self) {
+        unsafe {
+            soltar_fraco(&mut self.origem);
+            soltar_fraco(&mut self.raiz);
+            soltar_handle(&mut self.biblioteca);
+        }
+    }
+}
+
+struct BibliotecasDasRaizes {
+    vinculos: Mutex<Vec<BibliotecaDaRaiz>>,
+    ativa: AtomicBool,
+}
+
+impl BibliotecasDasRaizes {
+    const fn nova() -> Self {
+        Self { vinculos: Mutex::new(Vec::new()), ativa: AtomicBool::new(false) }
+    }
+
+    /// O chamador possui os três handles fortes até o fim da cópia.
+    unsafe fn registrar(&self, origem: [u64; 2], caminho: u64, raiz: [u64; 2], biblioteca: [u64; 2]) -> bool {
+        if caminho == 0 || [origem, raiz, biblioteca].iter().any(|h| h.contains(&0) || !h[1].is_multiple_of(4) || !fraco_vivo(h[1])) {
+            return false;
+        }
+        let mut vinculos = self.vinculos.lock().unwrap_or_else(PoisonError::into_inner);
+        if vinculos.try_reserve(1).is_err() {
+            return false;
+        }
+        let mut v = BibliotecaDaRaiz { origem: [0; 2], caminho, raiz: [0; 2], biblioteca: [0; 2] };
+        gravar_handle_fraco(v.origem.as_mut_ptr(), origem);
+        gravar_handle_fraco(v.raiz.as_mut_ptr(), raiz);
+        gravar_handle_forte(v.biblioteca.as_mut_ptr(), biblioteca);
+        vinculos.push(v);
+        self.ativa.store(true, Ordering::Release);
+        true
+    }
+
+    unsafe fn consultar(&self, origem: u64, caminho: u64, saida: &mut [u64; 2]) -> bool {
+        if !self.ativa.load(Ordering::Acquire) || *saida != [0, 0] {
+            return false;
+        }
+        let vinculos = self.vinculos.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(v) = vinculos.iter().rev().find(|v| {
+            v.origem[0] == origem && v.caminho == caminho && fraco_vivo(v.origem[1]) && fraco_vivo(v.raiz[1])
+        }) else {
+            return false;
+        };
+        gravar_handle_forte(saida.as_mut_ptr(), v.biblioteca);
+        true
+    }
+
+    fn retirar_expiradas(&self) {
+        if !self.ativa.load(Ordering::Acquire) {
+            return;
+        }
+        let expiradas = {
+            let mut vinculos = self.vinculos.lock().unwrap_or_else(PoisonError::into_inner);
+            let expiradas = vinculos.extract_if(.., |v| unsafe { !fraco_vivo(v.raiz[1]) }).collect::<Vec<_>>();
+            self.ativa.store(!vinculos.is_empty(), Ordering::Release);
+            expiradas
+        };
+        // O último forte pode executar o destrutor do recurso no motor.
+        drop(expiradas);
+    }
+}
+
+static BIBLIOTECAS_DAS_RAIZES: BibliotecasDasRaizes = BibliotecasDasRaizes::nova();
+
+unsafe fn vincular_biblioteca(origem: [u64; 2], caminho: u64, instancia: u64, biblioteca: u64, token: [u64; 2]) -> bool {
+    // O SharedPtr do token e o Handle do recurso têm blocos de contagem diferentes.
+    let ler_handle = |base: u64, off: usize| -> Option<[u64; 2]> {
+        let p = (base as usize).checked_add(off)?;
+        let h = [crate::memoria::read_u64(p)?, crate::memoria::read_u64(p.checked_add(8)?)?];
+        crate::memoria::is_readable(h[1] as *const c_void, 8).then_some(h)
+    };
+    let (Some(raiz), Some(recurso)) = (ler_handle(instancia, ITEM_RAIZ), ler_handle(token[0], 0x28)) else {
+        return false;
+    };
+    if recurso[0] != biblioteca {
+        return false;
+    }
+    BIBLIOTECAS_DAS_RAIZES.registrar(origem, caminho, raiz, recurso)
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn buscar_externa_tramp() {
+    core::arch::naked_asm!("mov x2, x8", "b {hook}", hook = sym buscar_externa)
+}
+
+/// A consulta nativa vence. Só a dependência ausente usa a biblioteca do spawn direto,
+/// sem escrever no array externalLibraries que os jobs do motor leem em paralelo.
+unsafe extern "C" fn buscar_externa(lib: *mut c_void, caminho: u64, saida: *mut [u64; 2]) {
+    let original = original_publicado(&ORIG_BUSCAR_EXTERNA) as *mut c_void;
+    sret_chamar(original, [lib as u64, caminho, 0, 0], saida.cast());
+    if *saida == [0, 0] && BIBLIOTECAS_DAS_RAIZES.consultar(lib as u64, caminho, &mut *saida) {
+        crate::veredito_dev!("[spawn] FindExternalLibrary completou a consulta para {caminho:#x}");
+    }
+}
+
+/// O token mantém a biblioteca viva durante o spawn. A raiz síncrona recebe um forte próprio.
+unsafe fn biblioteca_externa_para_spawn(
+    lib: *mut c_void,
+    caminho: u64,
+) -> Option<(u64, [u64; 2], crate::jogo::recursos::SoltarToken)> {
+    if caminho == 0 || !rtti::sane(lib) {
+        return None;
+    }
+    let off = offset_das_externas()?;
+    if !precisa_carregar_externa(lib, off, caminho)? {
+        return None;
+    }
+    // Um caminho ausente no depot pode devolver um token que nunca termina.
+    if crate::resource_exists_hash(caminho) == Some(false) {
+        return None;
+    }
+    let soltar = crate::jogo::recursos::SoltarToken::resolver()?;
+    let token = crate::jogo::recursos::token_do_path(caminho)?;
+    if let Some(recurso) = esperar_dependencia(token[0], ESPERA_DA_DEPENDENCIA) {
+        let biblioteca = rtti::class_of(recurso as *mut c_void);
+        if class_is_kind_of(biblioteca, rtti::class_of(lib)) {
+            return Some((recurso, token, soltar));
+        }
+    }
+    soltar.soltar(token);
+    None
 }
 
 /// O item que o evento `InkWidget/Spawn` leva para o nome `item`.
@@ -427,9 +768,13 @@ unsafe fn refazer_com_controller(item: u64, saida: *mut [u64; 2], spawnar: impl 
     spawnar(base);
     let instancia = (*saida)[0] as *mut u8;
     if !instancia.is_null() && !controller.is_empty() {
-        let _trocou = trocar_controller(instancia, cname(controller));
+        let trocou = trocar_controller(instancia, cname(controller));
         #[cfg(feature = "devtools")]
-        anotar_troca_sincrona(&nome, instancia, _trocou);
+        anotar_troca_sincrona(&nome, instancia, trocou);
+        if trocou.is_none() {
+            // O chamador recebe a raiz como resultado do pedido, já com o controller que ele usa.
+            soltar_handle(&mut *saida);
+        }
     }
     base
 }
@@ -440,7 +785,7 @@ unsafe fn anotar_troca_sincrona(nome: &str, instancia: *mut u8, trocou: Option<*
     if CONTAGEM[2].fetch_add(1, Ordering::Relaxed) == 0 {
         crate::veredito_dev!("[spawn] '{nome}' refeito pelo item: controller trocado={}", trocou.is_some());
     }
-    let raiz = [(instancia.add(ITEM_RAIZ) as *const u64).read_unaligned(), (instancia.add(ITEM_RAIZ + 8) as *const u64).read_unaligned()];
+    let raiz = [ler_u64(instancia.wrapping_add(ITEM_RAIZ)).unwrap_or(0), ler_u64(instancia.wrapping_add(ITEM_RAIZ + 8)).unwrap_or(0)];
     super::teste_telas_de_mod::anotar_troca(nome, trocou.unwrap_or(std::ptr::null_mut()), raiz, false);
 }
 
@@ -452,18 +797,22 @@ pub(crate) fn item_e_controller(nome: &str) -> Option<(u64, &str)> {
 
 /// Põe na instância spawnada um controller novo da classe `controller` (hash do nome).
 unsafe fn trocar_controller(instancia: *mut u8, controller: u64) -> Option<*mut c_void> {
-    let reg = rtti::Registry::obtain()?;
-    let cls = reg.script_class(controller);
-    if !rtti::sane(cls) {
+    if !crate::memoria::is_readable(instancia.cast(), ITEM_CONTROLLER + 16)
+        || crate::rebase(rtti::ADDR_HANDLE_CTOR).is_null()
+    {
         return None;
     }
-    let campo = campo_do_controller(cls, reg.class_by_name("inkIWidgetController"), reg.class_by_name("inkWidgetLogicController"), instancia)?;
+    let (cls, destino) = classe_do_controller(controller)?;
+    let campo = campo_do_controller(destino, instancia)?;
     let novo = rtti::create_instance(cls);
     if novo.is_null() {
         return None;
     }
     let mut handle = [0u64; 2];
     rtti::make_handle(handle.as_mut_ptr() as *mut c_void, novo);
+    if handle[0] == 0 || handle[1] == 0 {
+        return None;
+    }
     let mut antigo = [campo.read_unaligned(), campo.add(1).read_unaligned()];
     campo.write_unaligned(handle[0]);
     campo.add(1).write_unaligned(handle[1]);
@@ -475,144 +824,182 @@ unsafe fn trocar_controller(instancia: *mut u8, controller: u64) -> Option<*mut 
     Some(novo)
 }
 
-/// O campo de 16 B que o controller da classe `cls` ocupa na instância.
-unsafe fn campo_do_controller(cls: *mut c_void, cls_game: *mut c_void, cls_logica: *mut c_void, instancia: *mut u8) -> Option<*mut u64> {
-    if class_is_kind_of(cls, cls_game) {
-        return Some(instancia.add(ITEM_CONTROLLER) as *mut u64);
-    }
-    if !class_is_kind_of(cls, cls_logica) {
-        return None;
-    }
-    let raiz = ler_u64(instancia.add(ITEM_RAIZ))?;
-    if raiz == 0 {
-        return None;
-    }
-    let campo = (raiz as *mut u8).add(super::C175_WIDGET_CONTROLLER);
-    crate::memoria::is_readable(campo as *const c_void, 16).then_some(campo as *mut u64)
+#[derive(Clone, Copy)]
+enum DestinoDoController {
+    Instancia,
+    Raiz,
 }
 
-/// Põe a biblioteca externa `caminho` nas dependências de `lib`; devolve se entrou.
-unsafe fn injetar_dependencia(lib: *mut c_void, caminho: u64) -> bool {
-    if caminho == 0 || !rtti::sane(lib) {
-        return false;
+unsafe fn classe_do_controller(controller: u64) -> Option<(*mut c_void, DestinoDoController)> {
+    let reg = rtti::Registry::obtain()?;
+    let cls = reg.script_class(controller);
+    if !rtti::sane(cls) {
+        return None;
     }
-    let Some(off) = offset_das_externas() else {
-        return false;
-    };
-    // `lib` é o `this` que a original recebe e o offset veio do RTTI da classe: leitura direta, sem a ida ao kernel por spawn.
-    let arr = (lib as *mut u8).add(off);
-    // Todo spawn externo vanilla já tem a dependência: a leitura resolve sem a trava de escrita.
-    {
-        let _leitura = TRAVA_DAS_EXTERNAS.read().unwrap_or_else(PoisonError::into_inner);
-        let (entradas, n, _) = dynarray_no_campo(arr, 0);
-        if dependencia_presente(entradas, n, caminho) {
-            return false;
+    let destino = destino_do_controller(cls, reg.class_by_name("inkIWidgetController"), reg.class_by_name("inkWidgetLogicController"))?;
+    Some((cls, destino))
+}
+
+unsafe fn controller_disponivel_para_spawn(controller: u64) -> bool {
+    #[cfg(test)]
+    if testes::CONTROLLER_PRESENTE_NO_TESTE.with(|c| c.get() == Some(controller)) {
+        return true;
+    }
+    classe_do_controller(controller).is_some()
+}
+
+unsafe fn destino_do_controller(cls: *mut c_void, cls_game: *mut c_void, cls_logica: *mut c_void) -> Option<DestinoDoController> {
+    if class_is_kind_of(cls, cls_game) {
+        Some(DestinoDoController::Instancia)
+    } else if class_is_kind_of(cls, cls_logica) {
+        Some(DestinoDoController::Raiz)
+    } else {
+        None
+    }
+}
+
+/// O campo de 16 B que o controller ocupa na instância.
+unsafe fn campo_do_controller(destino: DestinoDoController, instancia: *mut u8) -> Option<*mut u64> {
+    match destino {
+        DestinoDoController::Instancia => Some(instancia.add(ITEM_CONTROLLER) as *mut u64),
+        DestinoDoController::Raiz => {
+            let raiz = ler_u64(instancia.add(ITEM_RAIZ))?;
+            if raiz == 0 {
+                return None;
+            }
+            let campo = (raiz as *mut u8).add(super::C175_WIDGET_CONTROLLER);
+            crate::memoria::is_readable(campo as *const c_void, 16).then_some(campo as *mut u64)
         }
     }
-    let _escrita = TRAVA_DAS_EXTERNAS.write().unwrap_or_else(PoisonError::into_inner);
-    let (entradas, n, _) = dynarray_no_campo(arr, 0);
-    if dependencia_presente(entradas, n, caminho) {
-        return false;
-    }
-    let Some(vaga) = vaga_nas_externas(arr) else {
-        return false;
-    };
-    let Some(token) = crate::jogo::recursos::token_do_path(caminho) else {
-        return false;
-    };
-    if token[0] == 0 {
-        return false;
-    }
-    anexar_externa(arr, vaga, caminho, token);
-    esperar_dependencia(token[0]);
-    crate::veredito_dev!(
-        "[spawn] biblioteca externa {caminho:#018x} injetada nas dependências de {lib:p}: token {:#x}, estado {}",
-        token[0],
-        crate::register::status_do_token(token[0])
-    );
-    true
 }
 
-/// Leitores (busca da dependência) e escritor (anexo) do `externalLibraries` de todas as bibliotecas: o anexo pode realocar a lista.
-static TRAVA_DAS_EXTERNAS: RwLock<()> = RwLock::new(());
-
-/// Teto da espera pela carga da biblioteca injetada.
+/// Teto da espera pela carga da biblioteca externa.
 const ESPERA_DA_DEPENDENCIA: Duration = Duration::from_millis(1000);
 
-/// Offset do `externalLibraries` pelo RTTI, guardado em [`EXTERNAS_OFF`].
+/// Offset de `externalLibraries` registrado para esta execução.
 unsafe fn offset_das_externas() -> Option<usize> {
-    match EXTERNAS_OFF.load(Ordering::Relaxed) {
-        EXTERNAS_RECUSADO => return None,
-        0 => {}
-        off => return Some(off as usize),
-    }
-    let reg = rtti::Registry::obtain()?;
-    let cls = reg.class_by_name("inkWidgetLibraryResource");
-    let prop = if cls.is_null() { std::ptr::null_mut() } else { rtti::find_property_in_class(cls, "externalLibraries") };
-    let aceito = if prop.is_null() {
-        None
-    } else {
+    offset_externo_cacheado(&EXTERNAS_OFF, || {
+        let reg = rtti::Registry::obtain()?;
+        let cls = reg.class_by_name("inkWidgetLibraryResource");
+        if cls.is_null() {
+            return None;
+        }
+        let prop = rtti::find_property_in_class(cls, "externalLibraries");
+        if prop.is_null() {
+            return None;
+        }
         let p = prop as *const u8;
-        let tipo = (p as *const *mut c_void).read_unaligned();
+        let tipo = p.cast::<*mut c_void>().read_unaligned();
         let off = p.add(0x20).cast::<u32>().read_unaligned();
-        let interno = rtti::get_inner_type(tipo);
-        layout_das_externas(
-            off,
-            rtti::prop_in_holder(prop),
-            rtti::type_kind(tipo),
-            interno.and_then(|i| rtti::type_kind(i)),
-            interno.map_or(0, |i| rtti::type_size(i)),
-        )
+        let categoria = rtti::type_kind(tipo)?;
+        let no_holder = rtti::prop_in_holder(prop);
+        let layout = if categoria != rtti::ertti::ARRAY {
+            None
+        } else {
+            let interno = rtti::get_inner_type(tipo)?;
+            let elemento = rtti::type_kind(interno)?;
+            let tamanho = rtti::type_size(interno);
+            if tamanho == 0 {
+                return None;
+            }
+            layout_das_externas(off, no_holder, Some(categoria), Some(elemento), tamanho)
+        };
+        crate::veredito_dev!("[spawn] externalLibraries pelo RTTI: classe {cls:p}, prop {prop:p}, offset aceito {layout:x?}");
+        Some(layout)
+    })
+}
+
+/// A ausência de metadados fica pendente. Somente um layout lido e
+/// incompatível pode desativar a leitura do campo nesta execução.
+fn offset_externo_cacheado(cache: &AtomicU64, consultar: impl FnOnce() -> Option<Option<usize>>) -> Option<usize> {
+    let guardado = cache.load(Ordering::Relaxed);
+    let valor = if guardado == 0 {
+        let aferido = consultar()?.map_or(EXTERNAS_RECUSADO, |off| off as u64);
+        match cache.compare_exchange(0, aferido, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => aferido,
+            Err(publicado) => publicado,
+        }
+    } else {
+        guardado
     };
-    EXTERNAS_OFF.store(aceito.map_or(EXTERNAS_RECUSADO, |o| o as u64), Ordering::Relaxed);
-    crate::veredito_dev!("[spawn] externalLibraries pelo RTTI: classe {cls:p}, prop {prop:p}, offset aceito {aceito:x?}");
-    aceito
+    (valor != EXTERNAS_RECUSADO).then_some(valor as usize)
 }
 
 /// O offset aceito para o `externalLibraries` pelo que o RTTI descreve.
 fn layout_das_externas(off: u32, no_holder: bool, tipo: Option<u8>, elemento: Option<u8>, tamanho_do_elemento: u32) -> Option<usize> {
-    // `[0x38, 0x100)`: depois do `CResource::path` (`+0x30`) e dentro do objeto que a injeção lê.
+    // `[0x38, 0x100)`: depois do `CResource::path` (`+0x30`) e dentro da biblioteca.
+    let off = off as usize;
     let aceito = !no_holder
         && tipo == Some(rtti::ertti::ARRAY)
         && elemento == Some(rtti::ertti::RESOURCE_REFERENCE)
         && tamanho_do_elemento as usize == EXTERNA_PASSO
-        && (0x38..0x100).contains(&off);
-    aceito.then_some(off as usize)
+        && (0x38..EXTERNAS_LIMITE_OFFSET).contains(&off);
+    aceito.then_some(off)
 }
 
-/// `caminho` entre as `n` referências de `entradas`.
-unsafe fn dependencia_presente(entradas: *const u8, n: usize, caminho: u64) -> bool {
-    !entradas.is_null() && (0..n).any(|i| (entradas.add(i * EXTERNA_PASSO) as *const u64).read_unaligned() == caminho)
-}
-
-/// Vaga no fim do `externalLibraries` (cabeçalho em `arr`).
-unsafe fn vaga_nas_externas(arr: *mut u8) -> Option<*mut u8> {
-    let (_, n, cap) = dynarray_no_campo(arr, 0);
-    if n >= cap {
-        // O elemento não tem dono fora dos bytes (caminho e `SharedPtr`): mover nulo, a cópia byte a byte do motor.
-        crate::jogo::listas::reservar(arr as *mut c_void, n as u32 + 1, EXTERNA_PASSO as u32, 8, std::ptr::null());
+/// Deixa com o motor a própria biblioteca e as dependências com recurso pronto.
+/// Uma entrada declarada sem token utilizável precisa passar pelo carregador.
+unsafe fn precisa_carregar_externa(lib: *mut c_void, off: usize, caminho: u64) -> Option<bool> {
+    let relativo = off.checked_sub(BIBLIOTECA_CAMINHO)?;
+    let mut campos = [0u8; EXTERNAS_LIMITE_OFFSET - BIBLIOTECA_CAMINHO + TAMANHO_DYNARRAY];
+    let campos = campos.get_mut(..relativo.checked_add(TAMANHO_DYNARRAY)?)?;
+    if !crate::memoria::read_chunk((lib as usize).checked_add(BIBLIOTECA_CAMINHO)?, campos) {
+        return None;
     }
-    let (entradas, n, cap) = dynarray_no_campo(arr, 0);
-    (!entradas.is_null() && n < cap).then(|| entradas.add(n * EXTERNA_PASSO))
+    if caminho.to_le_bytes() == campos[..8] {
+        return Some(false);
+    }
+    let lista = DynArray::decodificar(campos, relativo)?;
+    if !lista.estrutura_valida() || !lista.capacidade_plausivel() {
+        return None;
+    }
+
+    let mut buffer = [0u8; 16 * EXTERNA_PASSO];
+    let mut restantes = lista.size as usize * EXTERNA_PASSO;
+    let mut cursor = lista.entries as usize;
+    let caminho = caminho.to_le_bytes();
+    while restantes > 0 {
+        let tamanho = restantes.min(buffer.len());
+        let lote = &mut buffer[..tamanho];
+        if !crate::memoria::read_chunk(cursor, lote) {
+            return None;
+        }
+        for entrada in lote.chunks_exact(EXTERNA_PASSO) {
+            if entrada[..8] != caminho {
+                continue;
+            }
+            let tok = u64::from_le_bytes(entrada[8..16].try_into().ok()?);
+            if esperar_dependencia(tok, Duration::ZERO).is_some() {
+                return Some(false);
+            }
+        }
+        cursor = cursor.checked_add(tamanho)?;
+        restantes -= tamanho;
+    }
+    Some(true)
 }
 
-/// Grava a referência na vaga e publica o tamanho novo.
-unsafe fn anexar_externa(arr: *mut u8, vaga: *mut u8, caminho: u64, token: [u64; 2]) {
-    let v = vaga as *mut u64;
-    v.write_unaligned(caminho);
-    v.add(1).write_unaligned(token[0]);
-    v.add(2).write_unaligned(token[1]);
-    let tamanho = arr.add(0x0c) as *mut u32;
-    tamanho.write_unaligned(tamanho.read_unaligned() + 1);
-}
-
-/// Espera a carga da biblioteca injetada.
-unsafe fn esperar_dependencia(token: u64) {
-    // Estado do token: 0 carregando, 1 carregado, 2 falhou.
-    crate::arquivos_do_jogo::esperar_token(token);
-    let fim = Instant::now() + ESPERA_DA_DEPENDENCIA;
-    while crate::register::status_do_token(token) == 0 && Instant::now() < fim {
-        std::thread::sleep(Duration::from_millis(1));
+/// Consulta ou espera o LoadAsync da biblioteca com prazo. Sincronizar uma fila
+/// do motor aqui poderia bloquear o spawn mesmo depois de esgotado o prazo.
+unsafe fn esperar_dependencia(token: u64, prazo: Duration) -> Option<u64> {
+    if token == 0 {
+        return None;
+    }
+    let inicio = (!prazo.is_zero()).then(Instant::now);
+    let mut estado = [0; 8];
+    let endereco_estado = (token as usize).checked_add(0x58)?;
+    loop {
+        if !crate::memoria::read_chunk(endereco_estado, &mut estado) {
+            return None;
+        }
+        let finalizado = i32::from_le_bytes([estado[0], estado[1], estado[2], estado[3]]);
+        match crate::arquivos_do_jogo::resource_token_status(finalizado, estado[4]) {
+            1 => return crate::memoria::read_u64((token as usize).checked_add(0x28)?).filter(|&recurso| recurso != 0),
+            0 => {}
+            _ => return None,
+        }
+        let restante = prazo.checked_sub(inicio?.elapsed()).filter(|d| !d.is_zero())?;
+        std::thread::sleep(restante.min(Duration::from_millis(1)));
     }
 }
 
@@ -680,11 +1067,13 @@ unsafe fn disparar_spawn(biblioteca: u64, item: u64, instancia: usize) -> usize 
 mod testes {
     use super::*;
     use crate::tipos_do_motor::TESTES_DE_CALLBACKS_EM_SERIE;
+    use std::sync::atomic::AtomicU32;
     use std::sync::Mutex;
 
     thread_local! {
         /// Se o hook vê a thread do teste como a game thread (`na_game_thread`).
         pub(super) static GAME_THREAD_NO_TESTE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        pub(super) static CONTROLLER_PRESENTE_NO_TESTE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
 
     /// Itens que a original falsa recebeu, na ordem.
@@ -713,6 +1102,11 @@ mod testes {
     #[unsafe(naked)]
     unsafe extern "C" fn externo_falso_tramp() {
         core::arch::naked_asm!("mov x3, x8", "b {f}", f = sym externo_falso)
+    }
+
+    #[unsafe(naked)]
+    unsafe extern "C" fn busca_vazia() {
+        core::arch::naked_asm!("stp xzr, xzr, [x8]", "ret");
     }
 
     /// Chama o hook pela entrada, como o motor: argumentos em `x0`–`x2` e a saída no `x8`. Devolve a saída e os itens que a original recebeu.
@@ -744,6 +1138,45 @@ mod testes {
         assert_eq!(item_do_evento(crate::cname::intern("TesteItem:TesteController")), cname("TesteItem"));
         let so_item = crate::cname::intern("TesteItem");
         assert_eq!(item_do_evento(so_item), so_item);
+    }
+
+    #[test]
+    fn entrega_assincrona_usa_biblioteca_certa_e_retem_a_instancia_no_worker() {
+        use std::sync::atomic::AtomicU32;
+        let mut biblioteca = [0u64; 8];
+        biblioteca[BIBLIOTECA_CAMINHO / 8] = 0xcafe;
+        let mut pedido = [0u64; PEDIDO_CAMINHO_EXTERNO / 8 + 1];
+        pedido[PEDIDO_NOME / 8] = crate::cname::intern("Linha:Wardrobe.RowController");
+        // O layout do pedido é independente da constante usada na leitura.
+        let mut pai = [0u64; 8];
+        pai[BIBLIOTECA_CAMINHO / 8] = 0xdead;
+        pedido[0x50 / 8] = pai.as_ptr() as u64;
+        pedido[0x80 / 8] = biblioteca.as_ptr() as u64;
+        let mut entrega = [0u64; ENTREGA_PEDIDO / 8 + 1];
+        let corpo = pedido.as_mut_ptr();
+        entrega[ENTREGA_PEDIDO / 8] = corpo as u64;
+        let entrega = entrega.as_ptr().cast::<u8>();
+        unsafe {
+            assert_eq!(dados_do_spawn(entrega), Some((0xcafe, cname("Linha"))));
+            corpo.add(0x80 / 8).write(0);
+            assert_eq!(dados_do_spawn(entrega), None);
+            corpo.add(0xa0 / 8).write(0xf00d);
+            assert_eq!(dados_do_spawn(entrega), Some((0xf00d, cname("Linha"))));
+        }
+        let refcount = [AtomicU32::new(1), AtomicU32::new(1)];
+        let instancia = [INSTANCIA_FALSA, refcount.as_ptr() as u64];
+        GAME_THREAD_NO_TESTE.with(|g| {
+            let anterior = g.replace(false);
+            let pendente = unsafe { evento_da_entrega(entrega, &instancia) }.unwrap();
+            assert_eq!((pendente.biblioteca, pendente.item), (0xf00d, cname("Linha")));
+            assert_eq!(refcount[0].load(Ordering::Relaxed), 2);
+            drop(pendente);
+            assert_eq!(refcount[0].load(Ordering::Relaxed), 1);
+            refcount[0].store(0, Ordering::Relaxed);
+            assert!(unsafe { evento_da_entrega(entrega, &instancia) }.is_none());
+            assert_eq!(refcount[0].load(Ordering::Relaxed), 0);
+            g.set(anterior);
+        });
     }
 
     #[test]
@@ -821,15 +1254,20 @@ mod testes {
 
     // O hook com a original falsa, pela entrada como o motor chama: spawn achado passa sem pedir de novo; `Item:` vazio refaz com o `Item`; nome sem a
     // forma ou com o item vazio fica vazio com 1 pedido só. Os nomes vêm do espelho (`intern`): o pool do motor não existe no teste. Sem ouvinte, nada
-    // de evento; com o controller vazio, nada de RTTI; com a injeção recusada, a biblioteca falsa (fora da memória) não é lida. A trava dos testes de
+    // de evento; com o controller vazio, nada de RTTI; com a resolução recusada, a biblioteca falsa (fora da memória) não é lida. A trava dos testes de
     // callbacks segura o ouvinte desligado: o `atualizar_eventos_de_entidade` de outro teste o liga junto com o ouvinte de `InkWidget/Spawn`.
     #[test]
     fn hook_refaz_o_spawn_vazio_pelo_item_do_nome() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(|e| e.into_inner());
         let ligado_antes = crate::interface::WIDGET_SPAWN_ARMADO.swap(false, Ordering::Relaxed);
         let externas_antes = EXTERNAS_OFF.swap(EXTERNAS_RECUSADO, Ordering::Relaxed);
-        let (root, com_vazio, sem_forma, item_vazio) =
-            (cname("Root"), crate::cname::intern("Root:"), crate::cname::intern("TesteSemForma"), crate::cname::intern(":TesteController"));
+        let (root, com_vazio, sem_forma, item_vazio, controller_ausente) = (
+            cname("Root"),
+            crate::cname::intern("Root:"),
+            crate::cname::intern("TesteSemForma"),
+            crate::cname::intern(":TesteController"),
+            crate::cname::intern("Root:EquipmentEx.WardrobeScreenController"),
+        );
         let lib = 0x7e57_6000_0000u64;
         let antes = (publicar(&ORIG_SPAWN_FROM_LOCAL, local_falso_tramp), publicar(&ORIG_SPAWN_FROM_EXTERNAL, externo_falso_tramp));
         let lidos = unsafe {
@@ -841,6 +1279,8 @@ mod testes {
                 pelo_hook(spawn_externo_tramp, [lib, 0x1234, root, 0]),
                 pelo_hook(spawn_externo_tramp, [lib, 0x1234, com_vazio, 0]),
                 pelo_hook(spawn_externo_tramp, [lib, 0x1234, sem_forma, 0]),
+                pelo_hook(spawn_local_tramp, [lib, controller_ausente, 0, 0]),
+                pelo_hook(spawn_externo_tramp, [lib, 0x1234, controller_ausente, 0]),
             ]
         };
         ORIG_SPAWN_FROM_LOCAL.store(antes.0, Ordering::Relaxed);
@@ -855,6 +1295,8 @@ mod testes {
         assert_eq!(lidos[4], (achado, vec![root]));
         assert_eq!(lidos[5], (achado, vec![com_vazio, root]));
         assert_eq!(lidos[6], ([0, 0], vec![sem_forma]));
+        assert_eq!(lidos[7], ([0, 0], vec![controller_ausente, root]));
+        assert_eq!(lidos[8], ([0, 0], vec![controller_ausente, root]));
         assert!(!DENTRO_DO_EXTERNO.with(|d| d.get()), "o externo devolve a marca");
     }
 
@@ -930,7 +1372,7 @@ mod testes {
         let base = item.as_mut_ptr() as *mut u8;
         let (g, l) = (game.cls(), logica.cls());
         unsafe {
-            let campo = |cls| campo_do_controller(cls, g, l, base);
+            let campo = |cls| campo_do_controller(destino_do_controller(cls, g, l)?, base);
             let no_item = Some(base.add(ITEM_CONTROLLER) as *mut u64);
             let na_raiz = Some((raiz.as_mut_ptr() as *mut u8).add(0x128) as *mut u64);
             assert_eq!(campo(filha_game.cls()), no_item);
@@ -956,7 +1398,7 @@ mod testes {
     }
 
     #[test]
-    fn layout_das_externas_so_aceita_o_que_a_injecao_grava() {
+    fn layout_das_externas_so_aceita_referencias_com_caminho_e_token() {
         use rtti::ertti::{ARRAY, RESOURCE_ASYNC_REFERENCE, RESOURCE_REFERENCE, STATIC_ARRAY};
         let certo = |off| layout_das_externas(off, false, Some(ARRAY), Some(RESOURCE_REFERENCE), 0x18);
         assert_eq!(certo(0x50), Some(0x50));
@@ -970,42 +1412,97 @@ mod testes {
         assert_eq!(layout_das_externas(0x50, false, None, None, 0), None, "RTTI sem resposta");
     }
 
-    // Lista com capacidade: a busca acha pelo caminho, a vaga é o fim, o anexo grava caminho e token e publica o tamanho. O reserve do motor só entra
-    // com a lista cheia, e esse caminho não roda fora do jogo.
     #[test]
-    fn externas_com_capacidade_anexam_sem_o_motor() {
+    fn consulta_de_bibliotecas_tenta_de_novo_com_metadados_incompletos() {
+        let cache = AtomicU64::new(0);
+        assert_eq!(offset_externo_cacheado(&cache, || None), None);
+        assert_eq!(cache.load(Ordering::Relaxed), 0);
+        assert_eq!(offset_externo_cacheado(&cache, || Some(Some(0x50))), Some(0x50));
+        assert_eq!(offset_externo_cacheado(&cache, || panic!("offset já conhecido")), Some(0x50));
+
+        let incompativel = AtomicU64::new(0);
+        assert_eq!(offset_externo_cacheado(&incompativel, || Some(None)), None);
+        assert_eq!(incompativel.load(Ordering::Relaxed), EXTERNAS_RECUSADO);
+        assert_eq!(offset_externo_cacheado(&incompativel, || panic!("layout já recusado")), None);
+    }
+
+    #[test]
+    fn carrega_externa_ausente_ou_declarada_sem_token_pronto() {
         let (a, b, c) = (0xaaaa_u64, 0xbbbb_u64, 0xcccc_u64);
-        let mut entradas = [a, 1, 2, b, 3, 4, 0, 0, 0, 0, 0, 0];
+        let mut pronto = [0u64; 12];
+        pronto[0x28 / 8] = 1;
+        pronto[0x58 / 8] = 1;
+        let pronto_ptr = pronto.as_ptr() as u64;
+        let mut pendente = [0u64; 12];
+        pendente[0x28 / 8] = 1;
+        let mut falhou = pronto;
+        falhou[0x58 / 8] |= 1u64 << 32;
+        let mut sem_recurso = pronto;
+        sem_recurso[0x28 / 8] = 0;
+        let esperar = |token, prazo| unsafe { esperar_dependencia(token, prazo) };
+        assert_eq!(esperar(pronto_ptr, Duration::ZERO), Some(1));
+        assert_eq!(esperar(pendente.as_ptr() as u64, Duration::ZERO), None);
+        assert_eq!(esperar(pendente.as_ptr() as u64, Duration::from_millis(2)), None);
+        assert_eq!(esperar(falhou.as_ptr() as u64, Duration::ZERO), None);
+        assert_eq!(esperar(sem_recurso.as_ptr() as u64, Duration::ZERO), None);
+        let mut entradas = [a, pronto_ptr, 2, b, pronto_ptr, 4, 0, 0, 0, 0, 0, 0];
         let mut lib = biblioteca_falsa(&mut entradas, 4, 2);
-        unsafe {
-            let arr = (lib.as_mut_ptr() as *mut u8).add(EXTERNAS_FALSO as usize);
-            let (e, n, _) = dynarray_no_campo(arr, 0);
-            assert!(dependencia_presente(e, n, a) && dependencia_presente(e, n, b));
-            assert!(!dependencia_presente(e, n, c));
-            assert!(!dependencia_presente(std::ptr::null(), 3, a), "lista sem buffer");
-            let vaga = vaga_nas_externas(arr).expect("lista com capacidade tem vaga");
-            assert_eq!(vaga, e.add(2 * EXTERNA_PASSO));
-            anexar_externa(arr, vaga, c, [0x70ce_0000, 0x70ce_1000]);
-            let (e, n, cap) = dynarray_no_campo(arr, 0);
-            assert_eq!((n, cap), (3, 4));
-            assert!(dependencia_presente(e, n, c));
+        let off = EXTERNAS_FALSO as usize;
+        let consulta = |lib: &mut [u64], caminho| unsafe { precisa_carregar_externa(lib.as_mut_ptr().cast(), off, caminho) };
+        assert_eq!(consulta(&mut lib[..], a), Some(false));
+        assert_eq!(consulta(&mut lib[..], b), Some(false));
+        assert_eq!(consulta(&mut lib[..], c), Some(true));
+        assert_eq!(lib[off / 8 + 1], 4 | 2 << 32);
+        assert_eq!(entradas[6..9], [0; 3]);
+
+        for token in [0, 1, pendente.as_ptr() as u64, falhou.as_ptr() as u64, sem_recurso.as_ptr() as u64] {
+            let mut incompletas = [b, token, 0, b, pronto_ptr, 2];
+            let mut lib = biblioteca_falsa(&mut incompletas, 2, 1);
+            assert_eq!(consulta(&mut lib[..], b), Some(true));
+            lib[off / 8 + 1] = 2 | 2 << 32;
+            assert_eq!(consulta(&mut lib[..], b), Some(false), "a entrada posterior já está pronta");
         }
-        assert_eq!(entradas[6..9], [c, 0x70ce_0000, 0x70ce_1000]);
+
+        lib[BIBLIOTECA_CAMINHO / 8] = c;
+        assert_eq!(consulta(&mut lib[..], c), Some(false));
+        lib[off / 8 + 1] = 1 | 2 << 32;
+        assert_eq!(consulta(&mut lib[..], a), None);
+        lib[off / 8] = 0x1000;
+        lib[off / 8 + 1] = 4 | 2 << 32;
+        assert_eq!(consulta(&mut lib[..], a), None);
+        lib[off / 8] = 0;
+        lib[off / 8 + 1] = 0;
+        assert_eq!(consulta(&mut lib[..], a), Some(true));
+
+        let mut entradas = [0; 17 * EXTERNA_PASSO / 8];
+        entradas[16 * EXTERNA_PASSO / 8] = b;
+        entradas[16 * EXTERNA_PASSO / 8 + 1] = pronto_ptr;
+        let mut lib = biblioteca_falsa(&mut entradas, 17, 17);
+        assert_eq!(consulta(&mut lib[..], b), Some(false));
+        assert_eq!(consulta(&mut lib[..], a), Some(true));
     }
 
     // O `SpawnFromExternal` pela entrada hookada com a biblioteca externa já na lista de quem chama (o caso de todo spawn vanilla) e com caminho 0, as
-    // duas com a lista cheia: a lista não muda e a original recebe o pedido uma vez. Se a injeção seguisse, o reserve do motor rodaria fora do jogo.
+    // duas com a lista cheia: a lista não muda e a original recebe o pedido uma vez.
     #[test]
     fn hook_externo_nao_mexe_na_lista_que_ja_tem_a_dependencia() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(|e| e.into_inner());
         let ligado_antes = crate::interface::WIDGET_SPAWN_ARMADO.swap(false, Ordering::Relaxed);
         let externas_antes = EXTERNAS_OFF.swap(EXTERNAS_FALSO, Ordering::Relaxed);
         let (caminho, root) = (0xbbbb_u64, cname("Root"));
-        let mut entradas = [0xaaaa_u64, 1, 2, caminho, 3, 4];
+        let mut pronto = [0u64; 12];
+        pronto[0x28 / 8] = 1;
+        pronto[0x58 / 8] = 1;
+        let pronto_ptr = pronto.as_ptr() as u64;
+        let mut entradas = [0xaaaa_u64, 1, 2, caminho, pronto_ptr, 4];
         let mut lib = biblioteca_falsa(&mut entradas, 2, 2);
         let lib_ptr = lib.as_mut_ptr() as u64;
         let antes = publicar(&ORIG_SPAWN_FROM_EXTERNAL, externo_falso_tramp);
+        let local = publicar(&ORIG_SPAWN_FROM_LOCAL, local_falso_tramp);
+        let busca = publicar(&ORIG_BUSCAR_EXTERNA, busca_vazia);
         let lidos = unsafe { [pelo_hook(spawn_externo_tramp, [lib_ptr, caminho, root, 0]), pelo_hook(spawn_externo_tramp, [lib_ptr, 0, root, 0])] };
+        ORIG_BUSCAR_EXTERNA.store(busca, Ordering::Relaxed);
+        ORIG_SPAWN_FROM_LOCAL.store(local, Ordering::Relaxed);
         ORIG_SPAWN_FROM_EXTERNAL.store(antes, Ordering::Relaxed);
         EXTERNAS_OFF.store(externas_antes, Ordering::Relaxed);
         crate::interface::WIDGET_SPAWN_ARMADO.store(ligado_antes, Ordering::Relaxed);
@@ -1013,7 +1510,7 @@ mod testes {
             assert_eq!(lido, ([INSTANCIA_FALSA, 0], vec![root]));
         }
         assert_eq!(lib[EXTERNAS_FALSO as usize / 8 + 1], 2 | 2 << 32, "capacidade e tamanho intactos");
-        assert_eq!(entradas, [0xaaaa, 1, 2, caminho, 3, 4]);
+        assert_eq!(entradas, [0xaaaa, 1, 2, caminho, pronto_ptr, 4]);
     }
 
     // A chave do `BwmsToggleWidgetSpawnEvent` e o ouvinte são atômicos separados, e o registro de qualquer evento regrava só o do ouvinte: a chave
@@ -1058,46 +1555,225 @@ mod testes {
         assert_eq!(sem_ouvinte_e_outra_remocao, (false, true));
     }
 
-    // A tabela da entrega: vazia até o 1º nome; o nome acha o controller; o nome repetido fica com o controller gravado; cheia, recusa o nome novo e
-    // guarda os que tem.
+    fn bloco_do_pedido() -> [AtomicU32; 2] {
+        [AtomicU32::new(1), AtomicU32::new(1)]
+    }
+
     #[test]
-    fn nomes_da_entrega_registram_acham_e_param_no_teto() {
-        let t: NomesDaEntrega<2> = NomesDaEntrega::nova();
-        assert!(t.vazia());
-        assert_eq!(t.controller(1), None);
-        assert!(t.registrar(1, 0x10));
-        assert!(!t.vazia());
-        assert_eq!(t.controller(1), Some(0x10));
-        assert!(t.registrar(1, 0x99), "nome repetido");
-        assert_eq!(t.controller(1), Some(0x10));
-        assert!(t.registrar(2, 0x20));
-        assert!(!t.registrar(3, 0x30), "cheia");
-        assert_eq!((t.controller(1), t.controller(2), t.controller(3)), (Some(0x10), Some(0x20), None));
+    fn biblioteca_do_proxy_dura_ate_a_ultima_raiz_e_pode_reabrir() {
+        let tabela = BibliotecasDasRaizes::nova();
+        let (pai, recurso, a, b) = (bloco_do_pedido(), bloco_do_pedido(), bloco_do_pedido(), bloco_do_pedido());
+        let origem = [101, pai.as_ptr() as u64];
+        let biblioteca = [202, recurso.as_ptr() as u64];
+        let primeira = [303, a.as_ptr() as u64];
+        let segunda = [404, b.as_ptr() as u64];
+        let caminho = 0xce44_de04_cd13_68a9;
+        let mut saida = [0, 0];
+        unsafe {
+            assert!(!tabela.consultar(origem[0], caminho, &mut saida));
+            assert!(!tabela.registrar(origem, caminho, [0, 0], biblioteca));
+            assert!(!tabela.registrar(origem, caminho, primeira, [biblioteca[0], 0]));
+            assert!(tabela.registrar(origem, caminho, primeira, biblioteca));
+            assert!(tabela.registrar(origem, caminho, segunda, biblioteca));
+            assert_eq!(a[0].load(Ordering::SeqCst), 1, "a tela continua livre para fechar");
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 3);
+            assert!(!tabela.consultar(999, caminho, &mut saida));
+            assert!(!tabela.consultar(origem[0], 0xba4b_0984_4b3f_c584, &mut saida));
+            assert!(tabela.consultar(origem[0], caminho, &mut saida));
+            assert_eq!(saida, biblioteca);
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 4, "o motor recebe uma cópia forte");
+            soltar_handle(&mut saida);
+            b[0].store(0, Ordering::SeqCst);
+            tabela.retirar_expiradas();
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 2);
+            assert!(tabela.consultar(origem[0], caminho, &mut saida));
+            soltar_handle(&mut saida);
+            a[0].store(0, Ordering::SeqCst);
+            assert!(!tabela.consultar(origem[0], caminho, &mut saida), "sem devolver a tela encerrada entre ticks");
+            tabela.retirar_expiradas();
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 1);
+            assert!(!tabela.ativa.load(Ordering::Acquire));
+            let nova = bloco_do_pedido();
+            assert!(tabela.registrar(origem, caminho, [303, nova.as_ptr() as u64], biblioteca));
+            assert!(tabela.consultar(origem[0], caminho, &mut saida));
+            soltar_handle(&mut saida);
+            pai[0].store(0, Ordering::SeqCst);
+            assert!(!tabela.consultar(origem[0], caminho, &mut saida), "origem reutilizada");
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 2, "a raiz ainda usa o proxy");
+            nova[0].store(0, Ordering::SeqCst);
+            tabela.retirar_expiradas();
+            assert_eq!(recurso[0].load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn segunda_consulta_por_x8_preserva_a_biblioteca_nativa() {
+        #[unsafe(naked)]
+        unsafe extern "C" fn buscar_nativa() {
+            core::arch::naked_asm!("stp x0, x1, [x8]", "ret");
+        }
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (pai, raiz, recurso) = (bloco_do_pedido(), bloco_do_pedido(), bloco_do_pedido());
+        let origem = [33, pai.as_ptr() as u64];
+        let biblioteca = [55, recurso.as_ptr() as u64];
+        let caminho = 0xba4b_0984_4b3f_c584;
+        let consultar = || unsafe {
+            let mut h = [0xdeadu64; 2];
+            sret_chamar(buscar_externa_tramp as *mut c_void, [origem[0], caminho, 0, 0], h.as_mut_ptr().cast());
+            h
+        };
+        // Layout observado no motor, independente das constantes que a ponte usa para ler.
+        let mut instancia = [0u64; 10];
+        instancia[7..9].copy_from_slice(&[44, raiz.as_ptr() as u64]);
+        let bloco_token = bloco_do_pedido();
+        let mut carga = [0u64; 12];
+        carga[5..7].copy_from_slice(&biblioteca);
+        let token = [carga.as_ptr() as u64, bloco_token.as_ptr() as u64];
+        let vincular = |lib| unsafe { vincular_biblioteca(origem, caminho, instancia.as_ptr() as u64, lib, token) };
+        let antes = publicar(&ORIG_BUSCAR_EXTERNA, busca_vazia);
+        let sem_spawn = consultar();
+        let divergente = vincular(999);
+        let registrou = vincular(biblioteca[0]);
+        let mut completada = consultar();
+        publicar(&ORIG_BUSCAR_EXTERNA, buscar_nativa);
+        let nativa = consultar();
+        raiz[0].store(0, Ordering::SeqCst);
+        BIBLIOTECAS_DAS_RAIZES.retirar_expiradas();
+        ORIG_BUSCAR_EXTERNA.store(antes, Ordering::Release);
+        assert!(!divergente);
+        assert!(registrou);
+        assert_eq!(bloco_token[0].load(Ordering::SeqCst), 1);
+        assert_eq!(sem_spawn, [0, 0]);
+        assert_eq!(nativa, [origem[0], caminho]);
+        assert_eq!(completada, biblioteca);
+        assert_eq!(recurso[0].load(Ordering::SeqCst), 2);
+        unsafe { soltar_handle(&mut completada) };
+        assert_eq!(recurso[0].load(Ordering::SeqCst), 1);
+    }
+
+    fn pedido_simulado(pedido: &[u64], bloco: &[AtomicU32; 2]) -> [u64; 2] {
+        [pedido.as_ptr() as u64, bloco.as_ptr() as u64]
+    }
+
+    fn callable_do_pedido(pedido: [u64; 2]) -> [u64; 4] {
+        [0, 0, pedido[0], pedido[1]]
+    }
+
+    #[test]
+    fn le_o_callable_em_linha_ou_externo_so_com_a_entrega_do_jogo() {
+        let pedido = [0u64; 12];
+        let bloco = bloco_do_pedido();
+        let id = pedido_simulado(&pedido, &bloco);
+        let callable = callable_do_pedido(id);
+        let entrega = entrega_falsa as *const () as usize as u64;
+        let ops = [entrega];
+        let em_linha = [0, 0, id[0], id[1], ops.as_ptr() as u64, 0, 0];
+        let externo = [callable.as_ptr() as u64, 0, 0, 0, ops.as_ptr() as u64, 0, 1];
+        let ler = |info: &[u64; 7], destino| unsafe {
+            pedido_do_info(info.as_ptr().cast_mut().cast(), destino)
+        };
+        assert_eq!(ler(&em_linha, entrega), Some(id));
+        assert_eq!(ler(&externo, entrega), Some(id));
+        assert_eq!(ler(&externo, entrega + 4), None);
+    }
+
+    #[test]
+    fn controllers_da_entrega_soltam_pedidos_expirados() {
+        let pedido = [0; 12];
+        let bloco = bloco_do_pedido();
+        let identidade = pedido_simulado(&pedido, &bloco);
+        let tabela = ControllersDaEntrega::nova();
+        assert!(unsafe { tabela.registrar(identidade, 1, 0x10) });
+        assert!(!unsafe { tabela.registrar(identidade, 1, 0x99) });
+        assert_eq!(bloco[1].load(Ordering::Relaxed), 2);
+        tabela.retirar_expirados();
+        assert!(!tabela.vazia());
+        bloco[0].store(0, Ordering::Relaxed);
+        tabela.retirar_expirados();
+        assert!(tabela.vazia());
+        assert!(tabela.retirar(identidade, 1).is_none());
+    }
+
+    #[test]
+    fn pedido_com_mesmo_nome_que_nao_passou_pelo_fallback_nao_herda_controller() {
+        let nome = cname("Root:TesteControllerPorPedido");
+        let mut pedido_a = [0u64; 12];
+        let mut pedido_b = [0u64; 12];
+        pedido_a[PEDIDO_NOME / 8] = nome;
+        pedido_b[PEDIDO_NOME / 8] = nome;
+        let bloco_a = bloco_do_pedido();
+        let bloco_b = bloco_do_pedido();
+        let identidade_a = pedido_simulado(&pedido_a, &bloco_a);
+        let entrega_a = callable_do_pedido(identidade_a);
+        let entrega_b = callable_do_pedido(pedido_simulado(&pedido_b, &bloco_b));
+        let instancia = [INSTANCIA_FALSA, 0];
+        let tabela = ControllersDaEntrega::nova();
+        let trocar = |entrega: &[u64; 4]| unsafe { troca_da_entrega(entrega.as_ptr().cast(), &instancia, &tabela) };
+
+        assert!(unsafe { tabela.registrar(identidade_a, nome, 0xbeef) });
+        assert_eq!(trocar(&entrega_b), None);
+        assert_eq!(trocar(&entrega_a), Some((INSTANCIA_FALSA as *mut u8, nome, 0xbeef)));
+        assert_eq!(trocar(&entrega_a), None);
+        assert!(tabela.vazia());
+    }
+
+    #[test]
+    fn entrega_resolve_mais_de_256_widgets_validos() {
+        let pedidos: Vec<_> = (1..=320).map(|nome| {
+            let mut dados = [0; 12];
+            dados[PEDIDO_NOME / 8] = nome;
+            (dados, bloco_do_pedido())
+        }).collect();
+        let tabela = ControllersDaEntrega::nova();
+        std::thread::scope(|threads| {
+            for grupo in pedidos.chunks(80) {
+                let tabela = &tabela;
+                threads.spawn(move || {
+                    for (pedido, bloco) in grupo {
+                        let nome = pedido[PEDIDO_NOME / 8];
+                        assert!(unsafe { tabela.registrar(pedido_simulado(pedido, bloco), nome, nome + 320) });
+                    }
+                });
+            }
+        });
+        let instancia = [0x7e57_8000_0000u64, 0x7e57_9000_0000];
+        for (pedido, bloco) in &pedidos {
+            let nome = pedido[PEDIDO_NOME / 8];
+            let entrega = callable_do_pedido(pedido_simulado(pedido, bloco));
+            let recebido = unsafe { troca_da_entrega(entrega.as_ptr().cast(), &instancia, &tabela) };
+            assert_eq!(recebido, Some((instancia[0] as *mut u8, nome, nome + 320)));
+        }
+        assert!(tabela.vazia());
     }
 
     /// `(caminho, item, flag, nome inteiro já na tabela da entrega)` que a original falsa do assíncrono recebeu, na ordem.
     static PEDIDOS_ASSINCRONOS: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
     const NOME_ASSINCRONO: &str = "Root:TesteControllerAssincrono";
 
-    /// Original falsa dos dois `AsyncSpawnFrom*`: acha só o item `Root` (devolve 1), como a biblioteca sem `Root:Controller`.
-    fn assincrono_falso(caminho: u64, item: u64, flag: u64) -> u32 {
-        let na_tabela = NOMES_DA_ENTREGA.controller(cname(NOME_ASSINCRONO)).is_some();
+    /// Original falsa dos dois `AsyncSpawnFrom*`: a biblioteca contém os itens base, sem o sufixo do controller.
+    fn assincrono_falso(info: *mut c_void, caminho: u64, item: u64, flag: u64) -> u32 {
+        let pedido = unsafe { pedido_do_info(info, entrega_falsa as *const () as usize as u64) };
+        let resultado = u32::from(item == cname("Root") || item == cname("OutfitListEntry"));
+        let na_tabela = !CONTROLLERS_DA_ENTREGA.vazia();
         PEDIDOS_ASSINCRONOS.lock().unwrap_or_else(|e| e.into_inner()).push((caminho, item, flag, na_tabela));
-        u32::from(item == cname("Root"))
+        if let Some(pedido) = pedido.filter(|_| resultado == 1) {
+            CONTROLLERS_DA_ENTREGA.retirar(pedido, cname(NOME_ASSINCRONO));
+        }
+        resultado
     }
 
-    unsafe extern "C" fn async_local_falso(_lib: *mut c_void, _info: *mut c_void, item: u64, flag: u64) -> u32 {
-        assincrono_falso(0, item, flag)
+    unsafe extern "C" fn async_local_falso(_lib: *mut c_void, info: *mut c_void, item: u64, flag: u64) -> u32 {
+        assincrono_falso(info, 0, item, flag)
     }
 
-    unsafe extern "C" fn async_externo_falso(_lib: *mut c_void, _info: *mut c_void, caminho: u64, item: u64, flag: u64) -> u32 {
-        assincrono_falso(caminho, item, flag)
+    unsafe extern "C" fn async_externo_falso(_lib: *mut c_void, info: *mut c_void, caminho: u64, item: u64, flag: u64) -> u32 {
+        assincrono_falso(info, caminho, item, flag)
     }
 
     // O assíncrono pela entrada: o achado pelo nome inteiro passa com 1 pedido; sem o hook da entrega, `Item:Controller` sem item fica com o 0 da
     // original (refeito, nasceria com o controller do pacote); com ele, refaz pelo `Item` com o nome inteiro já na tabela da entrega no 2º pedido (a
     // entrega roda dentro dele); `Item:` refaz sem pôr nome; nome sem a forma e `:Controller` ficam com o 0. Caminho e flag passam inteiros. Com a
-    // injeção recusada, a biblioteca falsa (fora da memória) não é lida. Nomes do espelho (`intern`): o pool do motor não existe no teste.
+    // resolução recusada, a biblioteca falsa (fora da memória) não é lida. Nomes do espelho (`intern`): o pool do motor não existe no teste.
     #[test]
     fn hook_assincrono_refaz_pelo_item_e_guarda_o_nome() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1109,7 +1785,13 @@ mod testes {
             crate::cname::intern("TesteSemFormaAssincrono"),
             crate::cname::intern(":TesteControllerAssincrono"),
         );
-        let (lib, info) = (0x7e57_6000_0000usize as *mut c_void, 0x7e57_7000_0000usize as *mut c_void);
+        let lib = 0x7e57_6000_0000usize as *mut c_void;
+        let pedido = [0u64; 12];
+        let bloco = bloco_do_pedido();
+        let callable = callable_do_pedido(pedido_simulado(&pedido, &bloco));
+        let ops = [entrega_falsa as *const () as usize as u64];
+        let mut info_falso = [callable[0], callable[1], callable[2], callable[3], ops.as_ptr() as u64, 0, 0];
+        let info = info_falso.as_mut_ptr().cast();
         let antes = (
             ORIG_ASYNC_SPAWN_FROM_LOCAL.swap(async_local_falso as *const () as usize as u64, Ordering::Relaxed),
             ORIG_ASYNC_SPAWN_FROM_EXTERNAL.swap(async_externo_falso as *const () as usize as u64, Ordering::Relaxed),
@@ -1124,6 +1806,14 @@ mod testes {
             [pelo(&|| async_spawn_local(lib, info, com_controller, 0x5a)), pelo(&|| async_spawn_externo(lib, info, 0x1234, com_controller, 0x5a))]
         };
         ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.store(entrega_falsa as *const () as usize as u64, Ordering::Relaxed);
+        let ausente = crate::cname::intern("OutfitListEntry:EquipmentEx.OutfitListEntryController");
+        let sem_controller = unsafe {
+            [pelo(&|| async_spawn_local(lib, info, ausente, 0x5a)), pelo(&|| async_spawn_externo(lib, info, 0x1234, ausente, 0x5a))]
+        };
+        CONTROLLER_PRESENTE_NO_TESTE.with(|c| c.set(Some(cname("TesteControllerAssincrono"))));
+        let falhou = crate::cname::intern("NaoExiste:TesteControllerAssincrono");
+        let rejeitado = unsafe { pelo(&|| async_spawn_local(lib, info, falhou, 0x5a)) };
+        let limpou_recusa = CONTROLLERS_DA_ENTREGA.vazia();
         let lidos = unsafe {
             [
                 pelo(&|| async_spawn_local(lib, info, root, 0x5a)),
@@ -1133,54 +1823,60 @@ mod testes {
                 pelo(&|| async_spawn_externo(lib, info, 0x1234, com_controller, 0x5a)),
                 pelo(&|| async_spawn_local(lib, info, com_controller, 0x5a)),
                 pelo(&|| async_spawn_externo(lib, info, 0x1234, sem_forma, 0x5a)),
+                pelo(&|| async_spawn_externo_com(lib, info, 0x1234, root, 0x5a, || Some(async_spawn_local(lib, info, root, 0x5a)))),
+                pelo(&|| async_spawn_externo_com(lib, info, 0x1234, root, 0x5a, || Some(0))),
             ]
         };
+        CONTROLLER_PRESENTE_NO_TESTE.with(|c| c.set(None));
         ORIG_ASYNC_SPAWN_FROM_LOCAL.store(antes.0, Ordering::Relaxed);
         ORIG_ASYNC_SPAWN_FROM_EXTERNAL.store(antes.1, Ordering::Relaxed);
         ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.store(entrega_antes, Ordering::Relaxed);
         EXTERNAS_OFF.store(externas_antes, Ordering::Relaxed);
         assert_eq!(sem_entrega[0], (0, vec![(0, com_controller, 0x5a, false)]), "sem o hook da entrega: não refaz");
         assert_eq!(sem_entrega[1], (0, vec![(0x1234, com_controller, 0x5a, false)]));
+        assert_eq!(sem_controller[0], (0, vec![(0, ausente, 0x5a, false)]));
+        assert_eq!(sem_controller[1], (0, vec![(0x1234, ausente, 0x5a, false)]));
+        assert_eq!(rejeitado, (0, vec![(0, falhou, 0x5a, false), (0, cname("NaoExiste"), 0x5a, true)]));
+        assert!(limpou_recusa);
+        assert!(CONTROLLERS_DA_ENTREGA.vazia(), "pedido encerrado não fica na fila");
         assert_eq!(lidos[0], (1, vec![(0, root, 0x5a, false)]));
         assert_eq!(lidos[1], (1, vec![(0, vazio, 0x5a, false), (0, root, 0x5a, false)]), "controller vazio: refaz sem pôr nome");
         assert_eq!(lidos[2], (0, vec![(0, sem_forma, 0x5a, false)]));
         assert_eq!(lidos[3], (0, vec![(0, item_vazio, 0x5a, false)]));
         assert_eq!(lidos[4], (1, vec![(0x1234, com_controller, 0x5a, false), (0x1234, root, 0x5a, true)]), "o nome entra antes do 2º pedido");
-        assert_eq!(lidos[5], (1, vec![(0, com_controller, 0x5a, true), (0, root, 0x5a, true)]), "nome já na tabela");
-        assert_eq!(lidos[6], (0, vec![(0x1234, sem_forma, 0x5a, true)]));
-        assert_eq!(NOMES_DA_ENTREGA.controller(com_controller), Some(cname("TesteControllerAssincrono")));
-        assert_eq!(NOMES_DA_ENTREGA.controller(vazio), None);
+        assert_eq!(lidos[5], (1, vec![(0, com_controller, 0x5a, false), (0, root, 0x5a, true)]));
+        assert_eq!(lidos[6], (0, vec![(0x1234, sem_forma, 0x5a, false)]));
+        assert_eq!(lidos[7], (1, vec![(0, root, 0x5a, false)]), "biblioteca externa resolvida usa só o caminho local");
+        assert_eq!(lidos[8], (0, vec![]), "a falta do item na externa resolvida não repete o pedido na biblioteca original");
     }
 
-    // A decisão da entrega pelo nome do pedido (com a tabela do teste: a troca em si precisa do RTTI do jogo): o nome da tabela dá a instância e o
-    // controller; nome fora da tabela, instância nula, callable ou pedido nulos não dão troca.
     #[test]
-    fn entrega_troca_so_o_nome_da_tabela() {
-        let t: NomesDaEntrega<4> = NomesDaEntrega::nova();
+    fn entrega_troca_so_o_pedido_que_a_indicou() {
         let (nome, outro) = (0xaaaa_u64, 0xbbbb_u64);
-        assert!(t.registrar(nome, 0xc0c0));
         let mut pedido = [0u64; 12];
-        let mut entrega = [0u64; 5];
-        entrega[ENTREGA_PEDIDO / 8] = pedido.as_mut_ptr() as u64;
+        let bloco = bloco_do_pedido();
+        let mut entrega = callable_do_pedido(pedido_simulado(&pedido, &bloco));
+        let t = ControllersDaEntrega::nova();
         let inst = [0x7e57_8000_0000u64, 0x7e57_9000_0000];
-        let e = entrega.as_mut_ptr() as *const u8;
+        let e = entrega.as_mut_ptr().cast::<u8>();
         unsafe {
-            (pedido.as_mut_ptr() as *mut u8).add(PEDIDO_NOME).cast::<u64>().write(nome);
-            assert_eq!(troca_da_entrega(e, &inst, &t), Some((inst[0] as *mut u8, nome, 0xc0c0)));
-            assert_eq!(troca_da_entrega(e, &[0, 0], &t), None, "instância nula");
-            assert_eq!(troca_da_entrega(e, std::ptr::null(), &t), None);
+            assert!(t.registrar(pedido_simulado(&pedido, &bloco), nome, 0xc0c0));
+            pedido[PEDIDO_NOME / 8] = outro;
+            assert_eq!(troca_da_entrega(e, &inst, &t), None, "nome diferente no mesmo pedido");
             assert_eq!(troca_da_entrega(std::ptr::null(), &inst, &t), None);
-            (pedido.as_mut_ptr() as *mut u8).add(PEDIDO_NOME).cast::<u64>().write(outro);
-            assert_eq!(troca_da_entrega(e, &inst, &t), None, "nome fora da tabela");
-            (entrega.as_mut_ptr() as *mut u8).add(ENTREGA_PEDIDO).cast::<u64>().write(0);
+            e.add(ENTREGA_PEDIDO).cast::<u64>().write(0);
             assert_eq!(troca_da_entrega(e, &inst, &t), None, "pedido nulo");
+            e.add(ENTREGA_PEDIDO).cast::<u64>().write(pedido.as_ptr() as u64);
+            pedido[PEDIDO_NOME / 8] = nome;
+            assert_eq!(troca_da_entrega(e, &[0, 0], &t), None, "instância nula");
+            assert!(t.vazia(), "a entrega encerra o registro mesmo sem instância");
         }
     }
 
     /// `(callable, instância)` que a entrega falsa recebeu.
     static ENTREGAS: Mutex<Vec<(u64, [u64; 2])>> = Mutex::new(Vec::new());
 
-    unsafe extern "C" fn entrega_falsa(entrega: *mut c_void, instancia: *mut [u64; 2]) {
+    pub(super) unsafe extern "C" fn entrega_falsa(entrega: *mut c_void, instancia: *mut [u64; 2]) {
         ENTREGAS.lock().unwrap_or_else(|e| e.into_inner()).push((entrega as u64, *instancia));
     }
 
@@ -1189,7 +1885,11 @@ mod testes {
     #[test]
     fn entrega_com_o_nome_fora_da_tabela_so_chama_a_original() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(NOMES_DA_ENTREGA.registrar(cname("TesteEntregaNaTabela:Controller"), cname("Controller")));
+        let outro_pedido = [0; 12];
+        let outro_bloco = bloco_do_pedido();
+        let id = pedido_simulado(&outro_pedido, &outro_bloco);
+        let outro_nome = cname("TesteEntregaNaTabela:Controller");
+        assert!(unsafe { CONTROLLERS_DA_ENTREGA.registrar(id, outro_nome, cname("Controller")) });
         let mut pedido = [0u64; 12];
         pedido[PEDIDO_NOME / 8] = cname("TesteEntregaForaDaTabela:Controller");
         let mut entrega = [0u64; 5];
@@ -1199,14 +1899,14 @@ mod testes {
         ENTREGAS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         unsafe { antes_da_entrega(entrega.as_mut_ptr() as *mut c_void, &mut inst) };
         ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.store(antes, Ordering::Relaxed);
-        assert!(!NOMES_DA_ENTREGA.vazia());
+        assert!(CONTROLLERS_DA_ENTREGA.retirar(id, outro_nome).is_some());
         assert_eq!(*ENTREGAS.lock().unwrap_or_else(|e| e.into_inner()), vec![(entrega.as_ptr() as u64, [0x7e57_8000_0000, 0x7e57_9000_0000])]);
         assert_eq!(inst, [0x7e57_8000_0000, 0x7e57_9000_0000]);
     }
 
     /// O que os hooks do assíncrono somam a cada spawn achado pelo nome (o caso de todo spawn do jogo) e o que a entrega soma sem troca, com a tabela
     /// vazia e com 8 nomes (o nome do pedido fora dela): ns por chamada pelo hook menos a original falsa chamada direto. No `AsyncSpawnFromExternal`, a
-    /// biblioteca externa na 4ª de 4 referências (a trava de leitura e a busca da injeção). Mediana de 5 rodadas de 10M. Microbenchmark offline: fica
+    /// biblioteca externa na 4ª de 4 referências. Mediana de 5 rodadas de 10M. Microbenchmark offline: fica
     /// de fora o salto do patch e o trampolim com o prólogo relocado. `cargo test --release --lib -- --ignored custo_do_assincrono_por_spawn --nocapture`.
     #[test]
     #[ignore]
@@ -1263,11 +1963,12 @@ mod testes {
                 medir(&|| { let _ = std::hint::black_box(std::hint::black_box(he)(lib_ptr, lib_ptr, caminho, 2, 0)); }),
             )
         };
-        let nomes_antes = NOMES_DA_ENTREGA.usados.load(Ordering::Relaxed);
         let entrega_vazia_ns =
             unsafe { (medir(&|| std::hint::black_box(f)(callable_ptr, ip)), medir(&|| std::hint::black_box(hf)(callable_ptr, ip))) };
-        for i in 0..8u64 {
-            NOMES_DA_ENTREGA.registrar(cname("TesteCusto:Controller") ^ (i + 1), i + 1);
+        let pendentes = std::array::from_fn::<_, 8, _>(|_| ([0; 12], bloco_do_pedido()));
+        for (i, (dados, bloco)) in pendentes.iter().enumerate() {
+            let nome = cname("TesteCusto:Controller") ^ (i as u64 + 1);
+            assert!(unsafe { CONTROLLERS_DA_ENTREGA.registrar(pedido_simulado(dados, bloco), nome, i as u64 + 1) });
         }
         let entrega_com_nomes =
             unsafe { (medir(&|| std::hint::black_box(f)(callable_ptr, ip)), medir(&|| std::hint::black_box(hf)(callable_ptr, ip))) };
@@ -1275,13 +1976,17 @@ mod testes {
         ORIG_ASYNC_SPAWN_FROM_EXTERNAL.store(antes.1, Ordering::Relaxed);
         ORIG_ENTREGA_DO_SPAWN_ASSINCRONO.store(antes.2, Ordering::Relaxed);
         EXTERNAS_OFF.store(externas_antes, Ordering::Relaxed);
-        let rotulo_vazia = format!("entrega, tabela com {nomes_antes} nome(s)");
-        let rotulo_cheia = format!("entrega, tabela com {} nome(s)", NOMES_DA_ENTREGA.usados.load(Ordering::Relaxed));
+        for (_, bloco) in &pendentes {
+            bloco[0].store(0, Ordering::Relaxed);
+        }
+        CONTROLLERS_DA_ENTREGA.retirar_expirados();
+        let rotulo_vazia = "entrega, tabela vazia";
+        let rotulo_cheia = "entrega, tabela com 8 pedidos";
         for (nome, (direto, pelo_hook)) in [
             ("AsyncSpawnFromLocal", local),
             ("AsyncSpawnFromExternal", externo),
-            (rotulo_vazia.as_str(), entrega_vazia_ns),
-            (rotulo_cheia.as_str(), entrega_com_nomes),
+            (rotulo_vazia, entrega_vazia_ns),
+            (rotulo_cheia, entrega_com_nomes),
         ] {
             println!(
                 "[spawn] {nome}: original direta {:.2} ns, pelo hook {:.2} ns: +{:.2} ns por spawn (medianas de 5; hook min {:.2} max {:.2})",
@@ -1297,8 +2002,8 @@ mod testes {
     }
 
     /// O que o hook soma a cada spawn achado, sem ouvinte e sem `Item:Controller` (o caso de todo spawn do jogo): ns por chamada pela entrada hookada
-    /// menos a original falsa chamada direto. No `SpawnFromExternal`, com a biblioteca externa na 4ª de 4 referências da lista de quem chama (a trava de
-    /// leitura e a busca da injeção de dependência). Mediana de 5 rodadas de 10M. Microbenchmark offline: fica de fora o salto do patch (`ldr x17` +
+    /// menos a original falsa chamada direto. No `SpawnFromExternal`, com a biblioteca externa na 4ª de 4 referências da lista de quem chama.
+    /// Mediana de 5 rodadas de 10M. Microbenchmark offline: fica de fora o salto do patch (`ldr x17` +
     /// `br x17`) e o trampolim com o prólogo relocado. `cargo test --release --lib -- --ignored custo_do_hook_por_spawn --nocapture`.
     #[test]
     #[ignore]

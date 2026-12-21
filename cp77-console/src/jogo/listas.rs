@@ -10,8 +10,18 @@ pub(crate) const LISTA_RESERVAR_VM: u64 = 0x1_0002_8674;
 /// lugares, cada um repetindo a assinatura.
 #[inline(always)]
 pub(crate) unsafe fn reservar(lista: *mut c_void, capacidade: u32, tamanho_do_elemento: u32, alinhamento: u32, mover: *const c_void) {
-    let f: unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const c_void) = std::mem::transmute(crate::rebase(LISTA_RESERVAR_VM));
-    f(lista, capacidade, tamanho_do_elemento, alinhamento, mover)
+    reservar_no_endereco(crate::rebase(LISTA_RESERVAR_VM), lista, capacidade, tamanho_do_elemento, alinhamento, mover);
+}
+
+#[inline]
+unsafe fn reservar_no_endereco(
+    endereco: *mut c_void, lista: *mut c_void, capacidade: u32, tamanho_do_elemento: u32, alinhamento: u32, mover: *const c_void,
+) {
+    if endereco.is_null() {
+        return;
+    }
+    let f: unsafe extern "C" fn(*mut c_void, u32, u32, u32, *const c_void) = std::mem::transmute(endereco);
+    f(lista, capacidade, tamanho_do_elemento, alinhamento, mover);
 }
 
 /// Buffer novo de `DynArray` pelo alocador do próprio array ([`alocar_pelo_alocador`]), com capacidade max(cap×2, size+4, 4) e os `size`
@@ -58,7 +68,11 @@ pub(crate) unsafe fn alocar_pelo_alocador(alocador: u64, tamanho: usize, alinham
     if !crate::memoria::is_readable(alocador as *const c_void, 0x10) {
         return std::ptr::null_mut();
     }
-    let alocar: unsafe extern "C" fn(*mut u64, u64, u64) -> Alocado = std::mem::transmute(((alocador + 8) as *const u64).read_unaligned());
+    let endereco = ((alocador + 8) as *const usize).read_unaligned();
+    if endereco == 0 {
+        return std::ptr::null_mut();
+    }
+    let alocar: unsafe extern "C" fn(*mut u64, u64, u64) -> Alocado = std::mem::transmute(endereco);
     let mut palavra = alocador;
     alocar(&mut palavra, tamanho as u64, alinhamento.max(8) as u64).memoria as *mut u8
 }
@@ -75,7 +89,26 @@ pub(crate) fn alocador_de_teste() -> u64 {
     VTABLE.as_ptr() as u64
 }
 
-pub(crate) const MOVER_HANDLES_VM: u64 = 0x1_0106_ea78;
+const MOVER_HANDLES_VM: u64 = 0x1_0106_ea78;
+
+/// Lista vazia dispensa a rotina de mover; uma lista com handles precisa dela para crescer.
+pub(crate) fn mover_handles(quantidade: usize) -> Option<*const c_void> {
+    if quantidade == 0 {
+        return Some(std::ptr::null());
+    }
+    let endereco = crate::rebase(MOVER_HANDLES_VM).cast_const();
+    (!endereco.is_null()).then_some(endereco)
+}
+
+/// O mover do GOT deve apontar para a rotina prevista para o tipo da lista.
+pub(crate) unsafe fn mover_conferido(got_vm: u64, mover_vm: u64) -> Option<*const c_void> {
+    let mover = crate::rebase(mover_vm).cast_const();
+    let got = crate::rebase(got_vm).cast::<*const c_void>();
+    if mover.is_null() || !crate::memoria::is_readable(got.cast(), std::mem::size_of::<*const c_void>()) {
+        return None;
+    }
+    (got.read_unaligned() == mover).then_some(mover)
+}
 
 /// `(buffer, tamanho, capacidade)` de um `DynArray` em `obj + off`.
 pub(crate) unsafe fn dynarray_no_campo(obj: *const u8, off: usize) -> (*mut u8, usize, usize) {
@@ -86,6 +119,20 @@ pub(crate) unsafe fn dynarray_no_campo(obj: *const u8, off: usize) -> (*mut u8, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sem_rotina_de_reserva_o_cabecalho_fica_intacto() {
+        unsafe extern "C" fn reserva(lista: *mut c_void, capacidade: u32, passo: u32, alinhamento: u32, mover: *const c_void) {
+            assert!(mover.is_null());
+            lista.cast::<[u32; 4]>().write([capacidade, passo, alinhamento, 0]);
+        }
+        let mut cabecalho = [1u32, 2, 3, 4];
+        let lista = cabecalho.as_mut_ptr().cast();
+        unsafe { reservar_no_endereco(std::ptr::null_mut(), lista, 9, 16, 8, std::ptr::null()) };
+        assert_eq!(cabecalho, [1, 2, 3, 4]);
+        unsafe { reservar_no_endereco(reserva as *mut c_void, lista, 9, 16, 8, std::ptr::null()) };
+        assert_eq!(cabecalho, [9, 16, 8, 0]);
+    }
 
     /// Array sem buffer não tem palavra do alocador para levar: `entries` nulo ou `cap` 0 devolvem `None` antes de pedir memória ao pool do jogo,
     /// então rodam fora dele, e o buffer de quem chamou fica intacto. Esse caso é do reserve do motor ([`reservar`]).

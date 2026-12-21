@@ -5,9 +5,9 @@
 //! → `Load` `0x1011e7114` → `0x10111ff98` (`DATABASE.md`, "Carregador de scripts e recarga").
 //!
 //! As fontes são as da recarga do modder (`carregador::mods_extras`): `r6/scripts` pelo `-compile`, os `.reds` da pasta `Mods/` e os
-//! do manifesto dos plugins pelo `-compilePathsFile`. Só compila se a assinatura mudou — caminho, tamanho e mtime de cada `.reds`, dos
-//! binários que registram natives e do blob —, gravada em `red4ext/` depois de cada compilação que deu certo. Sem mudança, o custo é andar
-//! as pastas e comparar o texto com o gravado.
+//! do manifesto dos plugins pelo `-compilePathsFile`. Só compila se a assinatura gravada em `red4ext/` mudou. As fontes e os binários
+//! incluem a identidade do arquivo e o ctime, que mudam mesmo com mtime preservado na instalação. Sem mudança, basta a leitura dos
+//! metadados e a comparação da assinatura.
 //!
 //! Antes de compilar, as `native func` dos mods de fora do bundle do BWMS são conferidas contra os binários (`carregador::barrados`): o mod da
 //! `Mods/` ou do manifesto com native sem registro fica fora da compilação; o de `r6/scripts` impede a compilação, porque `r6/scripts` entra
@@ -23,6 +23,8 @@
 //! assinatura de todas as fontes, os mods que saíram incluídos, e a abertura seguinte com as mesmas fontes repete as linhas e o estado sem
 //! rodar o `scc`.
 
+use bwms_primitives::instalacao::classify::FrameworksIsolados;
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -30,7 +32,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::carregador::{self, Barrado, ModDeScripts};
-use crate::mods_do_usuario::pasta_mods::{CorDoMod, EstadosDosMods};
+use crate::mods_do_usuario::pasta_mods::{self, CorDoMod, EstadosDosMods};
 
 /// A assinatura da última compilação que deu certo (ou da compilação de fora adotada), em `red4ext/`, seguida das linhas que ela deixou
 /// no relatório (os mods barrados).
@@ -42,6 +44,8 @@ const FALHA: &str = "bwms-scripts-falha.txt";
 const INICIO_DAS_LINHAS: &str = "relatorio";
 /// Separa, no registro, as linhas do relatório do estado dos mods (`cor\traiz\tmotivo`). Toda linha do relatório tem ` / `, e esta não tem.
 const INICIO_DOS_ESTADOS: &str = "estados";
+/// Entre cada cópia compilada e a origem mantida fora do diretório temporário.
+const INICIO_DAS_ORIGENS: &str = "origens";
 /// Passadas do `scc` numa abertura, contando a 1ª: cada uma que falha com erro de mod tira o mod e roda de novo. Medido com o `scc` real,
 /// o bundle do BWMS e dois mods de terceiro (relatório `z030/relatorios/C.md`): 0,45–0,75 s por passada no disco interno e no disco
 /// do jogo, 1,2 s na 1ª com o cache frio; com 6, o pior caso fica em ~4,5 s, ~7 s frio. Erro de tipo de vários mods sai numa passada só;
@@ -98,7 +102,9 @@ impl Motivo {
 enum BlobEmUso {
     /// Não declara native de mod barrado: o jogo abre com ele.
     Abre,
-    /// Declara native de mod barrado, ou não foi lido: o jogo fecha ao ligar os scripts.
+    /// A compilação em uso foi substituída pelo original da build.
+    Original,
+    /// Declara native de mod barrado, ou não foi lido: é inseguro deixar o motor abrir.
     Fecha,
 }
 
@@ -109,9 +115,13 @@ impl BlobEmUso {
             Self::Abre => {
                 ("O jogo abre com os da última compilação que deu certo.".into(), "The game starts with the last scripts that compiled.".into())
             }
+            Self::Original => (
+                "O cache original verificado foi reposto para esta abertura.".into(),
+                "The verified original script cache was restored for this launch.".into(),
+            ),
             Self::Fecha => (
-                format!("Com os scripts que estão em r6/cache, o jogo fecha ao ligar os scripts até {ate_pt}."),
-                format!("With the scripts now in r6/cache, the game closes while binding scripts until {ate_en}."),
+                format!("O cache em r6/cache impede a abertura do jogo até {ate_pt}."),
+                format!("The cache in r6/cache prevents the game from starting until {ate_en}."),
             ),
         }
     }
@@ -131,20 +141,24 @@ enum Resultado {
     /// Sem compilação nova, por erro com `arquivo:linha` nas fontes, por fonte que o `scc` não carrega ou por native sem registro num mod
     /// de `r6/scripts`. Fica gravado em `FALHA` com a assinatura.
     ErroNasFontes(Vec<String>),
+    /// O cache ativo é incompatível e não pôde ser substituído. A próxima abertura tenta de novo.
+    CacheIncompativel(Vec<String>),
     /// Não houve compilação; a próxima abertura tenta de novo.
     NaoRodou(Motivo, BlobEmUso),
 }
 
 /// O que a abertura sabe das fontes, numa andada só.
-struct Fontes {
-    /// Uma linha por `.reds` (`tamanho\tmtime_ns\tcaminho`): os de `r6/scripts` em ordem de caminho, com as `pastas_reds` entre eles,
+pub(super) struct Fontes {
+    /// Uma linha de metadados e caminho por `.reds`: os de `r6/scripts` em ordem de caminho, com as `pastas_reds` entre eles,
     /// depois os extras na ordem do passe. A pasta entra porque renomeá-la conserta a falha sem mudar arquivo nenhum.
     assinatura: String,
     /// O `ctime` mais novo da árvore de `r6/scripts`, pastas incluídas: criar, apagar ou renomear muda o da pasta, e reescrever muda o do
     /// arquivo mesmo quando a cópia preserva o mtime.
     ctime_mais_novo_ns: i128,
     /// Os `.reds` de `r6/scripts`, em ordem de caminho.
-    scripts: Vec<PathBuf>,
+    pub(super) scripts: Vec<PathBuf>,
+    /// Ordem da varredura de `r6/scripts`, usada quando o SCC recebe a árvore como lista explícita.
+    pub(super) ordem_do_scc: Vec<PathBuf>,
     /// As pastas de `r6/scripts` com nome terminado em `.reds`, em ordem de caminho: o `scc` toma por fonte tudo o que a andada acha com
     /// essa extensão e não lê pasta como arquivo (`compiler/src/source_map.rs`, `dir_file_iter`).
     pastas_reds: Vec<PathBuf>,
@@ -156,6 +170,7 @@ struct Registro {
     assinatura: String,
     linhas: Vec<String>,
     estados: EstadosDosMods,
+    origens: BTreeMap<PathBuf, PathBuf>,
 }
 
 /// Um diagnóstico do `scc` que aponta posição: o arquivo como o `scc` o recebeu (o caminho absoluto da lista ou de `r6/scripts`) e o texto
@@ -176,35 +191,51 @@ struct Quebrado {
 }
 
 /// O estado dos mods de `.reds` em vigor: o do blob que o motor vai ligar nesta abertura (`estados_em_vigor`). Escrito uma vez no `on_load`.
-static ESTADO_DOS_SCRIPTS: Mutex<EstadosDosMods> = Mutex::new(EstadosDosMods { raizes: Vec::new(), cores: Vec::new(), motivos: Vec::new() });
+static ESTADO_DOS_SCRIPTS: Mutex<EstadosDosMods> = Mutex::new(EstadosDosMods {
+    raizes: Vec::new(), cores: Vec::new(), motivos: Vec::new(), traducoes: std::collections::BTreeMap::new(),
+});
 
-/// Os mods de `.reds` que não entraram inteiros nesta abertura (vermelho: ficou fora da compilação; amarelo: conflito que o `scc` avisa). O
-/// mod que não está aqui entrou inteiro. `mods_do_usuario::pasta_mods::estados_dos_mods` junta isto ao resto do estado de cada mod.
+/// O estado da compilação nesta abertura, incluindo os mods manuais que entraram. A aba Mods junta isto ao restante do estado de cada mod.
 pub(crate) fn estado_dos_scripts() -> EstadosDosMods {
     ESTADO_DOS_SCRIPTS.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Ponto de entrada, no `on_load` depois do gate de versão. Fora do processo do jogo (teste, `dlopen` de checagem) não faz nada.
-pub(crate) fn compilar_se_mudou() {
+pub(crate) fn compilar_se_mudou() -> bool {
     if !unsafe { crate::inicio::boot::in_game() } {
-        return;
+        return true;
     }
-    let (Some(jogo), Some(red4)) = (crate::arquivos_do_jogo::game_dir_from_dylib(), crate::dylib_dir()) else { return };
+    let (Some(jogo), Some(red4)) = (crate::arquivos_do_jogo::game_dir_from_dylib(), crate::dylib_dir()) else { return true };
     let t0 = Instant::now();
     let scc = carregador::scc();
-    let resultado = executar(Path::new(&jogo), Path::new(&red4), scc.as_deref(), &carregador::texto_do_manifesto());
-    let estados = estados_em_vigor(Path::new(&red4), &resultado);
+    let jogo = Path::new(&jogo);
+    let red4 = Path::new(&red4);
+    let frameworks = FrameworksIsolados::detectar(jogo);
+    let hash_original = crate::perfil_da_build().map(bwms_primitives::macho::BuildConhecida::sha256_cache_original);
+    let resultado = executar_com_frameworks(jogo, red4, scc.as_deref(), &carregador::texto_do_manifesto(), &frameworks, hash_original);
+    let mut estados = estados_em_vigor(red4, &resultado);
+    marcar_frameworks_ignorados(jogo, &frameworks, &mut estados);
+    let requisitos_manuais = pasta_mods::marcar_requisitos_do_equipment_ex_manual(jogo, &frameworks, &mut estados);
     let vermelhos = estados.cores.iter().filter(|c| **c == CorDoMod::Vermelho).count();
     *ESTADO_DOS_SCRIPTS.lock().unwrap_or_else(PoisonError::into_inner) = estados;
-    pasta_do_relatorio_para_a_falha(Path::new(&jogo), &resultado);
+    pasta_do_relatorio_para_a_falha(jogo, &resultado);
     relatar(&resultado, t0.elapsed().as_millis(), vermelhos);
+    pasta_mods::anexar_ao_relatorio("Dependências do guarda-roupa / Wardrobe dependencies", &requisitos_manuais);
+    !matches!(resultado, Resultado::CacheIncompativel(_) | Resultado::NaoRodou(_, BlobEmUso::Fecha))
 }
 
 /// O estado do blob que fica em `r6/cache`: o da compilação em vigor (`ASSINATURA`); com erro nas fontes, mais os mods que a falha apontou,
 /// que nesta abertura também não entram com a versão nova.
 fn estados_em_vigor(red4: &Path, resultado: &Resultado) -> EstadosDosMods {
-    let mut e = ler_registro(&red4.join(ASSINATURA)).map(|r| r.estados).unwrap_or_default();
-    if matches!(resultado, Resultado::ErroNasFontes(_)) {
+    let mut e = red4.parent().and_then(|jogo| {
+        let cache = jogo.join("r6/cache").join(TRIO[0]);
+        let r = registro_do_blob(red4, &cache)?;
+        if matches!(resultado, Resultado::Compilou(_) | Resultado::Adotou | Resultado::NadaMudou(_)) {
+            crate::mods_do_usuario::guarda_roupa::preparar(&cache, &r.assinatura, &r.origens);
+        }
+        Some(r.estados)
+    }).unwrap_or_default();
+    if matches!(resultado, Resultado::ErroNasFontes(_) | Resultado::CacheIncompativel(_)) {
         if let Some(f) = ler_registro(&red4.join(FALHA)) {
             for i in 0..f.estados.raizes.len() {
                 for motivo in f.estados.motivos[i].split('\n') {
@@ -220,7 +251,7 @@ fn estados_em_vigor(red4: &Path, resultado: &Resultado) -> EstadosDosMods {
 /// ela, o mod de `r6/scripts` que não compila sumiria do jogo e o que declara native sem registro fecharia o jogo a cada abertura, os dois
 /// sem mensagem (a linha ficaria em `red4ext/` e no log de mod, que só existe se o usuário o criou). `Compilou` e `NadaMudou` não criam.
 fn pasta_do_relatorio_para_a_falha(jogo: &Path, resultado: &Resultado) {
-    if !matches!(resultado, Resultado::ErroNasFontes(_) | Resultado::NaoRodou(..)) {
+    if !matches!(resultado, Resultado::ErroNasFontes(_) | Resultado::CacheIncompativel(_) | Resultado::NaoRodou(..)) {
         return;
     }
     if let Err(e) = std::fs::create_dir_all(crate::mods_do_usuario::pasta_mods::pasta(jogo)) {
@@ -228,45 +259,67 @@ fn pasta_do_relatorio_para_a_falha(jogo: &Path, resultado: &Resultado) {
     }
 }
 
-/// Framework de terceiro no jogo, achado pelo nome da pasta: plugin em `red4ext/plugins/<nome>/` ou scripts em `r6/scripts/<nome>/`.
-/// Decisão do dono de 2026-10-27: o framework e o BWMS juntos brigam pelas mesmas classes e ganchos; o instalador recusa
-/// (`bwms-install.sh`) e a abertura não compila.
-fn frameworks_de_terceiro(jogo: &Path) -> Vec<String> {
-    ["TweakXL", "ArchiveXL", "Codeware"]
-        .iter()
-        .flat_map(|nome| [format!("red4ext/plugins/{nome}"), format!("r6/scripts/{nome}")])
-        .filter(|onde| jogo.join(onde).exists())
-        .collect()
+pub(crate) fn marcar_frameworks_ignorados(jogo: &Path, frameworks: &FrameworksIsolados, estados: &mut EstadosDosMods) {
+    let mods = pasta_mods::pasta(jogo);
+    let scripts = jogo.join("r6/scripts");
+    for caminho in frameworks.relativos(jogo) {
+        let motivo = crate::mods_do_usuario::MotivoLocalizado::com_contexto(&caminho.display().to_string(), [
+            "Cópia ignorada porque conflita com as pontes do BWMS.",
+            "This copy was skipped because it conflicts with the BWMS bridges.",
+            "此副本与 BWMS 兼容接口冲突，已跳过。",
+        ]);
+        let arquivo = jogo.join(caminho);
+        let raiz = carregador::raiz_do_mod(&mods, &arquivo)
+            .or_else(|| carregador::raiz_do_mod(&scripts, &arquivo));
+        estados.marcar_localizado(raiz.as_deref().unwrap_or(&arquivo), CorDoMod::Amarelo, motivo);
+    }
+    for (caminho, nome) in bwms_primitives::instalacao::classify::frameworks_windows_nos_plugins(jogo) {
+        if !frameworks.caminho_excluido(&caminho) {
+            let relativo = caminho.strip_prefix(jogo).unwrap_or(&caminho);
+            estados.marcar_localizado(&caminho, CorDoMod::Amarelo, pasta_mods::motivo_de_framework(relativo, nome));
+        }
+    }
 }
 
+#[cfg(test)]
 fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Resultado {
-    let terceiros = frameworks_de_terceiro(jogo);
-    // Sem registro em `FALHA`: a abertura seguinte confere de novo, e sai do caminho assim que as pastas saírem.
-    if !terceiros.is_empty() {
-        let lista = terceiros.join(", ");
-        return Resultado::ErroNasFontes(vec![format!(
-            "framework de terceiro no jogo ({lista}): ele e o BWMS juntos brigam pelas mesmas classes. Os scripts não foram compilados e o jogo abre com a última compilação que deu certo; mova essas \
-             pastas para a Lixeira e abra o jogo de novo / third-party framework in the game ({lista}): it and BWMS together \
-             fight over the same classes. Scripts were not compiled and the game opens \
-             with the last build that succeeded; move these folders to the Trash and open the game again"
-        )]);
-    }
+    executar_com_frameworks(jogo, red4, scc, manifesto, &FrameworksIsolados::detectar(jogo), None)
+}
+
+fn executar_com_frameworks(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str, frameworks: &FrameworksIsolados, hash_original: Option<[u8; 32]>) -> Resultado {
     let scripts = jogo.join("r6/scripts");
     let cache = jogo.join("r6/cache");
     let blob = cache.join(TRIO[0]);
+    if let Some(hash) = hash_original {
+        let guarda_da_build = arquivo_da_build(&guarda_de(&cache, TRIO[1]), hash)
+            || arquivo_da_build(&guarda_de(&cache, TRIO[0]), hash);
+        if !guarda_da_build || arquivo_da_build(&blob, hash) {
+            soltar_trio(&cache);
+        }
+    }
     if recuperar_trio_largado(&cache) {
         crate::log_dev!("[scripts] abertura: guarda de uma compilação interrompida devolvida ao r6/cache");
     }
-    let extras = carregador::mods_extras(jogo, manifesto);
-    let fontes = fontes(&scripts, &carregador::permitidos(&extras, &[]));
+    let (extras, copias) = carregador::mods_extras(jogo, manifesto, frameworks);
+    let fontes = fontes(&scripts, &carregador::permitidos(&extras, &[]), frameworks);
+    let fontes_em_disco = || fontes.scripts.iter().chain(extras.iter().flat_map(|m| &m.reds));
+    let caminhos_isolados = frameworks.relativos(jogo).map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(", ");
+    let ajustes_diretos = super::virtual_atelier::ajustes_diretos(&fontes.scripts);
     let binarios = carregador::binarios(red4);
     // A conferência das natives depende dos binários: plugin novo em `red4ext/plugins/` ou dylib nova muda a assinatura.
-    let antes_do_blob = format!("{}{}", fontes.assinatura, linhas_dos_binarios(&binarios));
+    // Um registro legado de falha podia apontar para um cache que fecha no bind.
+    let mut antes_do_blob = format!("politica-do-cache\t6\n{}{}", fontes.assinatura, linhas_dos_binarios(&binarios));
+    if frameworks.ativo() {
+        antes_do_blob.push_str(&format!("frameworks-isolados\t{caminhos_isolados:?}\n"));
+    }
+    for copia in &copias {
+        antes_do_blob.push_str(&format!("script-identico\t{:?}\t{:?}\n", copia.caminho, copia.original));
+    }
     let atual = format!("{antes_do_blob}{}", linha_do_blob(&blob));
     let salva = ler_registro(&red4.join(ASSINATURA));
     let falha = ler_registro(&red4.join(FALHA));
     let blob_mtime = mtime_ns(&blob);
-    let de_fora_cobre = compilacao_de_fora_cobre(carimbo_do_scc(&cache), blob_mtime, fontes.ctime_mais_novo_ns, extras.is_empty());
+    let de_fora_cobre = compilacao_de_fora_cobre(carimbo_do_scc(&cache), blob_mtime, fontes.ctime_mais_novo_ns, extras.is_empty() && ajustes_diretos.is_empty() && !frameworks.ativo() && copias.is_empty());
     crate::log_dev!(
         "[scripts] abertura: {} .reds em r6/scripts, {} mod(s) extra(s); assinatura gravada {}; falha gravada {}; compilação de fora cobre: \
          {de_fora_cobre}",
@@ -282,7 +335,9 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
         Decisao::AdotarCompilacaoDeFora | Decisao::Compilar => {}
     }
     let mut conferir = carregador::mods_de_r6_scripts(&scripts, &fontes.scripts);
+    let quantidade_de_manuais = conferir.len();
     conferir.extend(extras.iter().cloned());
+    let manuais = &conferir[..quantidade_de_manuais];
     let barrados = match carregador::barrados(&conferir, &binarios) {
         Ok(b) => b,
         Err(e) => {
@@ -297,17 +352,23 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
     };
     let (em_scripts, nos_extras): (Vec<Barrado>, Vec<Barrado>) = barrados.into_iter().partition(|b| b.raiz.starts_with(&scripts));
     if !em_scripts.is_empty() {
-        let linhas = linhas_de_r6_scripts_barrado(&em_scripts, blob_em_uso(&blob, em_scripts.iter().chain(&nos_extras)));
-        gravar_registro(&red4.join(FALHA), &atual, &linhas, &EstadosDosMods::default());
-        return Resultado::ErroNasFontes(linhas);
+        let em_uso = recuperar_blob_incompativel(&blob, hash_original, em_scripts.iter().chain(&nos_extras), fontes_em_disco(), &binarios);
+        let mut linhas = linhas_de_r6_scripts_barrado(&em_scripts, em_uso);
+        let mut estados = estados_dos_quebrados_e_barrados(&[], &em_scripts);
+        relatar_copias_de_scripts(jogo, &copias, &mut linhas, &mut estados);
+        return registrar_falha_nas_fontes(red4, &antes_do_blob, &blob, em_uso, linhas, &estados);
     }
-    if decisao == Decisao::AdotarCompilacaoDeFora {
-        gravar_registro(&red4.join(ASSINATURA), &atual, &[], &EstadosDosMods::default());
+    if decisao == Decisao::AdotarCompilacaoDeFora && problema_do_cache_compilado(&blob, hash_original, fontes_em_disco(), &binarios).is_none() {
+        let mut estados = EstadosDosMods::default();
+        for m in manuais {
+            estados.marcar(&m.raiz, CorDoMod::Verde, "");
+        }
+        gravar_registro(&red4.join(ASSINATURA), &atual, &[], &estados, &[]);
         let _ = std::fs::remove_file(red4.join(FALHA));
         return Resultado::Adotou;
     }
-    // Daqui em diante, sem compilação nova, o blob em uso continua; o mod barrado que ele ainda traga derruba o bind.
-    let em_uso = || blob_em_uso(&blob, &nos_extras);
+    // Só recorra ao cache original se uma compilação nova não puder substituir a anterior.
+    let em_uso = || recuperar_blob_incompativel(&blob, hash_original, &nos_extras, fontes_em_disco(), &binarios);
     let Some(scc) = scc else {
         return Resultado::NaoRodou(
             Motivo::novo(
@@ -317,8 +378,20 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
             em_uso(),
         );
     };
+    if let Some(hash) = hash_original {
+        if let Err(e) = preparar_cache_do_scc(&cache, hash) {
+            return Resultado::NaoRodou(
+                Motivo::novo(
+                    format!("cache original incompatível com esta build ({e}). Verifique os arquivos pela loja."),
+                    format!("no matching original script cache for this build ({e}). Verify game files through the store."),
+                ),
+                em_uso(),
+            );
+        }
+    } else {
+        tirar_carimbo_alheio(&cache, blob_mtime);
+    }
     let barrados_na_compilacao = linhas_dos_barrados(&nos_extras);
-    tirar_carimbo_alheio(&cache, blob_mtime);
     let pasta_mods = crate::mods_do_usuario::pasta_mods::pasta(jogo);
     // Os mods que um erro pode tirar da compilação: os da `Mods/` e do manifesto que a conferência das natives deixou entrar.
     let candidatos: Vec<&ModDeScripts> = extras.iter().filter(|m| !nos_extras.iter().any(|b| b.raiz == m.raiz)).collect();
@@ -332,7 +405,7 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
         rodada += 1;
         let restantes: Vec<&ModDeScripts> = candidatos.iter().copied().filter(|m| !quebrados.iter().any(|q| q.raiz == m.raiz)).collect();
         let extras_permitidos: Vec<PathBuf> = restantes.iter().flat_map(|m| m.reds.iter().cloned()).collect();
-        let lista = match carregador::gravar_lista(red4, &extras_permitidos) {
+        let lista = match carregador::preparar_lista_do_passe(red4, &scripts, &fontes.ordem_do_scc, &ajustes_diretos, &extras_permitidos, frameworks.ativo()) {
             Ok(l) => l,
             Err(e) => {
                 return Resultado::NaoRodou(
@@ -344,11 +417,14 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
                 )
             }
         };
-        let mut cmd = carregador::comando_do_scc(scc, &scripts, lista.as_deref());
+        let mut cmd = carregador::comando_do_scc(scc, &lista.scripts, lista.caminho.as_deref());
         let mut passada = passada_do_scc(&cache, &mut cmd, &saida);
-        if matches!(&passada, Ok((false, texto)) if backup_recusado(texto)) && repor_backup(&cache) {
+        if matches!(&passada, Ok((false, texto)) if backup_recusado(texto)) && repor_backup(&cache, hash_original) {
             crate::log_dev!("[scripts] abertura: o scc recusou o backup; .bk reposto de {ORIGINAL_DO_INSTALADOR}, segunda passada");
             passada = passada_do_scc(&cache, &mut cmd, &saida);
+        }
+        if let Some(fontes) = &lista.fontes_temporarias {
+            passada = passada.map(|(ok, texto)| (ok, fontes.restaurar_caminhos(texto)));
         }
         let texto = match passada {
             Err(motivo) => return Resultado::NaoRodou(motivo, em_uso()),
@@ -359,16 +435,39 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
                 if da_pasta_mods > 0 {
                     linhas.push(linha_dos_compilados(da_pasta_mods));
                 }
+                if let Some(fontes) = &lista.fontes_temporarias {
+                    if fontes.ajustou_virtual_atelier() {
+                        linhas.push("Virtual Atelier: ajustes de compatibilidade aplicados / compatibility fixes applied".into());
+                    }
+                    if fontes.ajustou_equipment_ex() {
+                        linhas.push("Equipment-EX: mensagem de dependências adaptada / dependency message adapted".into());
+                    }
+                }
+                if frameworks.ativo() {
+                    linhas.push(format!(
+                        "cópias de frameworks ignoradas na abertura ({caminhos_isolados}); as pontes do BWMS atendem os mods compatíveis / \
+                         framework copies skipped on startup ({caminhos_isolados}); compatible mods use the BWMS bridges"
+                    ));
+                }
                 linhas.extend(linhas_dos_quebrados(&quebrados, true));
                 linhas.extend(barrados_na_compilacao.iter().cloned());
                 linhas.extend(linhas_dos_avisos(&avisos));
                 let mut estados = estados_dos_quebrados_e_barrados(&quebrados, &nos_extras);
+                relatar_copias_de_scripts(jogo, &copias, &mut linhas, &mut estados);
+                for m in manuais {
+                    estados.marcar(&m.raiz, CorDoMod::Verde, "");
+                }
                 for a in &avisos {
-                    if let Some(m) = dono(&restantes, &a.arquivo) {
-                        estados.marcar(&m.raiz, CorDoMod::Amarelo, &format!("aviso / warning: {}", a.texto));
+                    let raiz = dono(&restantes, &a.arquivo).map(|m| m.raiz.clone())
+                        .or_else(|| raiz_de_script_manual(&scripts, &a.arquivo));
+                    if let Some(raiz) = raiz {
+                        estados.marcar(&raiz, CorDoMod::Amarelo, &format!("aviso / warning: {}", a.texto));
                     }
                 }
-                gravar_registro(&red4.join(ASSINATURA), &format!("{antes_do_blob}{}", linha_do_blob(&blob)), &linhas, &estados);
+                let origens = lista.fontes_temporarias.as_ref().map_or(&[][..], |fontes| fontes.originais());
+                gravar_registro(
+                    &red4.join(ASSINATURA), &format!("{antes_do_blob}{}", linha_do_blob(&blob)), &linhas, &estados, origens,
+                );
                 let _ = std::fs::remove_file(red4.join(FALHA));
                 crate::log_dev!("[scripts] abertura: compilou na rodada {rodada}; {} mod(s) fora por erro", quebrados.len());
                 return Resultado::Compilou(linhas);
@@ -414,13 +513,134 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
         }
         // Sem compilação nova: os erros desta rodada sem dono (ou no teto) e os mods que já tinham saído vão para o relatório.
         let sem_dono: Vec<String> = com_posicao.iter().filter(|d| fora_dos_mods.contains(&d.arquivo)).map(|d| d.texto.clone()).collect();
-        let mut linhas = linhas_de_erro_nas_fontes(&sem_dono, &sem_posicao, &barrados_na_compilacao, em_uso());
+        let em_uso = em_uso();
+        let mut linhas = linhas_de_erro_nas_fontes(&sem_dono, &sem_posicao, &barrados_na_compilacao, em_uso);
         let porque = if fora_dos_mods.is_empty() { linha_do_teto() } else { linha_de_erro_fora_dos_mods() };
         linhas.insert(1, porque);
         linhas.extend(linhas_dos_quebrados(&quebrados, false));
-        gravar_registro(&red4.join(FALHA), &atual, &linhas, &estados_dos_quebrados_e_barrados(&quebrados, &nos_extras));
-        return Resultado::ErroNasFontes(linhas);
+        let mut estados = estados_dos_quebrados_e_barrados(&quebrados, &nos_extras);
+        for d in &com_posicao {
+            if let Some(raiz) = raiz_de_script_manual(&scripts, &d.arquivo) {
+                estados.marcar(&raiz, CorDoMod::Vermelho, &format!("não compilou / did not compile: {}", d.texto));
+            }
+        }
+        relatar_copias_de_scripts(jogo, &copias, &mut linhas, &mut estados);
+        return registrar_falha_nas_fontes(red4, &antes_do_blob, &blob, em_uso, linhas, &estados);
     }
+}
+
+fn registrar_falha_nas_fontes(red4: &Path, antes_do_blob: &str, blob: &Path, em_uso: BlobEmUso, linhas: Vec<String>, estados: &EstadosDosMods) -> Resultado {
+    if em_uso == BlobEmUso::Fecha {
+        // Conserve o diagnóstico, mas deixe a próxima abertura tentar com o backup que aparecer.
+        gravar_registro(&red4.join(FALHA), "cache-incompativel\n", &linhas, estados, &[]);
+        Resultado::CacheIncompativel(linhas)
+    } else {
+        let assinatura = format!("{antes_do_blob}{}", linha_do_blob(blob));
+        gravar_registro(&red4.join(FALHA), &assinatura, &linhas, estados, &[]);
+        Resultado::ErroNasFontes(linhas)
+    }
+}
+
+fn recuperar_blob_incompativel<'a, 'f>(
+    blob: &Path,
+    hash_original: Option<[u8; 32]>,
+    barrados: impl IntoIterator<Item = &'a Barrado>,
+    fontes_em_disco: impl IntoIterator<Item = &'f PathBuf>,
+    binarios: &[PathBuf],
+) -> BlobEmUso {
+    let estado = blob_em_uso(blob, barrados);
+    let (Some(cache), Some(hash)) = (blob.parent(), hash_original) else { return estado };
+    if estado == BlobEmUso::Abre {
+        let Some(problema) = problema_do_cache_compilado(blob, hash_original, fontes_em_disco, binarios) else { return estado };
+        crate::mods_do_usuario::log_de_mod::gravar("bwms", &problema);
+    }
+    match repor_original_verificado(cache, hash) {
+        Ok(()) => BlobEmUso::Original,
+        Err(e) => {
+            crate::log_dev!("[scripts] abertura: falha ao repor cache original: {e}");
+            BlobEmUso::Fecha
+        }
+    }
+}
+
+/// Detecta declarações que sobraram no cache depois de as fontes do mod saírem.
+fn problema_do_cache_compilado<'a>(
+    blob: &Path,
+    hash_original: Option<[u8; 32]>,
+    fontes_em_disco: impl IntoIterator<Item = &'a PathBuf>,
+    binarios: &[PathBuf],
+) -> Option<String> {
+    use super::blob::ler_bytes;
+    let esperado = hash_original?;
+    let dados = match std::fs::read(blob) {
+        Ok(dados) => dados,
+        Err(e) => return Some(format!("Cache de scripts ilegível / Unreadable script cache: {e}")),
+    };
+    let hash = sha256(&dados);
+    if hash == Some(esperado) {
+        return None;
+    }
+    if cache_original_de_outra_build(hash, esperado) {
+        return Some("O cache ativo pertence a outra build / The active script cache belongs to a different build".into());
+    }
+    let ativo = match ler_bytes(dados) {
+        Ok(lido) => lido,
+        Err(e) => return Some(format!("Cache de scripts ilegível / Unreadable script cache: {e}")),
+    };
+    let original = ler_original_verificado(blob.parent()?, esperado).ok()?;
+    let original = ler_bytes(original).ok()?;
+    let no_original: std::collections::HashSet<_> = chaves_nativas(&original).collect();
+    let mut adicionais: std::collections::BTreeSet<_> = chaves_nativas(&ativo).filter(|chave| !no_original.contains(chave)).collect();
+    // As declarações ainda em disco já passam pela checagem das fontes ou pertencem ao bundle instalado do BWMS.
+    for caminho in fontes_em_disco {
+        if adicionais.is_empty() {
+            return None;
+        }
+        let Ok(bytes) = std::fs::read(caminho) else { continue };
+        let texto = String::from_utf8_lossy(&bytes);
+        let declaradas = bwms_primitives::native_registrada::declaradas_em(&texto);
+        adicionais.retain(|(dono, nome)| !declaradas.iter().any(|d| d.dono == *dono && d.nome == *nome));
+    }
+    if adicionais.is_empty() {
+        return None;
+    }
+    let mut consulta = carregador::ConsultaDeNatives::ler(binarios).ok()?;
+    let (dono, nome) = adicionais.into_iter().find(|(dono, nome)| !consulta.contem(*dono, nome))?;
+    let nome = match dono {
+        Some(classe) => format!("{classe}.{nome}"),
+        None => nome.to_string(),
+    };
+    Some(format!("Cache de scripts declara native indisponível / Script cache declares an unavailable native: {nome}"))
+}
+
+fn declaracoes_nativas(blob: &super::blob::Blob) -> impl Iterator<Item = &super::blob::Def> {
+    blob.defs.iter().enumerate().filter_map(move |(i, d)| {
+        (d.tipo == super::blob::TIPO_FUNCAO && blob.funcao(i).ok()?.nativa()).then_some(d)
+    })
+}
+
+fn chaves_nativas(blob: &super::blob::Blob) -> impl Iterator<Item = (Option<&str>, &str)> {
+    declaracoes_nativas(blob).filter_map(move |d| {
+        let chave = chave_da_funcao(blob, d);
+        (!chave.1.is_empty()).then_some(chave)
+    })
+}
+
+fn classe_da_funcao<'a>(blob: &'a super::blob::Blob, d: &super::blob::Def) -> Option<&'a str> {
+    blob.defs.get(d.pai as usize).filter(|pai| pai.tipo == super::blob::TIPO_CLASSE).map(|pai| blob.nome(pai.nome))
+}
+
+fn chave_da_funcao<'a>(blob: &'a super::blob::Blob, d: &super::blob::Def) -> (Option<&'a str>, &'a str) {
+    // O pai identifica a classe do método. O nome pode trazer módulo e assinatura.
+    let nome = blob.nome(d.nome);
+    let nome = nome.split_once(';').map_or(nome, |(n, _)| n);
+    let nome = nome.rsplit_once('.').map_or(nome, |(_, n)| n);
+    let dono = classe_da_funcao(blob, d).and_then(|nome| nome.rsplit('.').next());
+    (dono, nome)
+}
+
+fn assinaturas_nativas(blob: &super::blob::Blob) -> impl Iterator<Item = (Option<&str>, &str)> {
+    declaracoes_nativas(blob).map(|d| (classe_da_funcao(blob, d), blob.nome(d.nome)))
 }
 
 /// O bind do blob em uso diante dos mods barrados. Mod barrado só sai da compilação nova; o blob que fica em `r6/cache` pode trazê-lo: a
@@ -428,7 +648,10 @@ fn executar(jogo: &Path, red4: &Path, scc: Option<&Path>, manifesto: &str) -> Re
 /// também. Native declarada sem registro derruba o bind com SIGTRAP, então `Fecha` quando o blob declara como `native` uma função com o
 /// nome de uma native barrada, ou quando não abre (o motor também não o liga). Sem native barrada, o blob não é lido.
 fn blob_em_uso<'a>(blob: &Path, barrados: impl IntoIterator<Item = &'a Barrado>) -> BlobEmUso {
-    let nomes: std::collections::HashSet<&str> = barrados.into_iter().flat_map(|b| b.nomes.iter().map(String::as_str)).collect();
+    let nomes: std::collections::HashSet<_> = barrados
+        .into_iter()
+        .flat_map(|b| b.nomes.iter().map(|n| n.split_once('.').map_or((None, n.as_str()), |(dono, nome)| (Some(dono), nome))))
+        .collect();
     if nomes.is_empty() {
         return BlobEmUso::Abre;
     }
@@ -437,11 +660,7 @@ fn blob_em_uso<'a>(blob: &Path, barrados: impl IntoIterator<Item = &'a Barrado>)
         if d.tipo != super::blob::TIPO_FUNCAO {
             continue;
         }
-        // O nome no blob traz o módulo na frente e a assinatura atrás (`Modulo.Nome;Tipos`); a regra das natives olha o nome curto.
-        let nome = lido.nome(d.nome);
-        let nome = nome.split_once(';').map_or(nome, |(n, _)| n);
-        let nome = nome.rsplit_once('.').map_or(nome, |(_, n)| n);
-        if nomes.contains(nome) && lido.funcao(i).map_or(true, |f| f.nativa()) {
+        if nomes.contains(&chave_da_funcao(&lido, d)) && lido.funcao(i).map_or(true, |f| f.nativa()) {
             return BlobEmUso::Fecha;
         }
     }
@@ -463,6 +682,7 @@ fn relatar(resultado: &Resultado, ms: u128, vermelhos: usize) {
         Resultado::Adotou => "adotou-compilacao-de-fora",
         Resultado::Compilou(_) => "compilou",
         Resultado::ErroNasFontes(_) => "erro-nas-fontes",
+        Resultado::CacheIncompativel(_) => "cache-incompativel",
         Resultado::NaoRodou(..) => "nao-rodou",
     };
     crate::veredito_dev!("[scripts] VEREDITO-ABERTURA decisao={decisao} ms={ms} linhas={} vermelhos={vermelhos}", linhas.len());
@@ -474,7 +694,7 @@ fn relatar(resultado: &Resultado, ms: u128, vermelhos: usize) {
 /// As linhas da seção Scripts do relatório da `Mods/`, cada uma `"<pt> / <en>"`.
 fn linhas_do_relatorio(resultado: &Resultado) -> Vec<String> {
     match resultado {
-        Resultado::NadaMudou(linhas) | Resultado::Compilou(linhas) | Resultado::ErroNasFontes(linhas) => linhas.clone(),
+        Resultado::NadaMudou(linhas) | Resultado::Compilou(linhas) | Resultado::ErroNasFontes(linhas) | Resultado::CacheIncompativel(linhas) => linhas.clone(),
         Resultado::Adotou => Vec::new(),
         Resultado::NaoRodou(m, em_uso) => {
             let (pt, en) = em_uso.frase(ATE_COMPILAR.0, ATE_COMPILAR.1);
@@ -488,16 +708,18 @@ fn linha_dos_compilados(n: usize) -> String {
     format!("compilados / built: {n} .reds da pasta Mods / {n} .reds from the Mods folder")
 }
 
+const NATIVE_SEM_REGISTRO: &str = "native sem registro / unregistered native: ";
+const ROTULOS_NATIVE_SEM_REGISTRO: [&str; 3] = ["função nativa sem registro", "unregistered native function", "原生函数未注册"];
+
 /// Cada mod barrado e as natives dele, uma linha cada, como as linhas de mod do relatório da `Mods/`.
 fn linhas_dos_barrados(barrados: &[Barrado]) -> Vec<String> {
     let mut linhas = Vec::new();
     for b in barrados {
         linhas.push(format!(
-            "fora / left out: {} — o mod precisa de um plugin de Windows que o BWMS não tem; tire-o da pasta / the mod needs a Windows \
-             plugin that BWMS does not have; remove it from the folder",
+            "fora / left out: {} — o mod declara função nativa sem registro / the mod declares an unregistered native function",
             b.raiz.display()
         ));
-        linhas.extend(b.natives.iter().map(|n| format!("native sem registro / unregistered native: {n}")));
+        linhas.extend(b.natives.iter().map(|n| format!("{NATIVE_SEM_REGISTRO}{n}")));
     }
     linhas
 }
@@ -506,9 +728,8 @@ fn linhas_dos_barrados(barrados: &[Barrado]) -> Vec<String> {
 fn linhas_de_r6_scripts_barrado(barrados: &[Barrado], em_uso: BlobEmUso) -> Vec<String> {
     let (pt, en) = em_uso.frase("o mod sair de r6/scripts", "the mod leaves r6/scripts");
     std::iter::once(format!(
-        "Os scripts não foram compilados: um mod de r6/scripts declara native de um plugin de Windows que o BWMS não tem, e com ele o jogo \
-         fecha ao ligar os scripts. {pt} / Scripts were not compiled: a mod in r6/scripts declares a native from a Windows plugin that BWMS \
-         does not have, and with it the game closes while binding scripts. {en}"
+        "Os scripts não foram compilados: um mod de r6/scripts declara uma native indisponível. {pt} / Scripts were not compiled: a mod in \
+         r6/scripts declares an unavailable native. {en}"
     ))
     .chain(linhas_dos_barrados(barrados))
     .collect()
@@ -565,6 +786,9 @@ fn linhas_dos_quebrados(quebrados: &[Quebrado], compilou: bool) -> Vec<String> {
     linhas
 }
 
+const PREFIXO_CASCATA: &str = "só falhou depois que saiu ";
+const SUFIXO_CASCATA: &str = ": ele usa algo de lá e volta quando aquele mod for consertado";
+
 fn linha_da_cascata(q: &Quebrado) -> Option<String> {
     if q.depois_de.is_empty() {
         return None;
@@ -572,7 +796,7 @@ fn linha_da_cascata(q: &Quebrado) -> Option<String> {
     let antes: Vec<String> = q.depois_de.iter().map(|p| p.display().to_string()).collect();
     let antes = antes.join(", ");
     Some(format!(
-        "só falhou depois que saiu {antes}: ele usa algo de lá e volta quando aquele mod for consertado / only failed after {antes} left: it \
+        "{PREFIXO_CASCATA}{antes}{SUFIXO_CASCATA} / only failed after {antes} left: it \
          uses something from there and comes back once that mod is fixed"
     ))
 }
@@ -604,20 +828,74 @@ fn estados_dos_quebrados_e_barrados(quebrados: &[Quebrado], barrados: &[Barrado]
     }
     for b in barrados {
         for n in &b.natives {
-            e.marcar(
-                &b.raiz,
-                CorDoMod::Vermelho,
-                &format!("precisa de um plugin de Windows que o BWMS não tem / needs a Windows plugin BWMS does not have: {n}"),
-            );
+            e.marcar(&b.raiz, CorDoMod::Vermelho, &format!("{NATIVE_SEM_REGISTRO}{n}"));
         }
     }
     e
+}
+
+/// Traduz para a aba Mods os motivos guardados no registro de compilação, inclusive os gerados em aberturas anteriores.
+const COPIA_DE_SCRIPT: &str = "cópia de script ignorada / duplicate script skipped: ";
+
+fn relatar_copias_de_scripts(jogo: &Path, copias: &[carregador::CopiaDeScript], linhas: &mut Vec<String>, estados: &mut EstadosDosMods) {
+    for copia in copias {
+        let caminho = copia.caminho.strip_prefix(jogo).unwrap_or(&copia.caminho);
+        let original = copia.original.strip_prefix(jogo).unwrap_or(&copia.original);
+        let motivo = format!("{COPIA_DE_SCRIPT}{} → {}", caminho.display(), original.display());
+        estados.marcar(&copia.raiz, CorDoMod::Amarelo, &motivo);
+        linhas.push(motivo);
+    }
+}
+
+/// Identifica a outra instalação citada pelo SCC. Os registros de compilação
+/// antigos já guardam esse diagnóstico completo.
+pub(crate) fn raiz_em_redefinicao(jogo: &Path, motivo: &str) -> Option<PathBuf> {
+    let motivo = motivo.strip_prefix("não compilou / did not compile: ")?;
+    let (_, mensagem) = motivo.split_once(": [SYM_REDEFINITION] ")?;
+    let posicao = mensagem.strip_prefix("the name of this type conflicts with a type defined at '")?;
+    let (arquivo_e_linha, coluna) = posicao.strip_suffix('\'')?.rsplit_once(':')?;
+    let (arquivo, linha) = arquivo_e_linha.rsplit_once(':')?;
+    linha.parse::<u32>().ok()?;
+    coluna.parse::<u32>().ok()?;
+    let arquivo = Path::new(arquivo).strip_prefix(jogo).ok()?;
+    if arquivo.extension()? != "reds" || !arquivo.components().all(|parte| matches!(parte, std::path::Component::Normal(_))) {
+        return None;
+    }
+    [
+        Path::new(bwms_primitives::instalacao::apply::PASTA_MODS),
+        Path::new("r6/scripts"),
+    ].iter().find_map(|base| carregador::raiz_do_mod(base, arquivo))
+}
+
+pub(crate) fn localizar_motivo(motivo: &str) -> Option<crate::mods_do_usuario::MotivoLocalizado> {
+    for (prefixo, rotulos) in [
+        ("aviso / warning: ", ["aviso", "warning", "警告"]),
+        (COPIA_DE_SCRIPT, ["cópia de script ignorada", "duplicate script skipped", "已跳过重复脚本"]),
+        ("não compilou / did not compile: ", ["não compilou", "did not compile", "编译失败"]),
+        (NATIVE_SEM_REGISTRO, ROTULOS_NATIVE_SEM_REGISTRO),
+        ("precisa de um plugin de Windows que o BWMS não tem / needs a Windows plugin BWMS does not have: ", ROTULOS_NATIVE_SEM_REGISTRO),
+    ] {
+        if let Some(detalhe) = motivo.strip_prefix(prefixo) {
+            return Some(crate::mods_do_usuario::MotivoLocalizado::novo(motivo.to_string(), rotulos.map(|r| format!("{r}: {detalhe}"))));
+        }
+    }
+    let (antes, ingles) = motivo.strip_prefix(PREFIXO_CASCATA)?.split_once(SUFIXO_CASCATA)?;
+    let ingles = ingles.strip_prefix(" / ")?;
+    Some(crate::mods_do_usuario::MotivoLocalizado::novo(motivo.to_string(), [
+        format!("{PREFIXO_CASCATA}{antes}{SUFIXO_CASCATA}"),
+        ingles.to_string(),
+        format!("移除 {antes} 后才编译失败：此模组依赖其中的内容，修复依赖的模组后即可重新加载"),
+    ]))
 }
 
 /// O mod de `mods` que traz `arquivo`: o `scc` imprime o caminho como o recebeu na lista. Um caminho debaixo da raiz também serve (arquivo
 /// solto na `Mods/` é a própria raiz).
 fn dono<'a>(mods: &[&'a ModDeScripts], arquivo: &Path) -> Option<&'a ModDeScripts> {
     mods.iter().copied().find(|m| m.reds.iter().any(|r| r == arquivo)).or_else(|| mods.iter().copied().find(|m| arquivo.starts_with(&m.raiz)))
+}
+
+fn raiz_de_script_manual(scripts: &Path, arquivo: &Path) -> Option<PathBuf> {
+    carregador::raiz_do_mod(scripts, arquivo).filter(|raiz| !raiz.ends_with(carregador::PASTA_DO_BWMS))
 }
 
 /// As fontes que o `scc` não carrega, uma por item de erro (`arquivo: <pt> / <en>`): as `pastas_reds` e os `.reds` (de `r6/scripts` e os
@@ -682,7 +960,15 @@ fn mtime_ns(caminho: &Path) -> Option<i128> {
 }
 
 fn linha(caminho: &Path, m: &std::fs::Metadata) -> String {
-    format!("{}\t{}\t{}\n", m.len(), ns(m.mtime(), m.mtime_nsec()), caminho.display())
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        m.len(),
+        ns(m.mtime(), m.mtime_nsec()),
+        ns(m.ctime(), m.ctime_nsec()),
+        m.dev(),
+        m.ino(),
+        caminho.display(),
+    )
 }
 
 /// As linhas dos binários que registram natives, depois das fontes; binário que não existe fica sem linha.
@@ -698,19 +984,37 @@ fn linha_do_blob(blob: &Path) -> String {
     }
 }
 
+/// Usa a relação só para o cache que foi produzido no mesmo passe.
+pub(crate) fn origens_das_fontes_adaptadas(jogo: &Path, blob: &Path) -> BTreeMap<PathBuf, PathBuf> {
+    registro_do_blob(&jogo.join("red4ext"), blob).map(|r| r.origens).unwrap_or_default()
+}
+
+fn registro_do_blob(red4: &Path, blob: &Path) -> Option<Registro> {
+    let registro = ler_registro(&red4.join(ASSINATURA))?;
+    let arquivo = linha_do_blob(blob);
+    (registro.assinatura.lines().last() == Some(arquivo.trim_end())).then_some(registro)
+}
+
 /// Lê o registro que `gravar_registro` deixou; o arquivo sem a linha `INICIO_DAS_LINHAS` é só assinatura, e sem `INICIO_DOS_ESTADOS`, sem
 /// estado (todo mod de `.reds` entrou inteiro).
 fn ler_registro(caminho: &Path) -> Option<Registro> {
     let texto = std::fs::read_to_string(caminho).ok()?;
     let separador = format!("\n{INICIO_DAS_LINHAS}\n");
     let Some((assinatura, resto)) = texto.split_once(&separador) else {
-        return Some(Registro { assinatura: texto, linhas: Vec::new(), estados: EstadosDosMods::default() });
+        return Some(Registro { assinatura: texto, linhas: Vec::new(), estados: EstadosDosMods::default(), origens: BTreeMap::new() });
     };
+    let (resto, origens) = resto.split_once(&format!("\n{INICIO_DAS_ORIGENS}\n")).unwrap_or((resto, ""));
     let (linhas, estados) = resto.split_once(&format!("\n{INICIO_DOS_ESTADOS}\n")).unwrap_or((resto, ""));
     Some(Registro {
         assinatura: format!("{assinatura}\n"),
         linhas: linhas.lines().map(str::to_string).collect(),
         estados: ler_estados(estados),
+        origens: origens.lines().filter_map(|linha| {
+            use bwms_primitives::json::{ler, Valor};
+            let (copia, original) = linha.split_once('\t')?;
+            let (Valor::Texto(copia), Valor::Texto(original)) = (ler(copia).ok()?, ler(original).ok()?) else { return None };
+            Some((PathBuf::from(copia), PathBuf::from(original)))
+        }).collect(),
     })
 }
 
@@ -736,9 +1040,9 @@ fn texto_dos_estados(e: &EstadosDosMods) -> String {
     t
 }
 
-fn gravar_registro(caminho: &Path, assinatura: &str, linhas: &[String], estados: &EstadosDosMods) {
+fn gravar_registro(caminho: &Path, assinatura: &str, linhas: &[String], estados: &EstadosDosMods, origens: &[(PathBuf, PathBuf)]) {
     let mut texto = assinatura.to_string();
-    if !linhas.is_empty() || !estados.raizes.is_empty() {
+    if !linhas.is_empty() || !estados.raizes.is_empty() || !origens.is_empty() {
         texto.push_str(INICIO_DAS_LINHAS);
         texto.push('\n');
         texto.push_str(&linhas.join("\n"));
@@ -749,40 +1053,35 @@ fn gravar_registro(caminho: &Path, assinatura: &str, linhas: &[String], estados:
         texto.push('\n');
         texto.push_str(&texto_dos_estados(estados));
     }
-    if let Err(e) = std::fs::write(caminho, texto) {
+    if !origens.is_empty() {
+        use bwms_primitives::json;
+        texto.push_str(&format!("\n{INICIO_DAS_ORIGENS}\n"));
+        for (copia, original) in origens {
+            if let (Some(copia), Some(original)) = (copia.to_str(), original.to_str()) {
+                texto.push_str(&format!("{}\t{}\n", json::texto(copia), json::texto(original)));
+            }
+        }
+    }
+    if let Err(e) = gravar_cache(caminho, texto.as_bytes()) {
         crate::log_dev!("[scripts] registro não gravado em {}: {e}", caminho.display());
     }
 }
 
 /// Anda `r6/scripts` como o `scc` (que segue link de pasta: `follow_links(true)`), sem repetir pasta já vista — um link que aponta para
 /// cima faria a volta sem fim —, e junta os extras que existem.
-fn fontes(scripts: &Path, extras: &[PathBuf]) -> Fontes {
+pub(super) fn fontes(scripts: &Path, extras: &[PathBuf], frameworks: &FrameworksIsolados) -> Fontes {
     let mut achados = Vec::new();
     let mut ctime_mais_novo_ns = 0;
-    let mut vistas = std::collections::HashSet::new();
-    let mut pendentes = vec![scripts.to_path_buf()];
-    while let Some(dir) = pendentes.pop() {
-        let Ok(m) = std::fs::metadata(&dir) else { continue };
-        if !vistas.insert((m.dev(), m.ino())) {
-            continue;
+    for (caminho, m) in frameworks.fontes(scripts) {
+        if m.is_dir() {
+            ctime_mais_novo_ns = ctime_mais_novo_ns.max(ns(m.ctime(), m.ctime_nsec()));
         }
-        ctime_mais_novo_ns = ctime_mais_novo_ns.max(ns(m.ctime(), m.ctime_nsec()));
-        let Ok(entradas) = std::fs::read_dir(&dir) else { continue };
-        for e in entradas.flatten() {
-            let caminho = e.path();
-            let Ok(m) = std::fs::metadata(&caminho) else { continue };
-            let reds = caminho.extension().is_some_and(|x| x == "reds");
-            if m.is_dir() {
-                if reds {
-                    achados.push((caminho.clone(), m));
-                }
-                pendentes.push(caminho);
-            } else if m.is_file() && reds {
-                ctime_mais_novo_ns = ctime_mais_novo_ns.max(ns(m.ctime(), m.ctime_nsec()));
-                achados.push((caminho, m));
-            }
+        if caminho.extension().is_some_and(|x| x == "reds") && (m.is_file() || m.is_dir()) {
+            ctime_mais_novo_ns = ctime_mais_novo_ns.max(ns(m.ctime(), m.ctime_nsec()));
+            achados.push((caminho, m));
         }
     }
+    let ordem_do_scc = achados.iter().map(|(caminho, _)| caminho.clone()).collect();
     achados.sort_by(|a, b| a.0.as_os_str().as_encoded_bytes().cmp(b.0.as_os_str().as_encoded_bytes()));
     let mut assinatura = String::new();
     for (caminho, m) in &achados {
@@ -798,6 +1097,7 @@ fn fontes(scripts: &Path, extras: &[PathBuf]) -> Fontes {
         assinatura,
         ctime_mais_novo_ns,
         scripts: arquivos.into_iter().map(|(caminho, _)| caminho).collect(),
+        ordem_do_scc,
         pastas_reds: pastas.into_iter().map(|(caminho, _)| caminho).collect(),
     }
 }
@@ -842,6 +1142,94 @@ fn contem(dados: &[u8], agulha: &[u8]) -> bool {
     dados.windows(agulha.len()).any(|j| j == agulha)
 }
 
+pub(crate) fn cache_sem_registro(cache: &Path, build: Option<bwms_primitives::macho::BuildConhecida>) -> std::io::Result<bool> {
+    repor_cache_sem_registro(cache, build.map(bwms_primitives::macho::BuildConhecida::sha256_cache_original))
+}
+
+fn repor_cache_sem_registro(cache: &Path, hash_esperado: Option<[u8; 32]>) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+    let destino = cache.join(TRIO[0]);
+    let ativo = match std::fs::read(&destino) {
+        Ok(dados) => dados,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if contem(&ativo, b"BwmsFireStart") {
+        let esperado = hash_esperado.ok_or_else(erro_de_cache_sem_original)?;
+        return repor_original_verificado(cache, esperado).map(|()| true);
+    }
+    let Some(esperado) = hash_esperado else { return Ok(false) };
+    let hash = sha256(&ativo);
+    if hash == Some(esperado) {
+        return Ok(false);
+    }
+    // Um cache original de outra versão também precisa ser substituído antes de o motor carregá-lo.
+    if cache_original_de_outra_build(hash, esperado) {
+        return repor_original_verificado(cache, esperado).map(|()| true);
+    }
+    if !contem(&ativo, MARCA_DO_SCC) {
+        return Ok(false);
+    }
+    // Sem o registro do BWMS, os plugins também não são carregados. Um cache compilado só pode
+    // ficar em uso se as suas nativas já existiam no original desta build.
+    let original = super::blob::ler_bytes(ler_original_verificado(cache, esperado)?).map_err(std::io::Error::other)?;
+    let no_original: std::collections::HashSet<_> = assinaturas_nativas(&original).collect();
+    if let Ok(ativo) = super::blob::ler_bytes(ativo) {
+        if assinaturas_nativas(&ativo).all(|assinatura| no_original.contains(&assinatura)) {
+            return Ok(false);
+        }
+    }
+    gravar_cache(&destino, &original.bytes).map(|()| true)
+}
+
+fn cache_original_de_outra_build(hash: Option<[u8; 32]>, esperado: [u8; 32]) -> bool {
+    use bwms_primitives::macho::BuildConhecida;
+    hash != Some(esperado) && BuildConhecida::TODAS.into_iter().any(|build| hash == Some(build.sha256_cache_original()))
+}
+
+fn erro_de_cache_sem_original() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "cache de scripts ativo incompatível e sem original verificado para esta build / active script cache is incompatible and no verified original was found for this build",
+    )
+}
+
+fn repor_original_verificado(cache: &Path, esperado: [u8; 32]) -> std::io::Result<()> {
+    let original = ler_original_verificado(cache, esperado)?;
+    gravar_cache(&cache.join(TRIO[0]), &original)
+}
+
+fn ler_original_verificado(cache: &Path, esperado: [u8; 32]) -> std::io::Result<Vec<u8>> {
+    [ORIGINAL_DO_INSTALADOR, TRIO[1]]
+        .into_iter()
+        .filter_map(|nome| std::fs::read(cache.join(nome)).ok())
+        .find(|dados| sha256(dados) == Some(esperado))
+        .ok_or_else(erro_de_cache_sem_original)
+}
+
+fn gravar_cache(destino: &Path, dados: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temporario = destino.with_extension(format!("bwms-repor.{}", std::process::id()));
+    let mut arquivo = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporario)?;
+    let resultado = arquivo.write_all(dados)
+        .and_then(|()| arquivo.sync_all())
+        .and_then(|()| std::fs::rename(&temporario, destino));
+    if resultado.is_err() {
+        let _ = std::fs::remove_file(&temporario);
+    }
+    resultado
+}
+
+fn sha256(dados: &[u8]) -> Option<[u8; 32]> {
+    extern "C" {
+        fn CC_SHA256(data: *const u8, len: u32, md: *mut u8) -> *mut u8;
+    }
+    let mut hash = [0; 32];
+    let len = u32::try_from(dados.len()).ok()?;
+    let escrito = unsafe { CC_SHA256(dados.as_ptr(), len, hash.as_mut_ptr()) };
+    (!escrito.is_null()).then_some(hash)
+}
+
 /// Um blob compilado sem o carimbo do `scc` — copiado para o cache por fora dele, como a aplicação a quente faz — seria tomado por
 /// vanilla novo: o `scc` o copiaria por cima do `.bk` e recusaria compilar ("backup has been corrupted"). Sem o `.ts` e com o `.bk` no
 /// lugar, o `scc` compila do `.bk`. Blob sem a marca é vanilla novo (atualização do jogo) e fica com o `scc`, que renova o `.bk`.
@@ -855,16 +1243,53 @@ fn tirar_carimbo_alheio(cache: &Path, blob_mtime_ns: Option<i128>) {
     }
 }
 
-/// Repõe o `.bk` que o `scc` recusou pela cópia do instalador, quando ela não tem a marca do `scc`, e tira o `.ts`: sem carimbo e com o
-/// `.bk` no lugar, o `scc` compila do `.bk`. É o conserto que o `bwms-fastboot.sh` faz antes de compilar. `false` sem a cópia, com a cópia
-/// compilada ou sem escrita no `r6/cache`.
-fn repor_backup(cache: &Path) -> bool {
-    let original = cache.join(ORIGINAL_DO_INSTALADOR);
-    if !std::fs::read(&original).is_ok_and(|b| !contem(&b, MARCA_DO_SCC)) || std::fs::copy(&original, cache.join(TRIO[1])).is_err() {
+fn arquivo_da_build(caminho: &Path, hash: [u8; 32]) -> bool {
+    std::fs::read(caminho).is_ok_and(|dados| sha256(&dados) == Some(hash))
+}
+
+fn preparar_cache_do_scc(cache: &Path, hash: [u8; 32]) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let ativo = cache.join(TRIO[0]);
+    let backup = cache.join(TRIO[1]);
+    let dados = std::fs::read(&ativo).unwrap_or_default();
+    if sha256(&dados) == Some(hash) {
+        if !arquivo_da_build(&backup, hash) {
+            gravar_cache(&backup, &dados)?;
+        }
+        return Ok(());
+    }
+    let original = [TRIO[1], ORIGINAL_DO_INSTALADOR].into_iter()
+        .filter_map(|nome| std::fs::read(cache.join(nome)).ok())
+        .find(|dados| sha256(dados) == Some(hash))
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "nenhum original da build no cache"))?;
+    if contem(&dados, MARCA_DO_SCC) {
+        let carimbo = cache.join(TRIO[2]);
+        if carimbo_do_scc(cache) != mtime_ns(&ativo) {
+            // O carimbo vazio obriga o SCC a ler o .bk. Também evita importar o carimbo legado.
+            gravar_cache(&carimbo, &[])?;
+        }
+        if !arquivo_da_build(&backup, hash) {
+            gravar_cache(&backup, &original)?;
+        }
+    } else {
+        gravar_cache(&backup, &original)?;
+        gravar_cache(&ativo, &original)?;
+    }
+    Ok(())
+}
+
+/// O SCC pode pedir uma segunda passada quando o backup ou o carimbo falham.
+fn repor_backup(cache: &Path, hash: Option<[u8; 32]>) -> bool {
+    let Ok(dados) = std::fs::read(cache.join(ORIGINAL_DO_INSTALADOR)) else { return false };
+    let verificado = hash.is_some_and(|h| sha256(&dados) == Some(h));
+    let fixture = cfg!(test) && hash.is_none() && !contem(&dados, MARCA_DO_SCC);
+    if !(verificado || fixture) || gravar_cache(&cache.join(TRIO[1]), &dados).is_err() {
         return false;
     }
-    let _ = std::fs::remove_file(cache.join(TRIO[2]));
-    true
+    if fixture {
+        return std::fs::remove_file(cache.join(TRIO[2])).map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |()| true);
+    }
+    gravar_cache(&cache.join(TRIO[2]), &[]).is_ok()
 }
 
 fn guarda_de(cache: &Path, nome: &str) -> PathBuf {
@@ -1074,28 +1499,141 @@ mod tests {
         p
     }
 
-    /// Framework de terceiro (plugin em `red4ext/plugins/` ou scripts em `r6/scripts/`): a abertura não roda o `scc` e diz o que mover.
     #[test]
-    fn framework_de_terceiro_para_a_abertura_sem_compilar() {
-        let jogo = pasta_de_teste("terceiro");
-        let red4 = jogo.join("red4ext");
-        escrever(&jogo, "r6/scripts/blackwall-mods/a.reds", "func A() {}\n");
-        assert!(frameworks_de_terceiro(&jogo).is_empty());
-        escrever(&jogo, "r6/scripts/Codeware/Codeware.reds", "module Codeware\n");
+    fn plugins_oficiais_de_windows_aparecem_na_aba_sem_mudar_a_carga() {
+        use crate::localizacao::IdiomaDaInterface::{ChinesSimplificado, Ingles, Portugues};
+        use crate::mods_do_usuario::{lista_dos_mods::montar, mod_io::ModsDoModIo};
+
+        let jogo = pasta_de_teste("windows-no-red4ext");
+        let oficial = escrever(&jogo, "red4ext/plugins/ArchiveXL/ArchiveXL.dll", "MZ");
+        let oficial = oficial.parent().unwrap();
+        let solta = escrever(&jogo, "red4ext/plugins/TWEAKXL.DLL", "MZ");
+        let outra = escrever(&jogo, "red4ext/plugins/OutroMod/ArchiveXL.dll", "MZ");
+        let homonimo = escrever(&jogo, "red4ext/plugins/Codeware/Dependente.dll", "MZ");
+        let dylib = escrever(&jogo, "red4ext/plugins/libCodeware.dylib", "");
+
+        let frameworks = FrameworksIsolados::detectar(&jogo);
+        assert!(!frameworks.caminho_excluido(oficial));
+        assert!(!frameworks.caminho_excluido(&solta));
+        assert!(frameworks.caminho_excluido(&dylib));
+        let mut estados = EstadosDosMods::default();
+        marcar_frameworks_ignorados(&jogo, &frameworks, &mut estados);
+        assert_eq!(estados.cor(oficial), Some(CorDoMod::Amarelo));
+        assert_eq!(estados.cor(&solta), Some(CorDoMod::Amarelo));
+        assert_eq!(estados.cor(&dylib), Some(CorDoMod::Amarelo));
+        assert_eq!(estados.cor(outra.parent().unwrap()), None);
+        assert_eq!(estados.cor(homonimo.parent().unwrap()), None);
+
+        let lista = montar(Some(&jogo.join("Mods")), &estados, &ModsDoModIo::vazio(), &[], &[]);
+        assert_eq!(lista.indices_mais_novos(true).len(), 3);
+        let motivo = lista.motivos[lista.pastas.iter().position(|p| p == oficial).unwrap()].as_str();
+        assert!(lista.motivo_no_idioma(motivo, Portugues).contains("pacote de Windows do ArchiveXL ignorado"));
+        assert!(lista.motivo_no_idioma(motivo, Ingles).contains("Windows ArchiveXL package skipped"));
+        assert!(lista.motivo_no_idioma(motivo, ChinesSimplificado).contains("已跳过 Windows 版 ArchiveXL 软件包"));
+        let motivo_dylib = &lista.motivos[lista.pastas.iter().position(|p| p == &dylib).unwrap()];
+        assert!(lista.motivo_no_idioma(motivo_dylib, Portugues).contains("conflita com as pontes do BWMS"));
+        std::fs::remove_dir_all(jogo).unwrap();
+    }
+
+    #[test]
+    fn abertura_isola_frameworks_e_compila_mods_dependentes() {
+        let raiz = pasta_de_teste("frameworks");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let ponte = escrever(&jogo, "r6/scripts/blackwall-mods/ponte.reds", "public abstract class Codeware {}");
+        let equipamento = escrever(&jogo, "Mods/EquipmentEx/Outfit.reds", "func Outfit() {}");
+        escrever(&jogo, "red4ext/plugins/Codeware/Codeware.dll", "");
+        escrever(&jogo, "red4ext/plugins/ArchiveXL.dll", "");
+        assert!(!FrameworksIsolados::detectar(&jogo).ativo());
+
+        let windows = escrever(&jogo, "r6/scripts/Codeware/Codeware.reds", "public abstract class Codeware {}");
+        let vizinho = escrever(&jogo, "r6/scripts/Codeware/OutroMod/Dependente.reds", "func Dependente() {}");
+        let alias_direto = jogo.join("r6/scripts/BibliotecaCompartilhada.reds");
+        std::os::unix::fs::symlink(&windows, &alias_direto).unwrap();
         escrever(&jogo, "red4ext/plugins/TweakXL/TweakXL.dylib", "");
-        assert_eq!(frameworks_de_terceiro(&jogo), ["red4ext/plugins/TweakXL", "r6/scripts/Codeware"]);
-        let scc = scc_falso(&jogo, "scc", "exit 0");
-        match executar(&jogo, &red4, Some(&scc), "") {
-            Resultado::ErroNasFontes(linhas) => {
-                assert_eq!(linhas.len(), 1, "{linhas:?}");
-                assert!(linhas[0].contains("(red4ext/plugins/TweakXL, r6/scripts/Codeware)"), "{}", linhas[0]);
-                assert!(linhas[0].contains("Lixeira") && linhas[0].contains("Trash"), "{}", linhas[0]);
-            }
+        escrever(&jogo, "red4ext/plugins/archivexl.dylib", "");
+        let codeware = escrever(&jogo, "red4ext/plugins/libCodeware.dylib", "");
+        let alias_plugin = jogo.join("red4ext/plugins/PonteCompartilhada.dylib");
+        std::os::unix::fs::symlink(&codeware, &alias_plugin).unwrap();
+        let plugin_independente = escrever(&jogo, "red4ext/plugins/libCodewareAddon.dylib", "");
+        let binarios = carregador::binarios(&red4);
+        assert!(!binarios.contains(&codeware) && !binarios.contains(&alias_plugin));
+        assert!(binarios.contains(&plugin_independente));
+        let repack = "r6/scripts/Integração/Scripts";
+        let global = escrever(&jogo, &format!("{repack}/ArchiveXL.Global.reds"), "public native class ArchiveXL {}");
+        let modulo = escrever(&jogo, &format!("{repack}/ArchiveXL.reds"), "module ArchiveXL");
+        let dependente = escrever(&jogo, &format!("{repack}/OutroMod.reds"), "func OutroMod() {}");
+        let mod_settings = escrever(&jogo, "r6/scripts/ModSettings/packed.reds", concat!(
+            "public native class ModSettings extends IScriptable {\r\n",
+            "    public native static func GetInstance() -> ref<ModSettings>;\r\n",
+            "    public native static func GetMods() -> array<CName>;\r\n",
+            "}\r\n",
+        ));
+        let versao_windows = escrever(&jogo, "r6/scripts/ModSettings/module.reds", "module ModSettingsModule");
+        let outro_packed = escrever(&jogo, "r6/scripts/Outro/packed.reds", "public func OutroPacked() {}");
+        let outro_modulo = escrever(&jogo, "r6/scripts/Outro/module.reds", "module OutroMod");
+        let alias = jogo.join("r6/scripts/alias");
+        std::os::unix::fs::symlink(windows.parent().unwrap(), &alias).unwrap();
+        let alias_extra = jogo.join("Codeware-manifesto.reds");
+        std::os::unix::fs::symlink(&windows, &alias_extra).unwrap();
+        let manifesto = alias_extra.to_str().unwrap();
+
+        let scc = scc_falso(&jogo, "scc", &format!(
+            "test \"$3\" = -compilePathsFile || exit 1\ncat \"$4\" > \"{}\"\n{SCC_BOM}",
+            jogo.join("fontes").display()
+        ));
+        let linhas = match executar(&jogo, &red4, Some(&scc), manifesto) {
+            Resultado::Compilou(linhas) => linhas,
             outro => panic!("abertura com framework de terceiro: {outro:?}"),
+        };
+        for rel in ["Codeware.reds", "BibliotecaCompartilhada.reds", "red4ext/plugins/TweakXL", "red4ext/plugins/archivexl.dylib", "libCodeware.dylib", "PonteCompartilhada.dylib", "ArchiveXL.Global.reds"] {
+            assert!(linhas.iter().any(|l| l.contains(rel)), "{rel}: {linhas:?}");
         }
-        assert!(!jogo.join("execucoes").exists(), "o scc não pode rodar");
-        assert!(!red4.join(FALHA).exists(), "sem registro de falha: a abertura seguinte confere de novo");
-        let _ = std::fs::remove_dir_all(&jogo);
+        assert!(!linhas.iter().any(|l| l.contains("Virtual Atelier")));
+        let lista = std::fs::read_to_string(jogo.join("fontes")).unwrap();
+        assert!(lista.lines().any(|l| Path::new(l) == ponte));
+        assert!(lista.lines().any(|l| Path::new(l) == equipamento));
+        assert!(lista.lines().any(|l| Path::new(l) == dependente));
+        assert!(lista.lines().any(|l| Path::new(l) == outro_packed));
+        assert!(lista.lines().any(|l| Path::new(l) == outro_modulo));
+        assert!(!lista.lines().any(|l| Path::new(l) == mod_settings || Path::new(l) == versao_windows));
+        assert!(mod_settings.is_file() && versao_windows.is_file());
+        assert_eq!(lista.lines().filter(|l| Path::new(l).canonicalize().ok() == vizinho.canonicalize().ok()).count(), 1);
+        assert!(!lista.lines().any(|l| Path::new(l) == global || Path::new(l) == modulo));
+        assert!(global.is_file() && modulo.is_file());
+        assert!(!lista.contains("Codeware.reds"));
+        assert!(!lista.contains("Codeware-manifesto"));
+        assert!(!lista.contains("BibliotecaCompartilhada.reds"));
+        assert!(windows.is_file());
+        assert!(matches!(executar(&jogo, &red4, Some(&scc), manifesto), Resultado::NadaMudou(_)));
+        assert_eq!(execucoes(&jogo), 1);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn abertura_relata_copia_e_reavalia_quando_o_script_muda() {
+        let raiz = pasta_de_teste("deduplicacao-r6-mods");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let original = escrever(&jogo, "r6/scripts/Armario/Armario.reds", "public class ArmarioA {}");
+        let copia = escrever(&jogo, "Mods/Armario/r6/scripts/Armario/Renomeado.reds", "public class ArmarioA {}");
+        let scc = scc_falso(&jogo, "scc", SCC_BOM);
+
+        let r = executar(&jogo, &red4, Some(&scc), "");
+        let motivo = format!("{COPIA_DE_SCRIPT}Mods/Armario/r6/scripts/Armario/Renomeado.reds → r6/scripts/Armario/Armario.reds");
+        assert!(matches!(&r, Resultado::Compilou(linhas) if linhas.contains(&motivo)), "{r:?}");
+        assert_eq!(estados_em_vigor(&red4, &r).cor(&jogo.join("Mods/Armario")), Some(CorDoMod::Amarelo));
+        assert!(localizar_motivo(&motivo).unwrap().interface[2].contains("已跳过重复脚本"));
+        assert!(!red4.join("bwms-scripts-caminhos.txt").exists());
+        assert_eq!(std::fs::read(&copia).unwrap(), std::fs::read(&original).unwrap());
+        let r = executar(&jogo, &red4, Some(&scc), "");
+        assert!(matches!(&r, Resultado::NadaMudou(linhas) if linhas.contains(&motivo)), "{r:?}");
+
+        std::fs::write(&copia, "public class ArmarioB {}").unwrap();
+        let r = executar(&jogo, &red4, Some(&scc), "");
+        assert!(matches!(&r, Resultado::Compilou(linhas) if !linhas.contains(&motivo)), "{r:?}");
+        assert_eq!(estados_em_vigor(&red4, &r).cor(&jogo.join("Mods/Armario")), None);
+        assert_eq!(std::fs::read_to_string(red4.join("bwms-scripts-caminhos.txt")).unwrap(), copia.to_str().unwrap());
+        assert_eq!(execucoes(&jogo), 2);
+        let _ = std::fs::remove_dir_all(&raiz);
     }
 
     /// Um `scc` de mentira em shell: `corpo` roda com `r6` = pai de `r6/scripts` (o `$2` do `-compile`) e conta as execuções em
@@ -1146,6 +1684,33 @@ mod tests {
     }
 
     #[test]
+    fn cascata_reaproveitada_do_registro_tem_tres_traducoes() {
+        let pasta = pasta_de_teste("registro-cascata");
+        let caminho = pasta.join("r.txt");
+        let pt = "só falhou depois que saiu /j/Mods/A, /j/Mods/B: ele usa algo de lá e volta quando aquele mod for consertado";
+        let en = "only failed after /j/Mods/A, /j/Mods/B left: it uses something from there and comes back once that mod is fixed";
+        let zh = "移除 /j/Mods/A, /j/Mods/B 后才编译失败：此模组依赖其中的内容，修复依赖的模组后即可重新加载";
+        let motivo = format!("{pt} / {en}");
+        std::fs::write(&caminho, format!("assinatura\nrelatorio\n{motivo}\nestados\nvermelho\t/j/Mods/C\t{motivo}\n")).unwrap();
+
+        let registro = ler_registro(&caminho).unwrap();
+        assert_eq!(registro.linhas, [motivo.clone()]);
+        assert_eq!(registro.estados.cores, [CorDoMod::Vermelho]);
+        assert_eq!(registro.estados.motivos, [motivo.clone()]);
+        let traducao = localizar_motivo(&registro.estados.motivos[0]).unwrap();
+        assert_eq!(traducao.original, motivo);
+        assert_eq!(traducao.interface, [pt, en, zh]);
+
+        let quebrado = Quebrado {
+            raiz: PathBuf::from("/j/Mods/C"),
+            erros: Vec::new(),
+            depois_de: ["/j/Mods/A", "/j/Mods/B"].map(PathBuf::from).to_vec(),
+        };
+        assert_eq!(linha_da_cascata(&quebrado).as_deref(), Some(motivo.as_str()));
+        std::fs::remove_dir_all(pasta).unwrap();
+    }
+
+    #[test]
     fn registro_guarda_a_assinatura_e_as_linhas() {
         let pasta = pasta_de_teste("registro");
         let caminho = pasta.join("r.txt");
@@ -1153,20 +1718,20 @@ mod tests {
         // Caminho de mod chamado `relatorio` não é o separador: a linha de assinatura tem tabulação.
         let assinatura = "1\t2\t/j/Mods/relatorio\nblob\t5\t9\n";
         let sem_estado = EstadosDosMods::default();
-        gravar_registro(&caminho, assinatura, &[], &sem_estado);
+        gravar_registro(&caminho, assinatura, &[], &sem_estado, &[]);
         assert_eq!(std::fs::read_to_string(&caminho).unwrap(), assinatura);
         let r = ler_registro(&caminho).unwrap();
         assert_eq!((r.assinatura.as_str(), r.linhas.len()), (assinatura, 0));
         let linhas = vec!["um / one".to_string(), "dois / two".to_string()];
-        gravar_registro(&caminho, assinatura, &linhas, &sem_estado);
+        gravar_registro(&caminho, assinatura, &linhas, &sem_estado, &[]);
         let r = ler_registro(&caminho).unwrap();
-        assert_eq!((r.assinatura.as_str(), r.linhas, r.estados), (assinatura, linhas.clone(), sem_estado));
+        assert_eq!((r.assinatura.as_str(), &r.linhas, &r.estados), (assinatura, &linhas, &sem_estado));
         // O estado volta com a cor e cada motivo; mod chamado `estados` não é o separador (a linha do relatório tem ` / `).
         let mut estados = EstadosDosMods::default();
         estados.marcar(Path::new("/j/Mods/estados"), CorDoMod::Vermelho, "não compilou / did not compile: /j/Mods/estados/a.reds:1: x");
         estados.marcar(Path::new("/j/Mods/estados"), CorDoMod::Vermelho, "só falhou depois que saiu /j/Mods/A / only failed after /j/Mods/A left");
         estados.marcar(Path::new("/j/Mods/Z"), CorDoMod::Amarelo, "aviso / warning:\tcom tabulação");
-        gravar_registro(&caminho, assinatura, &linhas, &estados);
+        gravar_registro(&caminho, assinatura, &linhas, &estados, &[]);
         let r = ler_registro(&caminho).unwrap();
         assert_eq!((r.assinatura.as_str(), &r.linhas), (assinatura, &linhas));
         assert_eq!(r.estados.raizes, estados.raizes);
@@ -1174,10 +1739,81 @@ mod tests {
         assert_eq!(r.estados.motivos[0], estados.motivos[0]);
         assert_eq!(r.estados.motivos[1], "aviso / warning: com tabulação");
         // Só estado, sem linha: também volta.
-        gravar_registro(&caminho, assinatura, &[], &estados);
+        gravar_registro(&caminho, assinatura, &[], &estados, &[]);
         let r = ler_registro(&caminho).unwrap();
         assert_eq!((r.linhas.len(), r.estados.raizes.len()), (0, 2));
+        // O registro também aceita origens sem avisos ou linhas de relatório.
+        let origens = [(pasta.join(".bwms-fontes/a\tb.reds"), pasta.join("Mods/装备/a\tb.reds"))];
+        gravar_registro(&caminho, assinatura, &[], &sem_estado, &origens);
+        let r = ler_registro(&caminho).unwrap();
+        assert_eq!(r.assinatura, assinatura);
+        assert_eq!(r.estados, sem_estado);
+        assert!(r.linhas.is_empty());
+        assert_eq!(r.origens, BTreeMap::from(origens));
         let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    #[ignore = "requer uma fixture com Equipment-EX 1.3.0 e o SCC do pacote"]
+    fn origem_do_equipment_ex_adaptado_sobrevive_ao_cache_reutilizado() {
+        let jogo = PathBuf::from(std::env::var_os("BWMS_PROVA_ORIGENS_JOGO").unwrap());
+        let scc = PathBuf::from(std::env::var_os("BWMS_PROVA_ORIGENS_SCC").unwrap());
+        let red4 = jogo.join("red4ext");
+        let cache = jogo.join("r6/cache").join(TRIO[0]);
+        let hash = bwms_primitives::macho::BuildConhecida::Steam251.sha256_cache_original();
+        assert_eq!(sha256(&std::fs::read(&cache).unwrap()), Some(hash), "use uma cópia do cache original");
+        let frameworks = FrameworksIsolados::detectar(&jogo);
+        let compilar = || executar_com_frameworks(&jogo, &red4, Some(&scc), "", &frameworks, Some(hash));
+        let resultado = compilar();
+        assert!(matches!(&resultado, Resultado::Compilou(linhas) if linhas.iter().any(|linha| linha.starts_with("Equipment-EX:"))), "{resultado:?}");
+        let blob = super::super::blob::ler(&cache).unwrap();
+        let copia = blob.defs.iter().find_map(|d| {
+            let (_, _, caminho) = blob.origem_da_funcao(d)?;
+            (blob.nome(d.nome).split(';').next() == Some("CheckRequirements")
+                && caminho.ends_with("EquipmentEx.reds")).then(|| PathBuf::from(caminho.replace('\\', "/")))
+        }).expect("origem do CheckRequirements que entrou no cache");
+        assert!(copia.starts_with(&red4));
+        assert!(!copia.exists(), "o compilador terminou e a cópia temporária saiu");
+        let original = jogo.join("Mods/Equipment-EX/r6/scripts/EquipmentEx/EquipmentEx.reds");
+        assert_eq!(origens_das_fontes_adaptadas(&jogo, &cache).get(&copia), Some(&original));
+        assert!(matches!(compilar(), Resultado::NadaMudou(_)));
+        assert_eq!(origens_das_fontes_adaptadas(&jogo, &cache).get(&copia), Some(&original));
+        std::fs::copy(cache.with_file_name(ORIGINAL_DO_INSTALADOR), &cache).unwrap();
+        assert!(origens_das_fontes_adaptadas(&jogo, &cache).is_empty());
+        println!("Steam 2.51: CheckRequirements → Equipment-EX; origem disponível no segundo boot e descartada após troca do cache.");
+    }
+
+    #[test]
+    #[ignore = "requer duas fixtures Steam 2.51 do Equipment-EX e o SCC do pacote"]
+    fn equipment_ex_em_duas_pastas_no_scc_real() {
+        let scc = PathBuf::from(std::env::var_os("BWMS_PROVA_COPIAS_SCC").unwrap());
+        let hash = bwms_primitives::macho::BuildConhecida::Steam251.sha256_cache_original();
+        for (variavel, identicas) in [("BWMS_PROVA_COPIAS_IDENTICAS", true), ("BWMS_PROVA_COPIAS_DIFERENTES", false)] {
+            let jogo = PathBuf::from(std::env::var_os(variavel).unwrap());
+            let red4 = jogo.join("red4ext");
+            let cache = jogo.join("r6/cache").join(TRIO[0]);
+            assert!(arquivo_da_build(&cache, hash), "use uma cópia do cache original");
+            let frameworks = FrameworksIsolados::detectar(&jogo);
+            let compilar = || executar_com_frameworks(&jogo, &red4, Some(&scc), "", &frameworks, Some(hash));
+            let resultado = compilar();
+            let Resultado::Compilou(linhas) = &resultado else { panic!("{variavel}: {resultado:?}") };
+            let linha = linhas.iter().find(|linha| {
+                let codigo = if identicas { COPIA_DE_SCRIPT } else { "SYM_REDEFINITION" };
+                linha.contains(codigo) && linha.contains("Mods/Equipment-EX") && linha.contains("r6/scripts/EquipmentEx")
+            }).expect("o relatório indica os dois caminhos");
+            let estados = estados_em_vigor(&red4, &resultado);
+            let mod_da_pasta = jogo.join("Mods/Equipment-EX");
+            let manual = jogo.join("r6/scripts/EquipmentEx");
+            let esperado = if identicas { CorDoMod::Amarelo } else { CorDoMod::Vermelho };
+            assert_eq!(estados.cor(&mod_da_pasta), Some(esperado));
+            assert_eq!(estados.cor(&manual), Some(CorDoMod::Verde));
+            let reutilizado = compilar();
+            assert!(matches!(&reutilizado, Resultado::NadaMudou(linhas) if linhas.contains(linha)), "{reutilizado:?}");
+            assert_eq!(estados_em_vigor(&red4, &reutilizado).cor(&mod_da_pasta), Some(esperado));
+            assert_eq!(estados_em_vigor(&red4, &reutilizado).cor(&manual), Some(CorDoMod::Verde));
+            assert!(arquivo_da_build(&cache.with_file_name(TRIO[1]), hash));
+            println!("{variavel}: {linha}");
+        }
     }
 
     #[test]
@@ -1216,8 +1852,8 @@ mod tests {
         std::os::unix::fs::symlink(raiz.join("fora"), scripts.join("ligado")).unwrap();
         std::os::unix::fs::symlink(&scripts, scripts.join("b/volta")).unwrap();
         let extra = escrever(&raiz, "Mods/m.reds", "mm");
-        let f = fontes(&scripts, &[extra.clone(), raiz.join("sumiu.reds")]);
-        let caminhos: Vec<&str> = f.assinatura.lines().map(|l| l.splitn(3, '\t').nth(2).unwrap()).collect();
+        let f = fontes(&scripts, &[extra.clone(), raiz.join("sumiu.reds")], &Default::default());
+        let caminhos: Vec<&str> = f.assinatura.lines().map(|l| l.splitn(6, '\t').nth(5).unwrap()).collect();
         let esperado = [scripts.join("a.reds"), scripts.join("b/b.reds"), scripts.join("ligado/f.reds"), extra];
         assert_eq!(caminhos, esperado.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>());
         assert_eq!(f.scripts, esperado[..3]);
@@ -1234,11 +1870,11 @@ mod tests {
         std::fs::File::options().write(true).open(&velho).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000)).unwrap();
         pausa();
         escrever(&scripts, "a.reds", "a");
-        let antes = fontes(&scripts, &[]).ctime_mais_novo_ns;
+        let antes = fontes(&scripts, &[], &Default::default()).ctime_mais_novo_ns;
         pausa();
         // Mover a pasta não muda o ctime dos arquivos de dentro; muda o de `r6/scripts`.
         std::fs::rename(raiz.join("baixado/mod"), scripts.join("mod")).unwrap();
-        let depois = fontes(&scripts, &[]);
+        let depois = fontes(&scripts, &[], &Default::default());
         assert!(depois.ctime_mais_novo_ns > antes);
         assert!(depois.assinatura.contains("\t1600000000000000000\t"));
         let _ = std::fs::remove_dir_all(&raiz);
@@ -1272,7 +1908,9 @@ This error has been caused by mods listed below:
         assert!(sem.is_empty());
         // Caminho com `:` e espaço: o `scc` imprime o caminho como o recebeu, e a posição sai pelos dois últimos `:`.
         let estranho = "[ERROR - x] [SYM_REDEFINITION] At /j/Mods/Mod: B v2/b.reds:1:1:\npublic class C {}\n^^^\nthe name of this type conflicts with a type defined at '/j/Mods/A/a.reds:1:1'\n";
-        assert_eq!(erros_do_scc(estranho).0[0].arquivo, Path::new("/j/Mods/Mod: B v2/b.reds"));
+        let conflitos = erros_do_scc(estranho).0;
+        assert_eq!(conflitos[0].arquivo, Path::new("/j/Mods/Mod: B v2/b.reds"));
+        assert!(conflitos[0].texto.contains("/j/Mods/A/a.reds:1:1"));
         // Aviso de conflito com posição; o aviso que não é de conflito e o erro ficam fora.
         let avisos = "\
 [WARN - x] At /j/Mods/B/b.reds:1:1:
@@ -1350,12 +1988,23 @@ this variable is never used
         assert_eq!(linhas(0)[2], "native sem registro / unregistered native: /j/Mods/ModWindows/a.reds:3 NaoRegistrada");
         // O jogo só "abre com os da última compilação" quando o blob em uso não traz o mod barrado.
         assert!(linhas(1)[0].contains("O jogo abre com os da última compilação") && !linhas(1)[0].contains("até o mod sair"));
-        assert!(linhas(2)[0].contains("o jogo fecha ao ligar os scripts até o mod sair de r6/scripts"), "{}", linhas(2)[0]);
+        assert!(linhas(2)[0].contains("impede a abertura do jogo até o mod sair de r6/scripts"), "{}", linhas(2)[0]);
         assert!(linhas(2)[0].contains("until the mod leaves r6/scripts") && !linhas(2)[0].contains("O jogo abre"));
         assert!(linhas(3)[0].contains("O jogo abre") && linhas(4)[0].contains("até uma compilação dar certo"));
         assert!(linhas(5)[0].contains(": motivo.") && linhas(5)[0].contains(": reason.") && linhas(5)[0].contains("O jogo abre"));
-        assert!(linhas(6)[0].contains("o jogo fecha") && !linhas(6)[0].contains("O jogo abre"));
+        assert!(linhas(6)[0].contains("impede a abertura") && !linhas(6)[0].contains("O jogo abre"));
         assert!(linhas_do_relatorio(&Resultado::Adotou).is_empty());
+    }
+
+    #[test]
+    fn native_ausente_localiza_o_diagnostico_sem_atribuir_plataforma_ao_plugin() {
+        let texto = "precisa de um plugin de Windows que o BWMS não tem / needs a Windows plugin BWMS does not have: Mod/cliente.reds:7 Cliente.Buscar";
+        let localizado = localizar_motivo(texto).expect("motivo guardado em versões anteriores");
+        assert_eq!(localizado.interface, [
+            "função nativa sem registro: Mod/cliente.reds:7 Cliente.Buscar",
+            "unregistered native function: Mod/cliente.reds:7 Cliente.Buscar",
+            "原生函数未注册: Mod/cliente.reds:7 Cliente.Buscar",
+        ]);
     }
 
     /// Um `final.redscripts` mínimo no formato que o `blob.rs` lê: o pool de nomes e uma definição de função por nome, `native` ou não.
@@ -1383,15 +2032,21 @@ this variable is never used
         for d in deslocamentos {
             b.extend_from_slice(&d.to_le_bytes());
         }
-        for i in 0..n {
-            for v in [i, 0, registros + 5 * i, 5] {
+        let mut posicao = registros;
+        for (i, (_, nativa)) in funcoes.iter().enumerate() {
+            let tamanho = if *nativa { 5 } else { 13 };
+            for v in [i as u32, 0, posicao, tamanho] {
                 b.extend_from_slice(&v.to_le_bytes());
             }
             b.extend_from_slice(&[crate::scripts::blob::TIPO_FUNCAO, 0, 0, 0]);
+            posicao += tamanho;
         }
         for (_, nativa) in funcoes {
             b.push(0);
             b.extend_from_slice(&(if *nativa { 1u32 << 4 } else { 0 }).to_le_bytes());
+            if !*nativa {
+                b.extend_from_slice(&[0; 8]); // arquivo e linha
+            }
         }
         b
     }
@@ -1414,6 +2069,266 @@ this variable is never used
         // Sem native barrada o blob nem é lido.
         assert_eq!(blob_em_uso(&pasta.join("nao-existe"), &[] as &[Barrado]), BlobEmUso::Abre);
         let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn blob_em_uso_distingue_classes_com_metodos_do_mesmo_nome() {
+        let pasta = pasta_de_teste("blob-em-uso-classe");
+        let blob = pasta.join(TRIO[0]);
+        let mut bytes = blob_minimo(&[("", false), ("Config.ModSettings", false), ("GetInstance;", true)]);
+        let defs = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+        bytes[defs + 20 + 16] = super::super::blob::TIPO_CLASSE;
+        bytes[defs + 40 + 4..defs + 40 + 8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&blob, bytes).unwrap();
+        let barrado = |nome: &str| Barrado { raiz: pasta.clone(), natives: vec![], nomes: vec![nome.into()] };
+        assert_eq!(blob_em_uso(&blob, [&barrado("Outra.GetInstance")]), BlobEmUso::Abre);
+        assert_eq!(blob_em_uso(&blob, [&barrado("GetInstance")]), BlobEmUso::Abre);
+        assert_eq!(blob_em_uso(&blob, [&barrado("ModSettings.GetInstance")]), BlobEmUso::Fecha);
+        let _ = std::fs::remove_dir_all(&pasta);
+    }
+
+    #[test]
+    fn falha_do_registro_so_troca_cache_do_bwms_por_original_verificado() {
+        let raiz = pasta_de_teste("cache-sem-registro");
+        let (jogo, _) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        let ativo = cache.join(TRIO[0]);
+        let original = b"cache original da build";
+        let esperado = sha256(original).unwrap();
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), b"backup de outra build").unwrap();
+        std::fs::write(cache.join(TRIO[1]), original).unwrap();
+        assert!(!repor_cache_sem_registro(&cache, Some(esperado)).unwrap());
+        let compilado = b"REDS scripts do BWMS BwmsFireStart";
+        std::fs::write(&ativo, compilado).unwrap();
+        assert!(cache_sem_registro(&cache, None).is_err());
+        assert_eq!(std::fs::read(&ativo).unwrap(), compilado);
+        assert!(cache_sem_registro(&cache, Some(bwms_primitives::macho::BuildConhecida::Steam)).is_err());
+        assert_eq!(std::fs::read(&ativo).unwrap(), compilado);
+        assert!(repor_cache_sem_registro(&cache, Some(esperado)).unwrap());
+        assert_eq!(std::fs::read(&ativo).unwrap(), original);
+        assert_eq!(std::fs::read(cache.join(TRIO[1])).unwrap(), original);
+        assert!(!repor_cache_sem_registro(&cache, Some(esperado)).unwrap());
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn cache_com_funcao_truncada_so_e_reposto_com_original_conferido() {
+        let cache = pasta_de_teste("cache-funcao-truncada");
+        let ativo = cache.join(TRIO[0]);
+        let backup = cache.join(ORIGINAL_DO_INSTALADOR);
+        let original = blob_minimo(&[("FuncaoDoJogo;", true)]);
+        let esperado = sha256(&original).expect("hash do controle");
+        let mut truncado = blob_minimo(&[("FuncaoDoMod;", false)]);
+        let defs = u32::from_le_bytes(truncado[80..84].try_into().expect("tabela de definições")) as usize;
+        truncado[defs + 12..defs + 16].copy_from_slice(&5u32.to_le_bytes());
+        truncado.extend_from_slice(MARCA_DO_SCC);
+        std::fs::write(&ativo, &truncado).expect("cache de teste");
+        std::fs::write(&backup, b"outra build").expect("controle negativo");
+        assert!(repor_cache_sem_registro(&cache, Some(esperado)).is_err());
+        assert_eq!(std::fs::read(&ativo).expect("ativo preservado"), truncado);
+        std::fs::write(&backup, &original).expect("controle positivo");
+        assert!(repor_cache_sem_registro(&cache, Some(esperado)).expect("restauro"));
+        assert_eq!(std::fs::read(&ativo).expect("restaurado"), original);
+        std::fs::remove_dir_all(cache).expect("pasta de teste");
+    }
+
+    #[test]
+    fn falha_do_registro_trata_nativa_de_mod_sem_marcador_do_bwms() {
+        let cache = pasta_de_teste("cache-de-mod-sem-registro");
+        let ativo = cache.join(TRIO[0]);
+        let backup_correto = cache.join(ORIGINAL_DO_INSTALADOR);
+        let backup_alheio = cache.join(TRIO[1]);
+        let original = blob_minimo(&[("Funcoes.DoJogo;Int32", true)]);
+        let esperado = sha256(&original).unwrap();
+        let script = |nome, nativa| {
+            let mut compilado = blob_minimo(&[("Funcoes.DoJogo;Int32", true), (nome, nativa)]);
+            compilado.extend_from_slice(MARCA_DO_SCC);
+            compilado
+        };
+        let so_script = script("Mod.Funcao;Int32", false);
+        let com_native = script("Funcoes.DoJogo;Float", true);
+        std::fs::write(&backup_alheio, blob_minimo(&[("OutraVersao;Int32", true)])).unwrap();
+        std::fs::write(&ativo, &com_native).unwrap();
+        assert!(repor_cache_sem_registro(&cache, Some(esperado)).is_err());
+        assert_eq!(std::fs::read(&ativo).unwrap(), com_native);
+
+        std::fs::write(&backup_correto, &original).unwrap();
+        std::fs::write(&ativo, &so_script).unwrap();
+        assert!(!repor_cache_sem_registro(&cache, Some(esperado)).unwrap());
+        assert_eq!(std::fs::read(&ativo).unwrap(), so_script);
+
+        std::fs::write(&ativo, &com_native).unwrap();
+        assert!(repor_cache_sem_registro(&cache, Some(esperado)).unwrap());
+        assert_eq!(std::fs::read(&ativo).unwrap(), original);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    #[ignore = "requer caches compilados com o SCC na Steam 2.51 e no GOG 2.5.0"]
+    fn falha_do_registro_distingue_caches_do_scc_com_e_sem_nativa_de_mod() {
+        use bwms_primitives::macho::BuildConhecida;
+
+        let provas = PathBuf::from(std::env::var_os("BWMS_PROVA_CACHE_SEM_REGISTRO").unwrap());
+        let cache = pasta_de_teste("cache-scc-sem-registro");
+        let ativo = cache.join(TRIO[0]);
+        for (loja, build) in [("steam", BuildConhecida::Steam251), ("gog", BuildConhecida::Gog)] {
+            for (tipo, deve_repor) in [("nativa", true), ("script", false)] {
+                let entrada = provas.join(format!("{loja}-{tipo}/r6/cache"));
+                let compilado = std::fs::read(entrada.join(TRIO[0])).unwrap();
+                let original = std::fs::read(entrada.join(TRIO[1])).unwrap();
+                assert!(contem(&compilado, MARCA_DO_SCC));
+                assert!(!contem(&compilado, b"BwmsFireStart"));
+                assert_eq!(sha256(&original), Some(build.sha256_cache_original()));
+                std::fs::write(&ativo, &compilado).unwrap();
+                std::fs::write(cache.join(TRIO[1]), &original).unwrap();
+                assert_eq!(cache_sem_registro(&cache, Some(build)).unwrap(), deve_repor, "{loja}/{tipo}");
+                assert_eq!(std::fs::read(&ativo).unwrap(), if deve_repor { original } else { compilado }, "{loja}/{tipo}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn preparar_scc_recusa_backup_de_outra_build_e_renova_backup_da_build_atual() {
+        let raiz = pasta_de_teste("backup-de-outra-build");
+        let (jogo, _) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        let antigo = b"vanilla 2.5.0";
+        let original = b"vanilla 2.51";
+        let hash = sha256(original).unwrap();
+        let compilado = b"compilado $REDSCRIPT_SIGNATURE";
+        std::fs::write(cache.join(TRIO[0]), compilado).unwrap();
+        std::fs::write(cache.join(TRIO[1]), antigo).unwrap();
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), antigo).unwrap();
+        assert!(preparar_cache_do_scc(&cache, hash).is_err());
+        assert!(!repor_backup(&cache, Some(hash)));
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), compilado);
+        assert_eq!(std::fs::read(cache.join(TRIO[1])).unwrap(), antigo);
+
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), original).unwrap();
+        preparar_cache_do_scc(&cache, hash).unwrap();
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), compilado);
+        assert_eq!(std::fs::read(cache.join(TRIO[1])).unwrap(), original);
+        assert!(std::fs::read(cache.join(TRIO[2])).unwrap().is_empty());
+
+        std::fs::write(cache.join(TRIO[0]), original).unwrap();
+        std::fs::write(cache.join(TRIO[1]), antigo).unwrap();
+        preparar_cache_do_scc(&cache, hash).unwrap();
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), original);
+        assert_eq!(std::fs::read(cache.join(TRIO[1])).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    #[ignore = "requer o cache original do Cyberpunk 2.5.0"]
+    fn falha_do_registro_repoe_o_cache_original_25() {
+        let fonte = std::env::var_os("BWMS_CACHE_ORIGINAL_25").expect("indique o cache original de teste");
+        let original = std::fs::read(fonte).unwrap();
+        let raiz = pasta_de_teste("repor-cache-original-25");
+        let (jogo, _) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        std::fs::write(cache.join(TRIO[0]), b"REDS BwmsFireStart").unwrap();
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), &original).unwrap();
+        assert!(cache_sem_registro(&cache, Some(bwms_primitives::macho::BuildConhecida::Steam)).unwrap());
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    #[ignore = "requer os caches originais da Steam 2.5.0 e 2.5.1"]
+    fn falha_do_registro_recusa_cache_ativo_de_outra_build() {
+        use bwms_primitives::macho::BuildConhecida;
+
+        let anterior = std::fs::read(std::env::var_os("BWMS_CACHE_ORIGINAL_25").unwrap()).unwrap();
+        let atual = std::fs::read(std::env::var_os("BWMS_CACHE_ORIGINAL_251").unwrap()).unwrap();
+        assert_eq!(sha256(&anterior), Some(BuildConhecida::Steam.sha256_cache_original()));
+        assert_eq!(sha256(&atual), Some(BuildConhecida::Steam251.sha256_cache_original()));
+        assert!(!contem(&anterior, b"BwmsFireStart"));
+        assert!(!contem(&atual, b"BwmsFireStart"));
+        let cache = pasta_de_teste("cache-ativo-de-outra-build");
+        let ativo = cache.join(TRIO[0]);
+        let backup = cache.join(ORIGINAL_DO_INSTALADOR);
+        let backup_scc = cache.join(TRIO[1]);
+        for (build, errado, correto) in [
+            (BuildConhecida::Steam251, &anterior, &atual),
+            (BuildConhecida::Steam, &atual, &anterior),
+            (BuildConhecida::Gog, &atual, &anterior),
+        ] {
+            std::fs::write(&ativo, errado).unwrap();
+            std::fs::write(&backup, errado).unwrap();
+            std::fs::write(&backup_scc, errado).unwrap();
+            let resultado = cache_sem_registro(&cache, Some(build));
+            assert!(resultado.is_err(), "cache ativo pertence a outra build: {resultado:?}");
+            assert!(std::fs::read(&ativo).unwrap() == *errado);
+            std::fs::write(&backup_scc, correto).unwrap();
+            assert!(cache_sem_registro(&cache, Some(build)).unwrap());
+            assert!(std::fs::read(&ativo).unwrap() == *correto);
+            assert!(std::fs::read(&backup).unwrap() == *errado);
+            assert!(!cache_sem_registro(&cache, Some(build)).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    #[ignore = "requer os caches originais da Steam 2.5.0 e 2.5.1"]
+    fn abertura_normal_recusa_cache_ativo_de_outra_build_sem_scc() {
+        use bwms_primitives::macho::BuildConhecida;
+
+        let anterior = std::fs::read(std::env::var_os("BWMS_CACHE_ORIGINAL_25").unwrap()).unwrap();
+        let atual = std::fs::read(std::env::var_os("BWMS_CACHE_ORIGINAL_251").unwrap()).unwrap();
+        let raiz = pasta_de_teste("abertura-cache-de-outra-build");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        let ativo = cache.join(TRIO[0]);
+        let backup = cache.join(ORIGINAL_DO_INSTALADOR);
+        for (build, errado, correto) in [
+            (BuildConhecida::Steam251, &anterior, &atual),
+            (BuildConhecida::Gog, &atual, &anterior),
+        ] {
+            let hash = build.sha256_cache_original();
+            assert_eq!(sha256(correto), Some(hash));
+            assert_ne!(sha256(errado), Some(hash));
+            let abrir = || executar_com_frameworks(&jogo, &red4, None, "", &Default::default(), Some(hash));
+
+            std::fs::write(&ativo, errado).unwrap();
+            std::fs::write(&backup, errado).unwrap();
+            for carimbado in [false, true] {
+                if carimbado {
+                    carimbar(&cache);
+                }
+                let resultado = abrir();
+                assert!(matches!(resultado, Resultado::NaoRodou(_, BlobEmUso::Fecha)), "{build:?}, carimbado={carimbado}: {resultado:?}");
+                assert!(std::fs::read(&ativo).unwrap() == *errado);
+                assert!(std::fs::read(&backup).unwrap() == *errado);
+            }
+            std::fs::write(&backup, correto).unwrap();
+            let resultado = abrir();
+            assert!(matches!(resultado, Resultado::NaoRodou(_, BlobEmUso::Original)), "{build:?}: {resultado:?}");
+            assert!(std::fs::read(&ativo).unwrap() == *correto);
+        }
+        let _ = std::fs::remove_dir_all(raiz);
+    }
+
+    #[test]
+    fn abertura_normal_recusa_cache_truncado_sem_original_verificado() {
+        let raiz = pasta_de_teste("abertura-cache-truncado");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        let ativo = cache.join(TRIO[0]);
+        let original = blob_minimo(&[("FuncaoDoJogo;", true)]);
+        let hash = sha256(&original).unwrap();
+        let abrir = || executar_com_frameworks(&jogo, &red4, None, "", &Default::default(), Some(hash));
+
+        std::fs::write(&ativo, b"REDS").unwrap();
+        let resultado = abrir();
+        assert!(matches!(resultado, Resultado::NaoRodou(_, BlobEmUso::Fecha)), "{resultado:?}");
+        assert_eq!(std::fs::read(&ativo).unwrap(), b"REDS");
+
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), &original).unwrap();
+        let resultado = abrir();
+        assert!(matches!(resultado, Resultado::NaoRodou(_, BlobEmUso::Original)), "{resultado:?}");
+        assert_eq!(std::fs::read(&ativo).unwrap(), original);
+        let _ = std::fs::remove_dir_all(raiz);
     }
 
     #[test]
@@ -1617,7 +2532,7 @@ this variable is never used
         std::fs::remove_dir_all(jogo.join("Mods")).unwrap();
         let pasta = jogo.join("r6/scripts/x.reds");
         std::fs::create_dir_all(&pasta).unwrap();
-        let f = fontes(&jogo.join("r6/scripts"), &[]);
+        let f = fontes(&jogo.join("r6/scripts"), &[], &Default::default());
         assert_eq!((f.pastas_reds.as_slice(), f.scripts.len()), (std::slice::from_ref(&pasta), 2));
         let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&nao_carrega), "") else { panic!("esperava erro nas fontes") };
         assert_eq!(
@@ -1702,8 +2617,7 @@ this variable is never used
         let linhas = vec![
             linha_dos_compilados(1),
             format!(
-                "fora / left out: {} — o mod precisa de um plugin de Windows que o BWMS não tem; tire-o da pasta / the mod needs a Windows \
-                 plugin that BWMS does not have; remove it from the folder",
+                "fora / left out: {} — o mod declara função nativa sem registro / the mod declares an unregistered native function",
                 jogo.join("Mods/ModWindows").display()
             ),
             format!("native sem registro / unregistered native: {}:1 NaoRegistrada", windows.display()),
@@ -1714,11 +2628,79 @@ this variable is never used
         assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::NadaMudou(linhas));
         assert_eq!(execucoes(&raiz), 1);
         // O plugin que registra a native entra em `red4ext/plugins/`: a assinatura muda e o mod entra.
-        escrever(&red4, "plugins/plugin.dylib", "\0NaoRegistrada\0");
+        carregador::escrever_plugin_arm64_de_teste(&red4.join("plugins/plugin.dylib"), b"\0NaoRegistrada\0");
         assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::Compilou(vec![linha_dos_compilados(3)]));
         assert_eq!(std::fs::read_to_string(jogo.join("lista-recebida")).unwrap().lines().count(), 3);
         assert_eq!(execucoes(&raiz), 2);
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn revalida_nativas_quando_plugin_muda_com_mesmo_tamanho_e_mtime() {
+        use std::fs::{self, File, FileTimes};
+
+        let raiz = pasta_de_teste("plugin-mesmos-metadados");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        escrever(&red4, "libcp77_console.dylib", "BwmsDoTeste");
+        let plugin = red4.join("plugins/fachada.dylib");
+        let mod_dir = jogo.join("Mods/Roupa");
+        let fonte = escrever(&mod_dir, "a.reds", "native func ApiDaRoupa()\n");
+        carregador::escrever_plugin_arm64_de_teste(&plugin, b"\0ApiDaRoupa\0");
+        let blob = jogo.join("r6/cache/final.redscripts");
+        let prova_real = std::env::var_os("BWMS_PROVA_IDENTIDADE_PLUGIN").map(PathBuf::from);
+        let (scc, hash) = if let Some(prova) = &prova_real {
+            fs::copy(prova.join("vanilla.redscripts"), &blob).unwrap();
+            let hash = sha256(&fs::read(&blob).unwrap()).expect("hash do cache oficial");
+            assert!(bwms_primitives::macho::BuildConhecida::TODAS.iter().any(|b| b.sha256_cache_original() == hash));
+            (prova.join("scc"), Some(hash))
+        } else {
+            (scc_falso(&raiz, "scc", SCC_BOM), None)
+        };
+        let abrir = || executar_com_frameworks(&jogo, &red4, Some(&scc), "", &FrameworksIsolados::detectar(&jogo), hash);
+        assert_eq!(abrir(), Resultado::Compilou(vec![linha_dos_compilados(1)]));
+        assert!(matches!(abrir(), Resultado::NadaMudou(_)));
+        if prova_real.is_some() {
+            let compilado = super::super::blob::ler(&blob).expect("cache compilado pelo SCC");
+            assert!(chaves_nativas(&compilado).any(|(_, nome)| nome == "ApiDaRoupa"));
+        }
+
+        let antes = fs::metadata(&plugin).unwrap();
+        let original = fs::read(&plugin).unwrap();
+        let novo = red4.join("plugin-novo.dylib");
+        carregador::escrever_plugin_arm64_de_teste(&novo, b"\0OutraPonte\0");
+        File::open(&novo).unwrap().set_times(FileTimes::new().set_modified(antes.modified().unwrap())).unwrap();
+        fs::rename(&novo, &plugin).unwrap();
+        let depois = fs::metadata(&plugin).unwrap();
+        assert_eq!((depois.len(), depois.modified().unwrap()), (antes.len(), antes.modified().unwrap()));
+        assert_ne!(depois.ino(), antes.ino());
+
+        let resultado = abrir();
+        let Resultado::Compilou(linhas) = &resultado else { panic!("esperava nova verificação: {resultado:?}") };
+        assert!(!red4.join("bwms-scripts-caminhos.txt").exists());
+        assert!(linhas.iter().any(|linha| linha.contains(&format!("{}:1 ApiDaRoupa", fonte.display()))));
+        assert_eq!(estados_em_vigor(&red4, &resultado).cor(&mod_dir), Some(CorDoMod::Vermelho));
+        if prova_real.is_some() {
+            let compilado = super::super::blob::ler(&blob).expect("cache compilado sem ApiDaRoupa");
+            assert!(!chaves_nativas(&compilado).any(|(_, nome)| nome == "ApiDaRoupa"));
+        } else {
+            assert_eq!(execucoes(&raiz), 2);
+        }
+
+        // Uma atualização também pode regravar o mesmo arquivo e repor o mtime do pacote.
+        fs::write(&plugin, original).unwrap();
+        File::open(&plugin).unwrap().set_times(FileTimes::new().set_modified(antes.modified().unwrap())).unwrap();
+        let restaurado = fs::metadata(&plugin).unwrap();
+        assert_eq!(restaurado.ino(), depois.ino());
+        assert_eq!((restaurado.len(), restaurado.modified().unwrap()), (antes.len(), antes.modified().unwrap()));
+        assert_eq!(abrir(), Resultado::Compilou(vec![linha_dos_compilados(1)]));
+        assert!(matches!(abrir(), Resultado::NadaMudou(_)));
+        if prova_real.is_some() {
+            let compilado = super::super::blob::ler(&blob).expect("cache compilado novamente com ApiDaRoupa");
+            assert!(chaves_nativas(&compilado).any(|(_, nome)| nome == "ApiDaRoupa"));
+        } else {
+            assert_eq!(execucoes(&raiz), 3);
+        }
+        let _ = fs::remove_dir_all(&raiz);
     }
 
     #[test]
@@ -1730,7 +2712,7 @@ this variable is never used
         escrever(&jogo, "r6/scripts/blackwall-mods/b.reds", "native func BwmsSoDoDev()\n");
         let windows = escrever(&jogo, "r6/scripts/ModWindows/w.reds", "module ModWindows\nnative func NaoRegistrada()\n");
         let scc = scc_falso(&raiz, "scc-bom", SCC_BOM);
-        let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava erro nas fontes") };
+        let Resultado::CacheIncompativel(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava cache incompatível") };
         assert!(linhas[0].starts_with("Os scripts não foram compilados: um mod de r6/scripts"));
         // O blob deste jogo de teste não é um `final.redscripts`: o motor não o ligaria, e a linha não diz que o jogo abre.
         assert!(linhas[0].contains("até o mod sair de r6/scripts"), "{}", linhas[0]);
@@ -1739,7 +2721,10 @@ this variable is never used
         assert_eq!(linhas.len(), 3);
         assert_eq!(execucoes(&raiz), 0);
         assert_eq!(std::fs::read_to_string(jogo.join("r6/cache/final.redscripts")).unwrap(), "vanilla");
-        assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::ErroNasFontes(linhas));
+        let estados = estados_em_vigor(&red4, &Resultado::CacheIncompativel(vec![]));
+        assert_eq!(estados.cor(windows.parent().unwrap()), Some(CorDoMod::Vermelho));
+        assert!(estados.motivos[0].contains("NaoRegistrada"));
+        assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::CacheIncompativel(linhas));
         std::fs::remove_dir_all(jogo.join("r6/scripts/ModWindows")).unwrap();
         assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::Compilou(vec![]));
         assert_eq!(execucoes(&raiz), 1);
@@ -1757,7 +2742,7 @@ this variable is never used
         let scc = scc_falso(&raiz, "scc-bom", SCC_BOM);
         let mods = crate::mods_do_usuario::pasta_mods::pasta(&jogo);
         let falha = executar(&jogo, &red4, Some(&scc), "");
-        assert!(matches!(falha, Resultado::ErroNasFontes(_)), "{falha:?}");
+        assert!(matches!(falha, Resultado::CacheIncompativel(_)), "{falha:?}");
         assert!(!mods.exists());
         pasta_do_relatorio_para_a_falha(&jogo, &falha);
         assert!(mods.is_dir());
@@ -1822,6 +2807,59 @@ this variable is never used
     }
 
     #[test]
+    fn mod_removido_com_plugin_ausente_recupera_o_cache_quando_o_scc_falta() {
+        let raiz = pasta_de_teste("cache-origem-removida");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        let ativo = cache.join(TRIO[0]);
+        escrever(&red4, "libcp77_console.dylib", "...BwmsRegistrada...");
+        let plugin = red4.join("plugins/exemplo.dylib");
+        carregador::escrever_plugin_arm64_de_teste(&plugin, b"\0NativeDeModRemovido\0");
+        let oficial = blob_minimo(&[("NativeDoJogo;", true)]);
+        let antigo = blob_minimo(&[("NativeDoJogo;", true), ("Exemplo.NativeDeModRemovido;", true)]);
+        std::fs::write(&ativo, &antigo).unwrap();
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), &oficial).unwrap();
+        let hash = sha256(&oficial).unwrap();
+        let abrir = || executar_com_frameworks(&jogo, &red4, None, "", &Default::default(), Some(hash));
+        assert!(matches!(abrir(), Resultado::NaoRodou(_, BlobEmUso::Abre)));
+        assert_eq!(std::fs::read(&ativo).unwrap(), antigo);
+
+        std::fs::remove_file(plugin).unwrap();
+        carimbar(&cache);
+        assert!(matches!(abrir(), Resultado::NaoRodou(_, BlobEmUso::Original)));
+        assert_eq!(std::fs::read(&ativo).unwrap(), oficial);
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn native_manual_sem_plugin_restaura_cache_oficial_e_preserva_as_fontes() {
+        let raiz = pasta_de_teste("native-manual-recupera-cache");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let cache = jogo.join("r6/cache");
+        escrever(&red4, "libcp77_console.dylib", "...BwmsRegistrada...");
+        let fonte = escrever(&jogo, "r6/scripts/ModWindows/w.reds", "native func NaoRegistrada()\n");
+        let oficial = blob_minimo(&[("A;", false)]);
+        let modificado = blob_minimo(&[("NaoRegistrada;", true)]);
+        let backup_alheio = blob_minimo(&[("OutroJogo;", false)]);
+        std::fs::write(cache.join(TRIO[0]), &modificado).unwrap();
+        std::fs::write(cache.join(TRIO[1]), &backup_alheio).unwrap();
+        let hash = sha256(&oficial).unwrap();
+        let abrir = || executar_com_frameworks(&jogo, &red4, None, "", &Default::default(), Some(hash));
+
+        assert!(matches!(abrir(), Resultado::CacheIncompativel(_)));
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), modificado);
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), &oficial).unwrap();
+        let primeira = abrir();
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), oficial);
+        assert_eq!(std::fs::read(cache.join(TRIO[1])).unwrap(), backup_alheio);
+        assert_eq!(std::fs::read_to_string(&fonte).unwrap(), "native func NaoRegistrada()\n");
+        assert!(linhas_do_relatorio(&primeira).join("\n").contains("cache original verificado"));
+        assert_eq!(abrir(), primeira);
+        assert_eq!(estados_em_vigor(&red4, &primeira).cor(fonte.parent().unwrap()), Some(CorDoMod::Vermelho));
+        let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
     fn adocao_com_mod_de_r6_scripts_barrado_diz_se_o_jogo_fecha() {
         let raiz = pasta_de_teste("adota-barrado");
         let (jogo, red4) = jogo_de_teste(&raiz);
@@ -1833,8 +2871,8 @@ this variable is never used
         std::fs::write(cache.join(TRIO[0]), blob_minimo(&[("A;", false), ("NaoRegistrada;", true)])).unwrap();
         carimbar(&cache);
         let scc = scc_falso(&raiz, "scc-ok", SCC_BOM);
-        let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava erro nas fontes") };
-        assert!(linhas[0].contains("o jogo fecha ao ligar os scripts até o mod sair de r6/scripts"), "{}", linhas[0]);
+        let Resultado::CacheIncompativel(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava cache incompatível") };
+        assert!(linhas[0].contains("impede a abertura do jogo até o mod sair de r6/scripts"), "{}", linhas[0]);
         assert!(!linhas[0].contains("O jogo abre"));
         assert_eq!(execucoes(&raiz), 0);
         // Um blob compilado antes de o mod entrar não o declara: o jogo abre com ele.
@@ -1850,7 +2888,7 @@ this variable is never used
         let raiz = pasta_de_teste("plugin-saiu");
         let (jogo, red4) = jogo_de_teste(&raiz);
         escrever(&red4, "libcp77_console.dylib", "...BwmsRegistrada...");
-        escrever(&red4, "plugins/plugin.dylib", "\0NaoRegistrada\0");
+        carregador::escrever_plugin_arm64_de_teste(&red4.join("plugins/plugin.dylib"), b"\0NaoRegistrada\0");
         escrever(&jogo, "r6/scripts/ModWindows/w.reds", "native func NaoRegistrada()\n");
         let pronto = raiz.join("blob-com-o-mod");
         std::fs::write(&pronto, blob_minimo(&[("A;", false), ("NaoRegistrada;", true)])).unwrap();
@@ -1858,8 +2896,8 @@ this variable is never used
         assert_eq!(executar(&jogo, &red4, Some(&scc), ""), Resultado::Compilou(vec![]));
         // O blob em vigor é o da nossa compilação, que levou o mod quando o plugin estava lá.
         std::fs::remove_file(red4.join("plugins/plugin.dylib")).unwrap();
-        let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava erro nas fontes") };
-        assert!(linhas[0].contains("o jogo fecha ao ligar os scripts até o mod sair de r6/scripts"), "{}", linhas[0]);
+        let Resultado::CacheIncompativel(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava cache incompatível") };
+        assert!(linhas[0].contains("impede a abertura do jogo até o mod sair de r6/scripts"), "{}", linhas[0]);
         assert_eq!(execucoes(&raiz), 1);
         let _ = std::fs::remove_dir_all(&raiz);
     }
@@ -1869,7 +2907,7 @@ this variable is never used
         let raiz = pasta_de_teste("mods-no-blob");
         let (jogo, red4) = jogo_de_teste(&raiz);
         escrever(&red4, "libcp77_console.dylib", "...BwmsRegistrada...");
-        escrever(&red4, "plugins/plugin.dylib", "\0NaoRegistrada\0");
+        carregador::escrever_plugin_arm64_de_teste(&red4.join("plugins/plugin.dylib"), b"\0NaoRegistrada\0");
         escrever(&jogo, "Mods/ModWindows/w.reds", "native func NaoRegistrada()\n");
         let pronto = raiz.join("blob-com-o-mod");
         std::fs::write(&pronto, blob_minimo(&[("NaoRegistrada;", true)])).unwrap();
@@ -1884,8 +2922,8 @@ this variable is never used
             "echo '[ERROR - Sat, 17 Oct 2026 23:29:42 -0300] At /j/Mods/Quebrado/q.reds:1:8:'\necho 'func Q( {'\necho '       ^'\n\
              echo 'syntax error, expected one of: identifier'\nexit 1",
         );
-        let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&quebrado), "") else { panic!("esperava erro nas fontes") };
-        assert!(linhas[0].contains("o jogo fecha ao ligar os scripts até uma compilação dar certo"), "{}", linhas[0]);
+        let Resultado::CacheIncompativel(linhas) = executar(&jogo, &red4, Some(&quebrado), "") else { panic!("esperava cache incompatível") };
+        assert!(linhas[0].contains("impede a abertura do jogo até uma compilação dar certo"), "{}", linhas[0]);
         // Sem o `scc`, o motivo diz o mesmo do blob em uso.
         escrever(&jogo, "Mods/Quebrado/q.reds", "func Q() {}");
         let r = executar(&jogo, &red4, None, "");
@@ -2041,7 +3079,7 @@ exit 0"#;
         let scc = scc_falso(&raiz, "scc-tipos", SCC_QUE_CHECA_TIPOS);
         // Mod posto direto em `r6/scripts` (estilo Windows) com erro de tipo, e um da `Mods/` também.
         let em_r6 = escrever(&jogo, "r6/scripts/ModWin/w.reds", "TIPO");
-        let q = escrever(&jogo, "Mods/Q/q.reds", "TIPO");
+        let q = escrever(&jogo, "Mods/Q/q.reds", "TIPO // erro independente");
         let Resultado::ErroNasFontes(linhas) = executar(&jogo, &red4, Some(&scc), "") else { panic!("esperava erro nas fontes") };
         assert_eq!(execucoes(&raiz), 1, "erro sem dono não pede outra passada");
         assert_eq!(linhas[1], linha_de_erro_fora_dos_mods());
@@ -2049,8 +3087,44 @@ exit 0"#;
         assert!(linhas.contains(&format!("vermelho / red: {} — não compilou / did not compile", jogo.join("Mods/Q").display())));
         assert!(linhas.contains(&format!("erro / error: {}:2: [UNRESOLVED_FN] function NaoExiste not found", q.display())));
         assert_eq!(std::fs::read_to_string(jogo.join("r6/cache/final.redscripts")).unwrap(), "vanilla");
-        assert_eq!(estados_em_vigor(&red4, &Resultado::ErroNasFontes(vec![])).cor(&jogo.join("Mods/Q")), Some(CorDoMod::Vermelho));
+        let estados = estados_em_vigor(&red4, &Resultado::ErroNasFontes(vec![]));
+        assert_eq!(estados.cor(&jogo.join("Mods/Q")), Some(CorDoMod::Vermelho));
+        let raiz_manual = em_r6.parent().unwrap();
+        assert_eq!(estados.cor(raiz_manual), Some(CorDoMod::Vermelho));
+        let i = estados.raizes.iter().position(|r| r == raiz_manual).unwrap();
+        assert!(estados.motivos[i].contains("[UNRESOLVED_FN]"));
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+
+    #[test]
+    fn aba_inclui_manuais_compilados_e_o_aviso_no_mod_dono() {
+        use crate::mods_do_usuario::{lista_dos_mods::montar, mod_io::ModsDoModIo, ModStatus};
+
+        let raiz = pasta_de_teste("manuais-na-aba");
+        let (jogo, red4) = jogo_de_teste(&raiz);
+        let scc = scc_falso(&raiz, "scc-tipos", SCC_QUE_CHECA_TIPOS);
+        escrever(&jogo, "r6/scripts/ComAviso/a.reds", "AVISO");
+        escrever(&jogo, "r6/scripts/ComAviso/b.reds", "ok");
+        escrever(&jogo, "r6/scripts/blackwall-mods/ponte.reds", "ok");
+        let compilar = || executar(&jogo, &red4, Some(&scc), "");
+        let resultado = compilar();
+        assert!(matches!(resultado, Resultado::Compilou(_)), "{resultado:?}");
+        let estados = estados_em_vigor(&red4, &resultado);
+        let pasta_mods = jogo.join("Mods");
+        let lista = montar(Some(&pasta_mods), &estados, &ModsDoModIo::vazio(), &[], &[]);
+        assert_eq!(lista.nomes, ["r6/scripts/ComAviso", "r6/scripts/mod"]);
+        assert_eq!(lista.luzes, [ModStatus::Warning, ModStatus::Ok]);
+        assert_eq!(lista.indices_mais_novos(true), [0]);
+        assert!(lista.motivos[0].contains("ComAviso/a.reds"));
+        assert!(lista.motivos[1].is_empty());
+
+        let resultado = compilar();
+        assert!(matches!(resultado, Resultado::NadaMudou(_)), "{resultado:?}");
+        assert_eq!(estados_em_vigor(&red4, &resultado), estados);
+        assert_eq!(execucoes(&raiz), 1);
+        escrever(&jogo, "r6/cache/final.redscripts", "outro cache");
+        assert!(estados_em_vigor(&red4, &Resultado::NadaMudou(Vec::new())).raizes.is_empty());
+        std::fs::remove_dir_all(raiz).unwrap();
     }
 
 
@@ -2083,6 +3157,7 @@ exit 0"#;
                 Resultado::NadaMudou(_) => "NadaMudou".to_string(),
                 Resultado::Compilou(_) => "Compilou".to_string(),
                 Resultado::ErroNasFontes(_) => "ErroNasFontes".to_string(),
+                Resultado::CacheIncompativel(_) => "CacheIncompativel".to_string(),
                 Resultado::Adotou => "Adotou".to_string(),
                 Resultado::NaoRodou(m, _) => format!("NaoRodou: {}", m.pt),
             };
@@ -2166,7 +3241,7 @@ exit 0"#;
     /// refaz o `r6/cache` do vanilla e apaga os registros de `red4ext/`.
     /// `cargo test --lib medida_com_o_scc_real -- --ignored --nocapture`.
     #[test]
-    #[ignore]
+    #[ignore = "requer o SCC e os 48 scripts de _referencia-de-terceiro/mods-reais em cópia isolada"]
     fn medida_com_o_scc_real() {
         let Some(base) = std::env::var_os("BWMS_MEDIDA_SCRIPTS").map(PathBuf::from) else {
             println!("[medida] sem BWMS_MEDIDA_SCRIPTS: pulado");
@@ -2189,19 +3264,29 @@ exit 0"#;
                 Resultado::NadaMudou(l) => format!("NadaMudou, {} linha(s)", l.len()),
                 Resultado::Compilou(l) => format!("Compilou, {} linha(s)", l.len()),
                 Resultado::ErroNasFontes(l) => format!("ErroNasFontes, {} linha(s)", l.len()),
+                Resultado::CacheIncompativel(l) => format!("CacheIncompativel, {} linha(s)", l.len()),
                 Resultado::Adotou => "Adotou".to_string(),
                 Resultado::NaoRodou(m, _) => format!("NaoRodou: {}", m.pt),
             };
             println!("[medida] {nome}: {resumo} em {ms:.1} ms; blob {} B", std::fs::metadata(cache.join(TRIO[0])).unwrap().len());
             r
         };
-        let uma_linha = |r: &Resultado| matches!(r, Resultado::Compilou(l) | Resultado::NadaMudou(l) if l.len() == 1 && l[0].starts_with("compilados"));
-        let r = passo("1ª abertura, com a Mods/");
-        assert!(matches!(r, Resultado::Compilou(_)) && uma_linha(&r), "{r:?}");
-        let compilados = r;
+        // Os dois avisos de compatibilidade também precisam sobreviver à reutilização do cache.
+        let relatorio = |n| vec![
+            linha_dos_compilados(n),
+            "Virtual Atelier: ajustes de compatibilidade aplicados / compatibility fixes applied".to_owned(),
+            "Equipment-EX: mensagem de dependências adaptada / dependency message adapted".to_owned(),
+        ];
+        let sem_erros = |r: &Resultado| matches!(r, Resultado::Compilou(l) | Resultado::NadaMudou(l) if *l == relatorio(48));
+        assert_eq!(passo("1ª abertura, com a Mods/"), Resultado::Compilou(relatorio(48)));
+        let hash = sha256(&std::fs::read(base.join("vanilla.redscripts")).unwrap());
+        std::fs::copy(base.join("vanilla.redscripts"), cache.join(ORIGINAL_DO_INSTALADOR)).unwrap();
+        let atuais = fontes(&jogo.join("r6/scripts"), &[], &Default::default());
+        let problema = problema_do_cache_compilado(&cache.join(TRIO[0]), hash, &atuais.scripts, &carregador::binarios(&red4));
+        assert!(problema.is_none(), "o cache saudável da fixture precisa ser aceito: {problema:?}");
         for i in 1..=3 {
             let r = passo(&format!("sem mudança {i}"));
-            assert!(matches!(r, Resultado::NadaMudou(_)) && uma_linha(&r), "{r:?}");
+            assert_eq!(r, Resultado::NadaMudou(relatorio(48)));
         }
         let quebrado = escrever(&jogo, "Mods/zz-quebrado/q.reds", "module Quebrado\n\npublic func Quebra() -> Int32 {\n  return NaoExiste();\n}\n");
         // O mod quebrado sai sozinho: a compilação sem ele dá certo.
@@ -2209,14 +3294,16 @@ exit 0"#;
         assert!(matches!(&r, Resultado::Compilou(l) if l.iter().any(|l| l.contains("q.reds:4: [UNRESOLVED_FN]"))), "{r:?}");
         assert_eq!(passo("mod quebrado, abertura seguinte sem mudança"), Resultado::NadaMudou(linhas_do_relatorio(&r)));
         std::fs::remove_dir_all(quebrado.parent().unwrap()).unwrap();
-        assert!(uma_linha(&passo("mod quebrado saiu")));
+        assert!(sem_erros(&passo("mod quebrado saiu")));
         // O `scc` sai só com "Could not load script sources" para `.reds` fora do UTF-8 e para pasta com nome `.reds`; a busca aponta.
         let latin1 = escrever(&jogo, "Mods/zz-latin1/l.reds", "");
         std::fs::write(&latin1, b"func Caf\xe9NaMedida() -> Int32 { return 1; }\n").unwrap();
         let r = passo("`.reds` fora do UTF-8 na Mods/");
-        assert!(matches!(&r, Resultado::Compilou(l) if l.len() == 3 && l[2].contains("l.reds: não está em UTF-8")), "{r:?}");
+        assert!(matches!(&r, Resultado::Compilou(l)
+            if l.starts_with(&relatorio(48)) && l.len() == 5 && l[4].contains("l.reds: não está em UTF-8")), "{r:?}");
         assert_eq!(passo("`.reds` fora do UTF-8, abertura seguinte sem mudança"), Resultado::NadaMudou(linhas_do_relatorio(&r)));
-        let (f, extras) = (fontes(&jogo.join("r6/scripts"), &[]), carregador::permitidos(&carregador::mods_extras(&jogo, ""), &[]));
+        let (mods, _) = carregador::mods_extras(&jogo, "", &Default::default());
+        let (f, extras) = (fontes(&jogo.join("r6/scripts"), &[], &Default::default()), carregador::permitidos(&mods, &[]));
         let t0 = Instant::now();
         let culpadas = fontes_que_o_scc_nao_carrega(&f, &extras);
         println!(
@@ -2226,19 +3313,20 @@ exit 0"#;
             t0.elapsed().as_secs_f64() * 1000.0
         );
         std::fs::remove_dir_all(latin1.parent().unwrap()).unwrap();
-        assert!(uma_linha(&passo("`.reds` fora do UTF-8 saiu")));
+        assert!(sem_erros(&passo("`.reds` fora do UTF-8 saiu")));
         let pasta = jogo.join("r6/scripts/zz-pasta.reds");
         std::fs::create_dir_all(&pasta).unwrap();
         let r = passo("pasta com nome .reds em r6/scripts");
         assert!(matches!(&r, Resultado::ErroNasFontes(l) if l.len() == 3 && l[2].contains("zz-pasta.reds: é uma pasta")), "{r:?}");
         std::fs::remove_dir(&pasta).unwrap();
-        assert!(uma_linha(&passo("pasta com nome .reds saiu")));
+        assert!(sem_erros(&passo("pasta com nome .reds saiu")));
         let windows = escrever(&jogo, "Mods/zz-windows/w.reds", "module PluginWindows\n\npublic static native func NaoRegistradaNoMac() -> Bool\n");
         let r = passo("mod com native sem registro na Mods/");
-        assert!(matches!(&r, Resultado::Compilou(l) if l.len() == 3), "{r:?}");
-        assert!(matches!(passo("mod com native sem registro, sem mudança"), Resultado::NadaMudou(l) if l.len() == 3));
+        assert!(matches!(&r, Resultado::Compilou(l)
+            if l.starts_with(&relatorio(48)) && l.len() == 5 && l[4].contains("NaoRegistradaNoMac")), "{r:?}");
+        assert_eq!(passo("mod com native sem registro, sem mudança"), Resultado::NadaMudou(linhas_do_relatorio(&r)));
         std::fs::remove_dir_all(windows.parent().unwrap()).unwrap();
-        assert!(uma_linha(&passo("mod com native saiu")));
+        assert!(sem_erros(&passo("mod com native saiu")));
         // Mod de `r6/scripts` com native sem registro: o blob em uso é o nosso, sem ele, e o jogo abre.
         let em_r6 = escrever(&jogo, "r6/scripts/zz-windows/w.reds", "module PluginWindows\n\nnative func NaoRegistradaNoMac() -> Bool\n");
         let r = passo("mod de r6/scripts com native sem registro, blob nosso");
@@ -2256,12 +3344,23 @@ exit 0"#;
         let em_uso = blob_em_uso(&cache.join(TRIO[0]), [&barrado]);
         println!("[medida] blob_em_uso no blob de {} B: {em_uso:?} em {:.1} ms", lido.bytes.len(), t0.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(em_uso, BlobEmUso::Fecha);
-        let r = passo("mod de r6/scripts com native sem registro, blob de fora com ele");
-        assert!(matches!(&r, Resultado::ErroNasFontes(l) if l[0].contains("o jogo fecha ao ligar os scripts até o mod sair de r6/scripts")), "{r:?}");
+        let original = std::fs::read(base.join("vanilla.redscripts")).unwrap();
+        std::fs::write(cache.join(ORIGINAL_DO_INSTALADOR), &original).unwrap();
+        let r = executar_com_frameworks(&jogo, &red4, Some(&scc), "", &Default::default(), sha256(&original));
+        assert!(matches!(&r, Resultado::ErroNasFontes(l) if l[0].contains("cache original verificado")), "{r:?}");
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), original);
+        assert!(em_r6.is_file());
+        println!("[medida] cache do SCC com native sem plugin trocado pelo original verificado; fontes preservadas");
         std::fs::remove_dir_all(em_r6.parent().unwrap()).unwrap();
-        assert!(uma_linha(&passo("mod de r6/scripts saiu")));
+        std::fs::write(cache.join(TRIO[0]), &lido.bytes).unwrap();
+        carimbar(&cache);
+        let r = executar_com_frameworks(&jogo, &red4, None, "", &Default::default(), sha256(&original));
+        assert!(matches!(&r, Resultado::NaoRodou(_, BlobEmUso::Original)), "{r:?}");
+        assert_eq!(std::fs::read(cache.join(TRIO[0])).unwrap(), original);
+        println!("[medida] cache do SCC recomposto também sem a fonte do mod e sem acesso ao SCC");
+        assert!(sem_erros(&passo("mod de r6/scripts saiu")));
         // O pior caso da conferência: os `.reds` do bundle do BWMS, todos com native, contra a dylib.
-        let bundle = carregador::ModDeScripts { raiz: jogo.join("r6/scripts/blackwall-mods"), reds: fontes(&jogo.join("r6/scripts"), &[]).scripts };
+        let bundle = carregador::ModDeScripts { raiz: jogo.join("r6/scripts/blackwall-mods"), reds: fontes(&jogo.join("r6/scripts"), &[], &Default::default()).scripts };
         let t0 = Instant::now();
         let barrados = carregador::barrados(std::slice::from_ref(&bundle), &carregador::binarios(&red4)).unwrap();
         println!(
@@ -2273,20 +3372,20 @@ exit 0"#;
         );
         let instalador = std::process::Command::new(&scc).arg("-compile").arg(jogo.join("r6/scripts")).output().unwrap();
         assert!(instalador.status.success());
-        assert!(uma_linha(&passo("depois de um scc de fora só com r6/scripts")));
+        assert!(sem_erros(&passo("depois de um scc de fora só com r6/scripts")));
         // O que a aplicação a quente faz no fim: copia por cima do cache um blob compilado com outro mtime.
         let quente = base.join("quente.redscripts");
         std::fs::copy(cache.join(TRIO[0]), &quente).unwrap();
         std::fs::File::options().write(true).open(&quente).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
         std::fs::copy(&quente, cache.join(TRIO[0])).unwrap();
         let _ = std::fs::remove_file(&quente);
-        assert!(uma_linha(&passo("blob compilado copiado por fora do scc")));
+        assert!(sem_erros(&passo("blob compilado copiado por fora do scc")));
         assert!(!contem(&std::fs::read(cache.join(TRIO[1])).unwrap(), MARCA_DO_SCC), "o .bk continua vanilla");
         // O `.bk` estragado (um compilado no lugar do vanilla) e a cópia do instalador ao lado: conserto e segunda passada.
         std::fs::copy(base.join("vanilla.redscripts"), cache.join(ORIGINAL_DO_INSTALADOR)).unwrap();
         std::fs::copy(cache.join(TRIO[0]), cache.join(TRIO[1])).unwrap();
         escrever(&jogo, "Mods/zz-novo/n.reds", "func NovoNaMedida() -> Int32 { return 1; }\n");
-        assert!(uma_linha(&passo("backup estragado, reposto da cópia do instalador")));
+        assert_eq!(passo("backup estragado, reposto da cópia do instalador"), Resultado::Compilou(relatorio(49)));
         assert!(!contem(&std::fs::read(cache.join(TRIO[1])).unwrap(), MARCA_DO_SCC));
         std::fs::remove_dir_all(jogo.join("Mods/zz-novo")).unwrap();
         let _ = std::fs::remove_file(cache.join(ORIGINAL_DO_INSTALADOR));
@@ -2299,14 +3398,13 @@ exit 0"#;
                 escrever(&grande, &format!("mod-{m:03}/{pasta}/arquivo-{a:02}.bin"), "x");
             }
         }
-        let r = passo("Mods/ grande, 1ª abertura");
-        assert!(matches!(&r, Resultado::Compilou(l) if l[0].contains(": 148 .reds")), "{r:?}");
+        assert_eq!(passo("Mods/ grande, 1ª abertura"), Resultado::Compilou(relatorio(148)));
         for i in 1..=3 {
-            assert!(matches!(passo(&format!("Mods/ grande, sem mudança {i}")), Resultado::NadaMudou(_)));
+            assert_eq!(passo(&format!("Mods/ grande, sem mudança {i}")), Resultado::NadaMudou(relatorio(148)));
         }
         for i in 1..=3 {
             let t0 = Instant::now();
-            let extras = carregador::mods_extras(&jogo, "");
+            let (extras, _) = carregador::mods_extras(&jogo, "", &Default::default());
             println!(
                 "[medida] Mods/ grande, só a varredura da Mods/ (mods_extras) {i}: {} mods, {:.1} ms",
                 extras.len(),
@@ -2314,6 +3412,6 @@ exit 0"#;
             );
         }
         std::fs::remove_dir_all(&grande).unwrap();
-        assert_eq!(passo("Mods/ grande saiu"), compilados);
+        assert_eq!(passo("Mods/ grande saiu"), Resultado::Compilou(relatorio(48)));
     }
 }

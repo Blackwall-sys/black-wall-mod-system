@@ -1,8 +1,4 @@
-// bwms-inksystem-layer-e-foco.reds — `inkSystem` com nomes BWMS: layer por nome e foco.
-//
-// `GetLayer(name)` devolve o layer pela classe: composição sobre `BwmsInkSystemFindLayerIndexByClassName` e `BwmsInkSystemGetLayer`
-// (handle do layer existente). Foco: `SetFocus(widget)`/`ResetFocus()` usam o `RequestSetFocus` vanilla do game controller do layer de notificações,
-// e o handler grava o widget em `InkSystem+0x2E8` no mesmo call.
+native func BwmsInkSystemFocusIs(widget: ref<IScriptable>) -> Int32
 
 public func BwmsInkSystemGetLayerByName(name: CName) -> ref<IScriptable> {
     let i: Int32 = BwmsInkSystemFindLayerIndexByClassName(name);
@@ -29,14 +25,10 @@ public func BwmsInkSystemSetFocus(widget: ref<inkWidget>) -> Bool {
         return false;
     };
     c.RequestSetFocus(widget);
-    return true;
+    let foco: Int32 = BwmsInkSystemFocusIs(widget);
+    return IsDefined(widget) ? foco == 1 : foco == -1;
 }
 
 public func BwmsInkSystemResetFocus() -> Bool {
-    let c: ref<inkIGameController> = BwmsInkSystemFocusController();
-    if !IsDefined(c) {
-        return false;
-    };
-    c.RequestSetFocus(null);
-    return true;
+    return BwmsInkSystemSetFocus(null);
 }

@@ -12,7 +12,6 @@ use crate::rtti::Arg;
 use crate::ganchos;
 use crate::ganchos::original_publicado;
 use crate::aparencia::install_job_do_builder_hook;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 
 
@@ -871,8 +870,11 @@ pub(crate) unsafe extern "C" fn statent_cb_invoke(buffer: *mut u8, token_sp: *mu
         (t.add(0x10) as *mut [u64; 2]).write_unaligned([0, 0]);
         e.ent = ent;
         if !statent_eh_gameobject(ent[0] as *mut c_void) {
-            let registrar: unsafe extern "C" fn(usize, u64) -> u64 = std::mem::transmute(crate::rebase(REGISTRY_REGISTER_VM));
-            e.registrada = registrar(e.registry, ent[0]) & 0xff != 0;
+            let endereco = crate::rebase(REGISTRY_REGISTER_VM);
+            if !endereco.is_null() {
+                let registrar: unsafe extern "C" fn(usize, u64) -> u64 = std::mem::transmute(endereco);
+                e.registrada = registrar(e.registry, ent[0]) & 0xff != 0;
+            }
         }
     } else {
         estados.remove(&id);
@@ -900,17 +902,31 @@ fn statent_pedido(id: u64, spec: &StaticEntitySpecFields) -> PedidoSpawner {
     p
 }
 
+/// O callback pode registrar a entidade. Confere também se é possível desfazer a operação
+/// antes de o motor criar um objeto que o BWMS precise manter vivo.
+fn rotinas_do_spawn_estatico(resolver: impl Fn(u64) -> *mut c_void) -> Option<[*mut c_void; 2]> {
+    let proximo = resolver(ID_NEXT_TRANSIENT_VM);
+    let spawn = resolver(SPAWNER_SPAWN_VM);
+    if proximo.is_null() || spawn.is_null()
+        || [REGISTRY_REGISTER_VM, REGISTRY_UNREGISTER_VM, ENTITY_DISPOSE_VM].into_iter().any(|vm| resolver(vm).is_null())
+    {
+        return None;
+    }
+    Some([proximo, spawn])
+}
+
 /// `SpawnEntity`; devolve o id ou 0.
 pub(crate) unsafe fn statent_spawnar(spec: &StaticEntitySpecFields) -> u64 {
     if spec.template_path == 0 {
         return 0;
     }
+    let Some([proximo, spawn]) = rotinas_do_spawn_estatico(crate::rebase) else { return 0 };
     let ids = sistema_da_sessao("gameDynamicEntityIDSystem", Some(IDSYS_VTBL_VM));
     let Some((rse, registry, spawner)) = statent_sistemas().filter(|_| !ids.is_null()) else {
         crate::log_dev!("[statent] SpawnEntity sem sistemas do motor");
         return 0;
     };
-    let proximo: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(crate::rebase(ID_NEXT_TRANSIENT_VM));
+    let proximo: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(proximo);
     let id = proximo(ids) & 0xffff_ffff;
     if id == 0 {
         return 0;
@@ -924,7 +940,7 @@ pub(crate) unsafe fn statent_spawnar(spec: &StaticEntitySpecFields) -> u64 {
         Err(_) => return 0,
     }
     let mut sp = [0u64; 2];
-    crate::jogo::chamada::sret_chamar(crate::rebase(SPAWNER_SPAWN_VM), [spawner as u64, &pedido as *const PedidoSpawner as u64, 0, 0], sp.as_mut_ptr() as *mut c_void);
+    crate::jogo::chamada::sret_chamar(spawn, [spawner as u64, &pedido as *const PedidoSpawner as u64, 0, 0], sp.as_mut_ptr() as *mut c_void);
     #[cfg(feature = "devtools")]
     statent_trilhar(id, "pedido", sp[0] as i64);
     if sp[0] == 0 {
@@ -963,8 +979,12 @@ pub(crate) unsafe fn statent_spawnar(spec: &StaticEntitySpecFields) -> u64 {
 pub(crate) unsafe fn statent_despawnar(id: u64) -> bool {
     let Ok(mut estados) = STATENT_ESTADOS.lock() else { return false };
     let Some(e) = estados.get_mut(&id).filter(|e| !e.descartada) else { return false };
-    let token = std::mem::take(&mut e.token);
     let ent = e.ent[0];
+    let dispose = if ent == 0 { std::ptr::null_mut() } else { crate::rebase(ENTITY_DISPOSE_VM) };
+    if ent != 0 && dispose.is_null() {
+        return false;
+    }
+    let token = std::mem::take(&mut e.token);
     if ent != 0 {
         // O estado fica até o status 7: o `statent_tick` solta o handle e tira do registry.
         e.descartada = true;
@@ -973,7 +993,7 @@ pub(crate) unsafe fn statent_despawnar(id: u64) -> bool {
     }
     drop(estados);
     if ent != 0 {
-        let descartar: unsafe extern "C" fn(u64) = std::mem::transmute(crate::rebase(ENTITY_DISPOSE_VM));
+        let descartar: unsafe extern "C" fn(u64) = std::mem::transmute(dispose);
         descartar(ent);
     } else {
         statent_esquecer_tags(id);
@@ -1000,17 +1020,25 @@ pub(crate) unsafe fn statent_ligar(id: u64, ligar: bool) -> bool {
         if status == ENT_ATTACHING || status == ENT_ATTACHED {
             return false;
         }
+        let endereco = crate::rebase(RSE_ATTACH_VM);
+        if endereco.is_null() {
+            return false;
+        }
         // O motor copia o handle do pedido com +1: o do estado só é emprestado.
         let mut pedido = [0u64; 8];
         pedido[0] = ent[0];
         pedido[1] = ent[1];
-        let anexar: unsafe extern "C" fn(usize, *const u64) = std::mem::transmute(crate::rebase(RSE_ATTACH_VM));
+        let anexar: unsafe extern "C" fn(usize, *const u64) = std::mem::transmute(endereco);
         anexar(rse, pedido.as_ptr());
     } else {
         if status == ENT_DETACHED || status == ENT_DETACHING {
             return false;
         }
-        let soltar: unsafe extern "C" fn(usize, *const [u64; 2]) = std::mem::transmute(crate::rebase(RSE_DETACH_VM));
+        let endereco = crate::rebase(RSE_DETACH_VM);
+        if endereco.is_null() {
+            return false;
+        }
+        let soltar: unsafe extern "C" fn(usize, *const [u64; 2]) = std::mem::transmute(endereco);
         soltar(rse, &ent);
     }
     #[cfg(feature = "devtools")]
@@ -1810,11 +1838,15 @@ pub(crate) unsafe fn tagsystem_do_jogo(sys: *mut c_void) -> *mut c_void {
 
 /// `TagSystem::AssignTag` (`marcar`) ou `UnassignTag` do motor no `GameTagSystem` do script; `false` sem sistema, id ou tag.
 pub(crate) unsafe fn tag_do_motor(sys: *mut c_void, marcar: bool, id: u64, tag: u64) -> bool {
-    let ts = tagsystem_do_jogo(sys);
-    if ts.is_null() || id == 0 || tag == 0 {
+    let endereco = crate::rebase(if marcar { TAG_ASSIGN_VM } else { TAG_UNASSIGN_VM });
+    if endereco.is_null() || id == 0 || tag == 0 {
         return false;
     }
-    let f: extern "C" fn(*mut c_void, u64, u64) = std::mem::transmute(crate::rebase(if marcar { TAG_ASSIGN_VM } else { TAG_UNASSIGN_VM }));
+    let ts = tagsystem_do_jogo(sys);
+    if ts.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut c_void, u64, u64) = std::mem::transmute(endereco);
     f(ts, id, tag);
     true
 }
@@ -1865,14 +1897,22 @@ pub(crate) unsafe fn pre_resolver_record(entidade: *mut c_void, request: *mut c_
     if !puppet && !herda("vehicleBaseObject") && !herda("VehicleObject") {
         return;
     }
+    let endereco = crate::rebase(RESOLVE_RECORD_ID_VM);
+    if endereco.is_null() {
+        return;
+    }
     let param = ((request as *const u8).add(0x90) as *const u64).read_unaligned();
-    let resolver: unsafe extern "C" fn(*mut c_void, u64) -> u64 = std::mem::transmute(crate::rebase(RESOLVE_RECORD_ID_VM));
+    let resolver: unsafe extern "C" fn(*mut c_void, u64) -> u64 = std::mem::transmute(endereco);
     let id = resolver(entidade, param);
     if id & 0xffff_ffff == 0 || (id >> 32) & 0xff == 0 {
         return;
     }
     if puppet {
-        let gravar: unsafe extern "C" fn(*mut c_void, u64) = std::mem::transmute(crate::rebase(PUPPET_GRAVA_RECORD_VM));
+        let endereco = crate::rebase(PUPPET_GRAVA_RECORD_VM);
+        if endereco.is_null() {
+            return;
+        }
+        let gravar: unsafe extern "C" fn(*mut c_void, u64) = std::mem::transmute(endereco);
         gravar(entidade, id);
         #[cfg(feature = "devtools")]
         RECORDS_PRE_RESOLVIDOS[0].fetch_add(1, Ordering::Relaxed);
@@ -2072,16 +2112,22 @@ pub(crate) unsafe fn statent_tick() {
         let s = (ent as usize).wrapping_add(ENT_STATUS_OFF) as *const u8;
         ent != 0 && crate::memoria::is_readable(s as *const c_void, 1) && s.read() == ENT_UNINITIALIZED
     };
+    let desregistrar = crate::rebase(REGISTRY_UNREGISTER_VM);
     let soltas: Vec<(u64, EntidadeEstatica)> = match STATENT_ESTADOS.lock() {
         Ok(mut m) => {
-            let ids: Vec<u64> = m.iter().filter(|(_, e)| e.descartada && desinicializada(e.ent[0])).map(|(id, _)| *id).collect();
+            // A sessão ainda é dona do registry. Segura o handle se não pudermos removê-lo.
+            let ids: Vec<u64> = m
+                .iter()
+                .filter(|(_, e)| e.descartada && (!e.registrada || !desregistrar.is_null()) && desinicializada(e.ent[0]))
+                .map(|(id, _)| *id)
+                .collect();
             ids.into_iter().filter_map(|id| m.remove(&id).map(|e| (id, e))).collect()
         }
         Err(_) => return,
     };
     for (id, mut e) in soltas {
         if e.registrada {
-            let desregistrar: unsafe extern "C" fn(usize, u64) = std::mem::transmute(crate::rebase(REGISTRY_UNREGISTER_VM));
+            let desregistrar: unsafe extern "C" fn(usize, u64) = std::mem::transmute(desregistrar);
             desregistrar(e.registry, e.ent[0]);
         }
         crate::jogo::objetos::soltar_handle(&mut e.ent);
@@ -2406,7 +2452,7 @@ pub(crate) unsafe fn garantir_hooks_do_ciclo_de_vida() {
     }
 }
 
-/// O `Entity/Extract` sai do hook do job de componentes do builder, que a tabela de patches instala na carga só quando tem linha.
+/// O `Entity/Extract` compartilha o hook do job de componentes do builder com a inclusão de partes.
 pub(crate) unsafe fn garantir_hook_do_extract() {
     install_job_do_builder_hook();
 }
@@ -2472,8 +2518,6 @@ pub(crate) unsafe fn garantir_hook_do_assemble() {
 
 pub(crate) static ORIG_JOB_DO_BUILDER: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) static MESCLA_NO_BUILDER_ATIVA: AtomicBool = AtomicBool::new(false);
-
 pub(crate) static JOBS_DO_BUILDER_VISTOS: AtomicU64 = AtomicU64::new(0);
 
 /// Controle da extração própria (51f): o 1º builder com resultados passa de `Pendente` a `EmCurso` e grava `Ok` ou `Falhou`. `Falhou` vale até o fim do
@@ -2507,17 +2551,23 @@ pub(crate) static MESCLAS_NO_BUILDER_RECUSADAS: AtomicU64 = AtomicU64::new(0);
 
 /// Gancho do job de componentes do `EntityBuilder` (`params` = `[builder, _, bloco de contagem]`).
 pub(crate) unsafe extern "C" fn job_do_builder_hook(params: *mut [u64; 3], grupo: *const c_void) {
-    let patches = MESCLA_NO_BUILDER_ATIVA.load(Ordering::Relaxed) && PATCHES_DE_RECURSO_ATIVOS.load(Ordering::Relaxed);
+    let (patches, patches_app) = if PATCHES_DE_RECURSO_ATIVOS.load(Ordering::Acquire) {
+        PATCHES_DE_RECURSO.read().map(|tabela| (tabela.mescla_no_builder, tabela.mescla_de_aparencia)).unwrap_or_default()
+    } else {
+        (false, false)
+    };
     let mut travado: Option<(u64, u64)> = None;
     let mut _tamanho = 0usize;
-    if (patches || INCLUSAO_DE_PARTES_ATIVA.load(Ordering::Relaxed)) && !params.is_null() && crate::memoria::is_readable(params as *const c_void, 0x18) {
+    if (patches || INCLUSAO_DE_PARTES_ATIVA.load(Ordering::Acquire)) && !params.is_null() && crate::memoria::is_readable(params as *const c_void, 0x18) {
         let [builder, _, bloco] = params.read_unaligned();
         if builder != 0 && travar_fraco(bloco) {
             travado = Some((builder, bloco));
             incluir_partes_no_builder(builder);
             if patches {
                 _tamanho = mesclar_no_builder_travado(builder);
-                mesclar_patches_nas_aparencias(builder);
+                if patches_app {
+                    mesclar_patches_nas_aparencias(builder);
+                }
             }
         }
     }
@@ -2671,6 +2721,16 @@ mod testes {
 mod vetores_b5 {
     use super::*;
     use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn spawn_estatico_exige_tambem_as_rotinas_de_limpeza() {
+        let disponivel = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert_eq!(rotinas_do_spawn_estatico(|_| disponivel), Some([disponivel; 2]));
+        for ausente in [ID_NEXT_TRANSIENT_VM, SPAWNER_SPAWN_VM, REGISTRY_REGISTER_VM, REGISTRY_UNREGISTER_VM, ENTITY_DISPOSE_VM] {
+            let resolver = |vm| if vm == ausente { std::ptr::null_mut() } else { disponivel };
+            assert!(rotinas_do_spawn_estatico(resolver).is_none(), "{ausente:#x}");
+        }
+    }
 
     fn estado(rse: usize, token: [u64; 2], ent: u64, descartada: bool) -> EntidadeEstatica {
         EntidadeEstatica { rse, registry: 0, token, ent: [ent, 0], registrada: false, descartada }

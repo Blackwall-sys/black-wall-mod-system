@@ -1,33 +1,15 @@
-// BWMS — pagina nativa (Mods > Cheats) via bypass do ConfigVar. 100% redscript.
-// Aba "Cheats": os cheats do BWMS (Modo Imortal + fáceis) e o seletor "Pular boot". Carga, dano, RAM e câmera lenta guardam estado em
-// campos do PlayerPuppet (persiste ao reabrir); Invencível e Invisível leem o estado do próprio jogo, que vai e volta com o save.
-// Gate = !IsDefined(this.m_SettingsEntry): nossos controllers tem entry null; os do jogo nao.
-// Clique unico: OnShortcutPress/OnShortcutRepeat neutralizados pros nossos (corpo/setas ja alteram).
-
-// Seletor "Pular boot" (kind 3): grava a escolha no `red4ext/bwms.toml` (`pular_intro`, `continuar_automatico`), que vale no próximo
-// boot. Níveis 1 E 2 armam o lever zero-input (o save-system ativa de verdade nos dois); só o nível 2 carrega o save sozinho
-// (ver BWMSApplyBoot).
 native func BwmsAutoContinueOn() -> Bool;
 native func BwmsAutoContinueOff() -> Bool;
 native func BwmsFireStartOn() -> Bool;
 native func BwmsFireStartOff() -> Bool;
-// redscript-mod-persistence: config fora do save (~/.bwms-modconfig.txt), sobrevive ao reboot.
+native func BwmsBootMode() -> Int32;
+native func BwmsSetBootMode(mode: Int32) -> Bool;
 native func BwmsConfigGet(key: String) -> String;
 native func BwmsConfigSet(key: String, value: String) -> Bool;
 
-// Contrato ÚNICO de extensão p/ mods de 3os (redscript puro, dispatch por método virtual — sem
-// tocar RTTI/native, sem @wrapMethod em BWMSRun/BWMSIsOn): um cheatId numérico (nosso, switch
-// legado abaixo, intocado) OU um handler de objeto (novo, pro 3o). Se handler != null, ele MANDA;
-// senão cai no switch de sempre. Um 3o soma 1 cheat com efeito próprio via 1 ArrayPush em
-// BWMSCheats() (subclasse de BWMSCheatHandler) — sem tocar/wrapar nenhum .reds do BWMS.
 public abstract class BWMSCheatHandler {
   public func BWMSOnToggle(pp: ref<PlayerPuppet>, game: GameInstance) -> Void {}
   public func BWMSOnQuery(pp: ref<PlayerPuppet>, game: GameInstance) -> Bool { return false; }
-  // 2026-08-05 (achado de auditoria): kind=2 (setas ±) só funcionava pros 16 cheats internos
-  // (id+switch fixo em BWMSDoAction) — um mod de 3o só conseguia registrar toggle/ação (kind
-  // 0/1). Widget mais rico pro contrato: BWMSOnArrow dispara a cada clique de seta (forward=
-  // direita/soma), BWMSArrowValue devolve o texto exibido (ex. "Nv 5", "+10"). Default no-op —
-  // zero quebra pra handler existente que só implementa Toggle/Query.
   public func BWMSOnArrow(pp: ref<PlayerPuppet>, game: GameInstance, forward: Bool) -> Void {}
   public func BWMSArrowValue(pp: ref<PlayerPuppet>, game: GameInstance) -> String { return ""; }
 }
@@ -39,10 +21,6 @@ public abstract class BWMSCheatHandler {
 @addField(SettingsSelectorControllerInt) let m_bwmsMin: Int32;
 @addField(SettingsSelectorControllerInt) let m_bwmsMax: Int32;
 @addField(SettingsSelectorControllerInt) let m_bwmsStep: Int32;
-// 2026-08-06: kind=4 (slider Int, valor exato) — completa o framework BWMSSetupInt/BWMSPaintInt
-// (já existia, nunca tinha sido ligado a um cheat real nem ao dispatcher `BWMSCheat`). Rastreia o
-// valor ANTES do ajuste pra computar o delta certo no commit (GiveItem/RemoveItem trabalham por
-// delta, não por valor absoluto).
 @addField(SettingsSelectorControllerInt) let m_bwmsIntCheat: Int32;
 @addField(SettingsSelectorControllerInt) let m_bwmsIntGame: GameInstance;
 @addField(SettingsSelectorControllerInt) let m_bwmsIntOld: Int32;
@@ -54,18 +32,14 @@ public abstract class BWMSCheatHandler {
 @addField(SettingsSelectorControllerListString) let m_bwmsAct: Int32;
 @addField(SettingsSelectorControllerListString) let m_bwmsActGame: GameInstance;
 @addField(SettingsSelectorControllerListString) let m_bwmsNet: Int32;
-// Modo do seletor de lista: opções, o "Pular boot" ou setas ± de ação. A ação vem de cheat nosso (pelo id) ou de mod de terceiro (pelo
-// handler, com id 0): o modo não pode sair do id.
 public enum BwmsSeletorModo {
   Lista = 0,
   Boot = 1,
   Acao = 2,
 }
 @addField(SettingsSelectorControllerListString) let m_bwmsModo: BwmsSeletorModo;
-// kind=2 (setas ±) pra handler de 3o — ver BWMSCheatHandler.BWMSOnArrow/BWMSArrowValue.
 @addField(SettingsSelectorControllerListString) let m_bwmsArrowHandler: ref<BWMSCheatHandler>;
 
-// estado de cheat persistido no proprio jogador (sobrevive a reabrir a aba; NAO vai pro save = runtime-only)
 @addField(PlayerPuppet) let m_bwmsCarry: ref<gameStatModifierData>;
 @addField(PlayerPuppet) let m_bwmsDmg: ref<gameStatModifierData>;
 @addField(PlayerPuppet) let m_bwmsRam: ref<gameStatModifierData>;
@@ -73,10 +47,6 @@ public enum BwmsSeletorModo {
 @addField(PlayerPuppet) let m_bwmsInvisPedido: Int32;
 @addField(PlayerPuppet) let m_bwmsInvisPedidoEm: Float;
 
-// Invisível: o sistema de efeitos só aplica e tira o Cloaked num passo seguinte da simulação (medido em jogo: o HasStatusEffect lido no
-// mesmo quadro do Apply e do Remove devolve o valor anterior a eles), e com o menu aberto a simulação está parada. Até 1 s de simulação depois
-// do clique vale o que o clique pediu (1 ligar, 2 desligar); depois, o estado do jogo. Sem isso a aba pinta o estado velho e o 2º clique
-// aplica o efeito de novo.
 @addMethod(PlayerPuppet)
 public func BwmsInvisivelLigado() -> Bool {
   let real: Bool = GameInstance.GetStatusEffectSystem(this.GetGame()).HasStatusEffect(this.GetEntityID(), t"BaseStatusEffect.Cloaked");
@@ -105,17 +75,11 @@ public func BWMSSetText(text: String) -> Void {
   inkTextRef.SetText(this.m_label, text);
 }
 
-// ===== i18n: idioma do jogo (en/pt/zh). Le /language OnScreen (sem player/save).
-// Default = EN se a leitura falhar ou for outro idioma → nunca quebra, nunca fica vazio.
 @addMethod(SettingsMainGameController)
 public func BWMSLang() -> Int32 {
-  let v: ref<ConfigVarListName> =
-    this.GetSystemRequestsHandler().GetUserSettings().GetVar(n"/language", n"OnScreen") as ConfigVarListName;
-  if !IsDefined(v) { return 0; };
-  let code: String = NameToString(v.GetValue());
-  if StrBeginsWith(code, "pt") { return 1; };
-  if StrBeginsWith(code, "zh") { return 2; };
-  return 0;
+  let handler = this.GetSystemRequestsHandler();
+  if !IsDefined(handler) { return BwmsIdiomaDoMenu(null); };
+  return BwmsIdiomaDoMenu(handler.GetUserSettings());
 }
 @addMethod(SettingsMainGameController)
 public func L(en: String, pt: String, zh: String) -> String {
@@ -126,16 +90,55 @@ public func L(en: String, pt: String, zh: String) -> String {
   return en;
 }
 
-// ===== injecao das abas =====
 @wrapMethod(SettingsMainGameController)
 private final func PopulateSettingsData() -> Void {
   wrappedMethod();
   let g: SettingsCategory;
-  g.label = StringToName(this.L("Cheats", "Cheats", "作弊")); g.groupPath = n"/bwms"; g.isEmpty = false;
+  g.label = StringToName(BwmsRotuloDosCheats(this.BWMSLang())); g.groupPath = n"/bwms"; g.isEmpty = false;
   ArrayPush(this.m_data, g);
   let h: SettingsCategory;
-  h.label = StringToName(this.L("BWMS Help", "BWMS Ajuda", "BWMS 帮助")); h.groupPath = n"/bwms-help"; h.isEmpty = false;
+  h.label = StringToName(BwmsRotuloDaAjuda(this.BWMSLang())); h.groupPath = n"/bwms-help"; h.isEmpty = false;
   ArrayPush(this.m_data, h);
+}
+
+@wrapMethod(SettingsMainGameController)
+protected cb func OnLocalizationChanged(evt: ref<inkLocalizationChangedEvent>) -> Bool {
+  let idioma: Int32 = this.BWMSLang();
+  let i: Int32 = 0;
+  while i < ArraySize(this.m_data) {
+    let caminho: CName = this.m_data[i].groupPath;
+    if Equals(caminho, n"/bwms") {
+      this.m_data[i].label = StringToName(BwmsRotuloDosCheats(idioma));
+    } else {
+      if Equals(caminho, n"/bwms-help") {
+        this.m_data[i].label = StringToName(BwmsRotuloDaAjuda(idioma));
+      };
+    };
+    i += 1;
+  };
+  return wrappedMethod(evt);
+}
+
+@wrapMethod(SettingsCategoryItem)
+protected cb func OnDataChanged(value: ref<IScriptable>) -> Bool {
+  let data: ref<ListItemData> = value as ListItemData;
+  if IsDefined(data) && StrBeginsWith(data.label, "<Not Localized> ") {
+    let idioma: Int32 = 0;
+    while idioma < 3 {
+      let cheats: String = BwmsRotuloDosCheats(idioma);
+      let ajuda: String = BwmsRotuloDaAjuda(idioma);
+      if Equals(data.label, "<Not Localized> " + cheats) {
+        data.label = cheats;
+        break;
+      };
+      if Equals(data.label, "<Not Localized> " + ajuda) {
+        data.label = ajuda;
+        break;
+      };
+      idioma += 1;
+    };
+  };
+  return wrappedMethod(value);
 }
 
 @addMethod(SettingsMainGameController)
@@ -146,10 +149,6 @@ private final func BWMSDocLine(text: String) -> Void {
   if IsDefined(cc) { cc.BWMSSetText(text); };
 }
 
-// Registro DATA-DRIVEN de cheats. Os do BWMS usam `id`+switch (kind 0 a 4); mod de terceiro usa `handler` (kind 0/1/2, ver
-// BWMSCheatHandler acima): 1 ArrayPush em BWMSCheats() com uma subclasse de BWMSCheatHandler, sem @wrapMethod em BWMSRun/BWMSIsOn
-// (esquecer um dos 3 wraps deixava o cheat aparecer sem efeito ou estado). `kind` decide o render: 0=toggle Bool, 1=ação tiro-único
-// Bool, 2=setas ± ListString, 3=seletor de boot (interno), 4=slider Int.
 public struct BWMSCheatDef {
   public let label: String;
   public let id: Int32;
@@ -164,10 +163,6 @@ private final func BWMSDef(label: String, id: Int32, opt kind: Int32) -> BWMSChe
   d.kind = kind;
   return d;
 }
-// PONTO DE EXTENSÃO p/ 3os DE VERDADE (contrato único, sem @wrapMethod em BWMSRun/BWMSIsOn):
-// 1 ArrayPush(this.BWMSCheats(), this.BWMSDefH(label, handlerInstance)) — kind 0=toggle,
-// 1=ação tiro-único, 2=setas ± (BWMSOnArrow/BWMSArrowValue no handler, mesmo widget
-// que os cheats internos usam). `id` fica 0 (não usado — quem manda é o handler).
 @addMethod(SettingsMainGameController)
 public final func BWMSDefH(label: String, handler: ref<BWMSCheatHandler>, opt kind: Int32) -> BWMSCheatDef {
   let d: BWMSCheatDef;
@@ -177,9 +172,6 @@ public final func BWMSDefH(label: String, handler: ref<BWMSCheatHandler>, opt ki
   d.handler = handler;
   return d;
 }
-// PONTO DE EXTENSÃO: o array de cheats da aba (os do BWMS). Mod de 3o faz @wrapMethod e dá
-// ArrayPush no resultado pra somar o dele — via BWMSDefH (handler, SEM tocar switch nenhum) ou,
-// pro estilo antigo, via BWMSDef+id (aí precisa @wrapMethod BWMSRun/BWMSIsOn pro id novo).
 @addMethod(SettingsMainGameController)
 public func BWMSCheats() -> array<BWMSCheatDef> {
   let c: array<BWMSCheatDef>;
@@ -199,7 +191,6 @@ public func BWMSCheats() -> array<BWMSCheatDef> {
   ArrayPush(c, this.BWMSDef(this.L("Summon vehicle", "Chamar veículo", "召唤载具"), 14, 1));
   ArrayPush(c, this.BWMSDef(this.L("Skip boot (next boot)", "Pular boot (próx. boot)", "跳过启动（下次启动）"), 15, 3));
   ArrayPush(c, this.BWMSDef(this.L("Full heal", "Curar (vida cheia)", "满血治疗"), 16, 1));
-  // kind=4: slider Int (valor exato, seed = quantia real via GetItemQuantity)
   ArrayPush(c, this.BWMSDef(this.L("Eddies (exact value)", "Eddies (valor exato)", "欧元币（精确数值）"), 17, 4));
   return c;
 }
@@ -255,7 +246,6 @@ private final func PopulateCategorySettingsOptions(idx: Int32) -> Void {
     let pl: ref<GameObject> = this.GetPlayerControlledObject();
     if IsDefined(pl) {
       let g: GameInstance = pl.GetGame();
-      // data-driven: itera o registro (extensível por 3os via @wrapMethod BWMSCheats)
       let defs: array<BWMSCheatDef> = this.BWMSCheats();
       let i: Int32 = 0;
       while i < ArraySize(defs) {
@@ -289,12 +279,6 @@ private final func PopulateCategorySettingsOptions(idx: Int32) -> Void {
   wrappedMethod(idx);
 }
 
-// ===== Bool selector = despachante de CHEAT =====
-// cheatId: 1 GodMode 2 Carga 3 Dano 4 RAM 5 Slow 10 Invisível (kind 0 = toggle Bool)
-//        | 9 Veiculos 11 Zerar-procurado 12 Meio-dia 14 Chamar-veiculo 16 Curar (kind 1 = ação Bool)
-//        | 6 Eddies 7 Atrib 8 Perk 13 StreetCred (kind 2 = setas ± no ListString, BWMSDoAction)
-//        | 15 Pular-boot (kind 3 = seletor de boot, BWMSApplyBoot)
-//        | 17 Eddies-valor-exato (kind 4 = slider Int, BWMSDoIntAction)
 @addMethod(SettingsSelectorControllerBool)
 public func BWMSPlayer() -> ref<GameObject> {
   return GameInstance.GetPlayerSystem(this.m_bwmsGame).GetLocalPlayerControlledGameObject();
@@ -339,11 +323,6 @@ public func BWMSPaint() -> Void {
     inkWidgetRef.SetVisible(this.m_offState, true);
   };
 }
-// Cheat "Zerar nível de procurado": o pedido de desescalada forçada do próprio jogo, o mesmo da máscara de cyberware (`UseCWMask`) e do evento
-// de quest (`OnSetWantedLevel`, preventionSystem.script). As estrelas piscam e o sistema cai no Heat_0 pela limpeza dele (polícia, viaturas, os
-// fatos `wanted_level`/`wanted_chase_active`), com o save travado enquanto há procurado (`IsSavingLocked`). Recusa com piso de quest (fora dos
-// níveis padrão o `ChangeHeatStage` prende o Heat_0 no mínimo e a limpeza rodaria com o procurado de pé) e com o sistema travado (o
-// `execInstructionSafe` sai antes do Heat_0 e as estrelas ficam piscando).
 @addMethod(PreventionSystem)
 public final static func BwmsZerarProcurado(game: GameInstance) -> Bool {
   let ps: ref<PreventionSystem> = GameInstance.GetScriptableSystemsContainer(game).Get(n"PreventionSystem") as PreventionSystem;
@@ -374,7 +353,7 @@ public func BWMSRun() -> Void {
         BwmsGodModeDesligar(GameInstance.GetGodModeSystem(game), pp.GetEntityID());
       } else {
         GameInstance.GetGodModeSystem(game).AddGodMode(pp.GetEntityID(), gameGodModeType.Invulnerable, n"BWMS");
-        BwmsConfigSet("godmode", "1"); // redscript-mod-persistence: sobrevive ao reboot, fora do save
+        BwmsConfigSet("godmode", "1");
       };
       break;
     case 2:
@@ -414,8 +393,6 @@ public func BWMSRun() -> Void {
       GameInstance.GetVehicleSystem(game).EnableAllPlayerVehicles();
       break;
     case 10:
-      // Estado lido do sistema de efeitos, como o God Mode: o TweakDB marca o Cloaked como `savable`, ele volta com o save e um campo
-      // nosso zeraria na carga, com a aba dizendo desligado e o V invisível. O atraso do sistema de efeitos fica no BwmsInvisivelLigado.
       pp.BwmsInvisivelAlternar();
       break;
     case 11:
@@ -444,7 +421,6 @@ private func AcceptValue(forward: Bool) -> Void {
   } else { wrappedMethod(forward); };
 }
 
-// ===== Int: slider (framework, p/ outros mods) =====
 @addMethod(SettingsSelectorControllerInt)
 public func BWMSSetupInt(label: String, mn: Int32, mx: Int32, step: Int32, cur: Int32, opt cheatId: Int32, opt game: GameInstance) -> Void {
   this.m_bwmsMin = mn; this.m_bwmsMax = mx; this.m_bwmsStep = step;
@@ -466,8 +442,6 @@ public func BWMSPaintInt() -> Void {
   inkTextRef.SetText(this.m_ValueText, IntToString(this.m_newValue));
   if IsDefined(this.m_sliderController) { this.m_sliderController.ChangeValue(Cast<Float>(this.m_newValue)); };
 }
-// Aplica o valor do slider no COMMIT (solta a alça) — delta contra o valor antigo, porque
-// GiveItem/RemoveItem trabalham por quantidade a somar/tirar, não por valor absoluto.
 @addMethod(SettingsSelectorControllerInt)
 public func BWMSDoIntAction() -> Void {
   if this.m_bwmsIntCheat == 0 { return; };
@@ -477,7 +451,7 @@ public func BWMSDoIntAction() -> Void {
     GameInstance.GetPlayerSystem(this.m_bwmsIntGame).GetLocalPlayerControlledGameObject() as PlayerPuppet;
   if !IsDefined(pp) { return; };
   switch this.m_bwmsIntCheat {
-    case 17: // Eddies — valor exato
+    case 17:
       if delta > 0 {
         GameInstance.GetTransactionSystem(this.m_bwmsIntGame).GiveItem(pp, ItemID.FromTDBID(t"Items.money"), delta);
       } else {
@@ -492,7 +466,6 @@ private func ChangeValue(forward: Bool) -> Void {
   if !IsDefined(this.m_SettingsEntry) {
     let step: Int32 = forward ? this.m_bwmsStep : -this.m_bwmsStep;
     this.m_newValue = Clamp(this.m_newValue + step, this.m_bwmsMin, this.m_bwmsMax);
-    // clique de seta = passo único, sem "soltar alça" — aplica na hora (mesmo padrão do kind=2)
     this.BWMSDoIntAction();
     this.BWMSPaintInt();
   } else { wrappedMethod(forward); };
@@ -516,7 +489,6 @@ protected cb func OnUpdateValue() -> Bool {
   return wrappedMethod();
 }
 
-// ===== Float: slider (framework) =====
 @addMethod(SettingsSelectorControllerFloat)
 public func BWMSSetupFloat(label: String, mn: Float, mx: Float, step: Float, cur: Float) -> Void {
   this.m_bwmsMinF = mn; this.m_bwmsMaxF = mx; this.m_bwmsStepF = step;
@@ -562,7 +534,6 @@ protected cb func OnUpdateValue() -> Bool {
   return wrappedMethod();
 }
 
-// ===== StringList: lista por dots (framework) =====
 @addMethod(SettingsSelectorControllerListString)
 public func BWMSSetupList(label: String, elems: array<String>, idx: Int32) -> Void {
   this.m_bwmsElems = elems;
@@ -578,34 +549,21 @@ public func BWMSPaintList() -> Void {
   };
   this.SelectDot(this.m_bwmsIdx);
 }
-// ===== StringList em modo BOOT: seletor "Pular boot" de 3 níveis =====
-// idx 0=Desligado 1=Até o menu (com saves) 2=Até a gameplay. Estado inicial lido do bwms.toml;
-// cada mudança re-aplica os 3 toggles (idempotente). 1 e 2 usam o MESMO lever (save-system real);
-// só o nível 2 auto-carrega o save depois.
 @addMethod(SettingsSelectorControllerListString)
 public func BWMSSetupBoot(label: String, elems: array<String>) -> Void {
   this.m_bwmsModo = BwmsSeletorModo.Boot;
   this.m_bwmsElems = elems;
-  // Retorno de native em local antes de decidir (inline dá resultado incoerente).
-  let pulaIntro: Bool = BwmsSkipIntroState();
-  let continua: Bool = BwmsAutoContinue();
-  this.m_bwmsIdx = pulaIntro ? (continua ? 2 : 1) : 0;
+  this.m_bwmsIdx = BwmsBootMode();
   inkTextRef.SetText(this.m_LabelText, label);
   this.PopulateDots(ArraySize(elems));
   this.BWMSPaintList();
 }
 @addMethod(SettingsSelectorControllerListString)
 public func BWMSApplyBoot() -> Void {
-  if this.m_bwmsIdx == 0 { BwmsSkipIntroOff(); } else { BwmsSkipIntroOn(); };
-  // Níveis 1 E 2 ligam o lever (fire-start) — os dois ativam o save-system de verdade
-  // (CONTINUAR + lista de saves funcionando). Só o autocontinue muda: nível 2 carrega
-  // sozinho, nível 1 para no menu com os saves prontos (ver BwmsTryContinue).
-  if this.m_bwmsIdx >= 1 { BwmsFireStartOn(); } else { BwmsFireStartOff(); };
-  if this.m_bwmsIdx == 2 { BwmsAutoContinueOn(); } else { BwmsAutoContinueOff(); };
+  let gravou: Bool = BwmsSetBootMode(this.m_bwmsIdx);
+  if !gravou { this.m_bwmsIdx = BwmsBootMode(); };
 }
 
-// ===== StringList em modo AÇÃO (setas ±): seta direita soma, esquerda subtrai =====
-// (recuperado do bundle de 25/jun via decompile — a "forma de setas" da aba Cheats)
 @addMethod(SettingsSelectorControllerListString)
 public func BWMSSetupAction(label: String, actId: Int32, game: GameInstance, opt handler: ref<BWMSCheatHandler>) -> Void {
   this.m_bwmsModo = BwmsSeletorModo.Acao;
@@ -699,7 +657,6 @@ public func Refresh() -> Void {
   } else { wrappedMethod(); };
 }
 
-// ===== base: derefs de m_SettingsEntry — clique unico =====
 @wrapMethod(SettingsSelectorController)
 protected cb func OnHoverOver(e: ref<inkPointerEvent>) -> Bool { if !IsDefined(this.m_SettingsEntry) { return true; }; return wrappedMethod(e); }
 @wrapMethod(SettingsSelectorController)

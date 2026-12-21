@@ -1,7 +1,3 @@
-// ponte-mensagem-generica.reds — o popup de mensagem do jogo (`GenericMessageNotification`) com o que mods do Windows pedem a mais:
-// `Show` com `inkTextParams` (variáveis na mensagem) e `ShowInput` (o mesmo popup com um campo de texto; o texto volta em
-// `GenericMessageNotificationCloseData.input`). O campo é o `HubTextInput` da ponte, pendurado logo abaixo da mensagem.
-
 import Codeware.UI.*
 
 @addField(GenericMessageNotificationData)
@@ -9,6 +5,9 @@ public let params: ref<inkTextParams>;
 
 @addField(GenericMessageNotificationData)
 public let isInput: Bool;
+
+@addField(GenericMessageNotificationData)
+public let inputDefault: String;
 
 @addField(GenericMessageNotificationCloseData)
 public let input: String;
@@ -30,7 +29,14 @@ public final static func ShowInput(controller: ref<worlduiIGameController>, titl
     return controller.ShowGameNotification(dados);
 }
 
-// O dado-base do jogo (fila modal, cursor, widget do popup) com título, mensagem e tipo.
+@addMethod(GenericMessageNotification)
+public final static func BwmsShowInput(controller: ref<worlduiIGameController>, title: String, message: String, initial: String) -> ref<inkGameNotificationToken> {
+    let dados: ref<GenericMessageNotificationData> = GenericMessageNotification.BwmsDados(title, message, GenericMessageNotificationType.ConfirmCancel);
+    dados.isInput = true;
+    dados.inputDefault = initial;
+    return controller.ShowGameNotification(dados);
+}
+
 @addMethod(GenericMessageNotification)
 private final static func BwmsDados(title: String, message: String, type: GenericMessageNotificationType) -> ref<GenericMessageNotificationData> {
     let dados: ref<GenericMessageNotificationData> = GenericMessageNotification.GetBaseData();
@@ -52,6 +58,8 @@ protected cb func OnInitialize() -> Bool {
         if IsDefined(pai) {
             let campo: ref<HubTextInput> = HubTextInput.Create();
             campo.Reparent(pai);
+            campo.SetText(this.m_data.inputDefault);
+            campo.SelectAll();
             campo.BwmsFocus(this);
             this.m_bwmsCampo = campo;
         }
@@ -59,7 +67,6 @@ protected cb func OnInitialize() -> Bool {
     return resultado;
 }
 
-// O texto digitado entra no resultado antes do aviso ao mod, que o jogo dá dentro do próprio `Close`; o resto é o `Close` do jogo.
 @replaceMethod(GenericMessageNotification)
 private final func Close(result: GenericMessageNotificationResult) -> Void {
     this.m_closeData = new GenericMessageNotificationCloseData();

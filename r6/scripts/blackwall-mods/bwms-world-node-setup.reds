@@ -1,10 +1,3 @@
-// bwms-world-node-setup.reds — `WorldNodeSetupWrapper`: leitura e escrita do setup compilado de um nó de um setor carregado
-// (`worldCompiledNodeInstanceSetupInfo`, 0x90 B no `DataBuffer` do setor). O setor vem pelo caminho e o setup pelo índice. Offsets: position 0x00,
-// orientation 0x10, scale 0x20, secondaryRefPointPosition 0x2C, streamingRefPoint 0x38, ponteiro do nó 0x50, globalNodeID 0x58, proxyNodeID 0x60,
-// nodeIndex nos 19 bits de baixo de 0x70, secondaryRefPointDistance 0x78, streamingDistance 0x7C (layout da 2.5; setor da 2.31 o jogo converte no
-// carregamento). Os escritores recusam o ponteiro do nó e o campo do índice (só `SetNodeIndex` troca os dois, junto do
-// índice, pelo nó do array do setor) e qualquer campo fora dos 0x90 B. A mudança vale pra instância que o streaming criar depois dela.
-
 native func BwmsSectorCount(path: String, qual: Int32) -> Int32;
 native func BwmsSectorSetup(path: String, i: Int32, offset: Int32) -> Int32;
 native func BwmsSectorSetupF32(path: String, i: Int32, offset: Int32) -> Float;
@@ -14,6 +7,264 @@ native func BwmsSectorSetupSetU64(path: String, i: Int32, offset: Int32, value: 
 native func BwmsSectorSetupSetNodeIndex(path: String, i: Int32, index: Int32) -> Bool;
 native func BwmsHashToNodeRef(hash: Uint64) -> NodeRef;
 native func BwmsNodeRefToHash(value: NodeRef) -> Uint64;
+
+native func BwmsNodeSetupCount(sector: ref<IScriptable>) -> Int32;
+native func BwmsNodeSetupRead(sector: ref<IScriptable>, index: Int32, field: Int32) -> Uint64;
+native func BwmsNodeSetupWrite(sector: ref<IScriptable>, index: Int32, field: Int32, value: Uint64, operation: Int32) -> Bool;
+native func BwmsNodeSetupPreboost(sector: ref<IScriptable>, index: Int32) -> Vector3;
+native func BwmsNodeSetupSetPreboost(sector: ref<IScriptable>, index: Int32, x: Float, y: Float, z: Float) -> Bool;
+native func BwmsNodeSetupSetIndex(sector: ref<IScriptable>, index: Int32, value: Uint16) -> Bool;
+native func BwmsNodeSetupVector(sector: ref<IScriptable>, index: Int32, field: Int32) -> Vector4;
+native func BwmsNodeSetupTransform(sector: ref<IScriptable>, index: Int32) -> Transform;
+native func BwmsNodeSetupSetGeometry(sector: ref<IScriptable>, index: Int32, field: Int32, first: Vector4, second: Vector4) -> Bool;
+native func BwmsNodeSetupGlobalIdFromHash(hash: Uint64) -> GlobalNodeID;
+native func BwmsNodeSetupGlobalIdToHash(id: GlobalNodeID) -> Uint64;
+
+public enum worldNodeFlag {
+    BoostedToPrefabDistance = 1,
+    AllowForceStreamIn = 2,
+    Interior = 4,
+    NoCollision = 8,
+    Quest = 16,
+    PrefabProxyMesh = 32,
+    Building = 64,
+    Decoration = 128,
+    Road = 256,
+    Terrain = 512,
+    VisualFluff = 1024,
+    ExludedOnConsole = 2048,
+    Is2DCheck = 4096,
+    IsCullable = 8192,
+    ForceCulledAlways = 16384,
+    ForceCulledNearPeripheral = 32768,
+    AdvertisementBillboardEntity = 65536,
+    GlobalIllumination = 131072,
+    FallbackDrop = 262144,
+    AllowDistanceBoosting = 524288,
+    ExludedOnNextGenConsoles = 1048576,
+}
+
+public enum worldStreamingDataGroup {
+    Base = 0,
+    EP1 = 1,
+}
+
+public class WorldNodeSetupWrapper extends IScriptable {
+    private let m_sector: ref<BwmsSerializable>;
+    private let m_index: Int32;
+
+    public static func FromSector(sector: ref<BwmsSerializable>, index: Int32) -> ref<WorldNodeSetupWrapper> {
+        if !IsDefined(sector) || index < 0 || index >= BwmsNodeSetupCount(sector) {
+            return null;
+        };
+        let result: ref<WorldNodeSetupWrapper> = new WorldNodeSetupWrapper();
+        result.m_sector = sector;
+        result.m_index = index;
+        return result;
+    }
+
+    public func GetFlags() -> Uint32 {
+        return Cast<Uint32>(this.Read(0));
+    }
+
+    public func SetFlags(value: Uint32) -> Void {
+        this.Write(0, Cast<Uint64>(value));
+    }
+
+    public func HasFlag(flag: worldNodeFlag) -> Bool {
+        let mask: Uint32 = Cast<Uint32>(EnumInt(flag));
+        return (this.GetFlags() & mask) == mask;
+    }
+
+    public func SetFlag(flag: worldNodeFlag) -> Void {
+        BwmsNodeSetupWrite(this.m_sector, this.m_index, 0, Cast<Uint64>(EnumInt(flag)), 1);
+    }
+
+    public func ClearFlag(flag: worldNodeFlag) -> Void {
+        BwmsNodeSetupWrite(this.m_sector, this.m_index, 0, Cast<Uint64>(EnumInt(flag)), 2);
+    }
+
+    public func GetStreamingPriority() -> Uint8 {
+        return Cast<Uint8>(this.Read(1));
+    }
+
+    public func SetStreamingPriority(value: Uint8) -> Void {
+        this.Write(1, Cast<Uint64>(value));
+    }
+
+    public func GetTimeOfDayVisibilityMask() -> Uint16 {
+        return Cast<Uint16>(this.Read(2));
+    }
+
+    public func SetTimeOfDayVisibilityMask(value: Uint16) -> Void {
+        this.Write(2, Cast<Uint64>(value));
+    }
+
+    public func GetInnerNodeIndex() -> Uint32 {
+        return Cast<Uint32>(this.Read(3));
+    }
+
+    public func SetInnerNodeIndex(value: Uint32) -> Void {
+        this.Write(3, Cast<Uint64>(value));
+    }
+
+    public func GetInstanceIndex() -> Uint32 {
+        return this.GetInnerNodeIndex();
+    }
+
+    public func SetInstanceIndex(value: Uint32) -> Void {
+        this.SetInnerNodeIndex(value);
+    }
+
+    public func GetDataGroup() -> worldStreamingDataGroup {
+        return IntEnum<worldStreamingDataGroup>(Cast<Int32>(this.Read(4)));
+    }
+
+    public func SetDataGroup(value: worldStreamingDataGroup) -> Void {
+        this.Write(4, Cast<Uint64>(EnumInt(value)));
+    }
+
+    public func GetNodeIndex() -> Uint16 {
+        return Cast<Uint16>(this.Read(5));
+    }
+
+    public func SetNodeIndex(value: Uint16) -> Void {
+        BwmsNodeSetupSetIndex(this.m_sector, this.m_index, value);
+    }
+
+    public func GetTransform() -> Transform {
+        return BwmsNodeSetupTransform(this.m_sector, this.m_index);
+    }
+
+    public func SetTransform(value: Transform) -> Void {
+        let q: Quaternion = value.orientation;
+        let orientacao: Vector4 = Vector4(q.i, q.j, q.k, q.r);
+        BwmsNodeSetupSetGeometry(this.m_sector, this.m_index, 7, value.position, orientacao);
+    }
+
+    public func GetPosition() -> Vector4 {
+        return this.ReadVector(0);
+    }
+
+    public func SetPosition(value: Vector4) -> Void {
+        this.WriteVector(0, value);
+    }
+
+    public func GetOrientation() -> Quaternion {
+        let v: Vector4 = this.ReadVector(1);
+        return Quaternion(v.X, v.Y, v.Z, v.W);
+    }
+
+    public func SetOrientation(value: Quaternion) -> Void {
+        this.WriteVector(1, Vector4(value.i, value.j, value.k, value.r));
+    }
+
+    public func GetScale() -> Vector3 {
+        return this.ReadVector3(2);
+    }
+
+    public func SetScale(value: Vector3) -> Void {
+        this.WriteVector3(2, value);
+    }
+
+    public func GetNodeRef() -> NodeRef {
+        let hash: Uint64 = this.Read(6);
+        return BwmsHashToNodeRef(hash);
+    }
+
+    public func SetNodeRef(value: NodeRef) -> Void {
+        let hash: Uint64 = BwmsNodeRefToHash(value);
+        this.Write(6, hash);
+    }
+
+    public func GetGlobalNodeID() -> GlobalNodeID {
+        let hash: Uint64 = this.Read(6);
+        return BwmsNodeSetupGlobalIdFromHash(hash);
+    }
+
+    public func SetGlobalNodeID(value: GlobalNodeID) -> Void {
+        let hash: Uint64 = BwmsNodeSetupGlobalIdToHash(value);
+        this.Write(6, hash);
+    }
+
+    public func GetProxyNodeID() -> GlobalNodeID {
+        let hash: Uint64 = this.Read(7);
+        return BwmsNodeSetupGlobalIdFromHash(hash);
+    }
+
+    public func SetProxyNodeID(value: GlobalNodeID) -> Void {
+        let hash: Uint64 = BwmsNodeSetupGlobalIdToHash(value);
+        this.Write(7, hash);
+    }
+
+    public func GetStreamingPosition() -> Vector3 {
+        return this.ReadVector3(3);
+    }
+
+    public func SetStreamingPosition(value: Vector3) -> Void {
+        this.WriteVector3(3, value);
+    }
+
+    public func GetStreamingDistance() -> Float {
+        let v: Vector4 = this.ReadVector(4);
+        return v.X;
+    }
+
+    public func SetStreamingDistance(value: Float) -> Void {
+        this.WriteVector(4, Vector4(value, 0.0, 0.0, 0.0));
+    }
+
+    public func GetSecondaryRefPointPosition() -> Vector3 {
+        return this.ReadVector3(5);
+    }
+
+    public func SetSecondaryRefPointPosition(value: Vector3) -> Void {
+        this.WriteVector3(5, value);
+    }
+
+    public func GetSecondaryRefPointDistance() -> Float {
+        let v: Vector4 = this.ReadVector(6);
+        return v.X;
+    }
+
+    public func SetSecondaryRefPointDistance(value: Float) -> Void {
+        this.WriteVector(6, Vector4(value, 0.0, 0.0, 0.0));
+    }
+
+    public func GetPreboostStreamingRefPointPosition() -> Vector3 {
+        return BwmsNodeSetupPreboost(this.m_sector, this.m_index);
+    }
+
+    public func SetPreboostStreamingRefPointPosition(value: Vector3) -> Void {
+        BwmsNodeSetupSetPreboost(this.m_sector, this.m_index, value.X, value.Y, value.Z);
+    }
+
+    private func Read(field: Int32) -> Uint64 {
+        return BwmsNodeSetupRead(this.m_sector, this.m_index, field);
+    }
+
+    private func Write(field: Int32, value: Uint64) -> Void {
+        BwmsNodeSetupWrite(this.m_sector, this.m_index, field, value, 0);
+    }
+
+    private func ReadVector(field: Int32) -> Vector4 {
+        return BwmsNodeSetupVector(this.m_sector, this.m_index, field);
+    }
+
+    private func ReadVector3(field: Int32) -> Vector3 {
+        let v: Vector4 = this.ReadVector(field);
+        return Vector3(v.X, v.Y, v.Z);
+    }
+
+    private func WriteVector(field: Int32, value: Vector4) -> Void {
+        let vazio: Vector4;
+        BwmsNodeSetupSetGeometry(this.m_sector, this.m_index, field, value, vazio);
+    }
+
+    private func WriteVector3(field: Int32, value: Vector3) -> Void {
+        this.WriteVector(field, Vector4(value.X, value.Y, value.Z, 0.0));
+    }
+}
 
 public class BwmsWorldNodeSetup extends IScriptable {
     private let m_path: String;

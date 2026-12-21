@@ -12,7 +12,7 @@ const USAGE: &str = "\
 bwms mods — checagem dos scripts do jogo (macOS)
 
 USO:
-    bwms mods checar [game] [--extra <pasta>]  compila os scripts sem tocar no cache, mostra os erros (com dicas)
+    bwms mods checar [game] [--extra <pasta>]  checa r6/scripts, Mods/ e os scripts extras sem tocar no cache
                                                e aponta arquivo e linha de cada native func que nenhum dylib registra
 
 [game] = raiz do jogo; default = $CP77_DIR ou o caminho Steam conhecido.

@@ -78,7 +78,11 @@ pub fn resolve_cname(hash: u64) -> String {
     }
     unsafe {
         type Get = unsafe extern "C" fn(u64) -> *const i8;
-        let get: Get = core::mem::transmute(crate::rebase(VM_CNAMEPOOL_GET));
+        let endereco = crate::rebase(VM_CNAMEPOOL_GET);
+        if endereco.is_null() {
+            return String::new();
+        }
+        let get: Get = core::mem::transmute(endereco);
         let p = get(hash);
         if p.is_null() || !crate::memoria::is_readable(p as *const std::ffi::c_void, 1) {
             return String::new();
@@ -95,7 +99,11 @@ const VM_CNAME_REGISTRAR: u64 = 0x1_04e3_89d0;
 pub fn registrar_no_pool(nome: &str) -> u64 {
     let Ok(texto) = std::ffi::CString::new(nome) else { return 0 };
     unsafe {
-        let registrar: unsafe extern "C" fn(*const i8) -> u64 = core::mem::transmute(crate::rebase(VM_CNAME_REGISTRAR));
+        let endereco = crate::rebase(VM_CNAME_REGISTRAR);
+        if endereco.is_null() {
+            return 0;
+        }
+        let registrar: unsafe extern "C" fn(*const i8) -> u64 = core::mem::transmute(endereco);
         registrar(texto.as_ptr())
     }
 }
@@ -122,6 +130,12 @@ pub fn name_of(hash: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_nativo_indisponivel_fora_do_jogo() {
+        assert!(resolve_cname(cname("gameStatsSystem")).is_empty());
+        assert_eq!(registrar_no_pool("bwms-pool-offline"), 0);
+    }
 
     #[test]
     fn vetor_padrao_fnv() {

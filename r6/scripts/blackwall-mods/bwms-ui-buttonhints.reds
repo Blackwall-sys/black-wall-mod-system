@@ -1,22 +1,3 @@
-// bwms-ui-buttonhints.reds — a barra de dicas de botão do próprio jogo dentro de qualquer widget de mod.
-//
-// A barra é a do jogo: biblioteca `base\gameplay\gui\common\buttonhints.inkwidget`, item `Root`, controller vanilla `ButtonHints`. Ela já
-// sabe desenhar o ícone certo da ação pro dispositivo em uso (teclado ou controle), localizar o rótulo e se parecer com as telas do jogo.
-// O que falta a um mod é criar a barra dentro do widget DELE e mexer nela depois — é isso que este arquivo dá.
-//
-// Como:
-//   - `Spawn(controller, pai)` cria a barra direto no pai. Primeiro pelo `SpawnFromExternal` do game controller que o mod já tem na mão, que
-//     só funciona quando a biblioteca da barra é dependência da biblioteca desse controller. Na raiz do HUD não é: o síncrono deu nulo (boot
-//     253), continuou nulo mesmo com a biblioteca carregada pelo loader do motor, e o `AsyncSpawnFromExternal` respondeu com widget nulo
-//     (boots 254 e 256). Na falta, a barra nasce de uma barra viva do jogo na árvore do controller, pelo `SpawnFromLocal` do controller dela —
-//     pra ela a biblioteca é local (boot 256, HUD). `SpawnPath()` diz qual via criou. A barra nasce montada na árvore e o dono dela é o pai;
-//     não há molde guardado, serviço global nem gancho em tela do jogo.
-//   - O objeto devolvido só guarda referências fracas. O mod segura o objeto se quiser mexer depois; soltar o objeto não apaga a barra.
-//   - `Lock` congela a barra: inclusões e remoções são ignoradas até `Unlock` (um popup não tem as dicas trocadas por baixo dele).
-//   - `SetStyle(n"popup")` dá o espaçamento e o texto dos rodapés de popup do jogo; `n""` volta ao padrão.
-//   - `ActionKey(action)` devolve o nome do ícone que o jogo resolveu pra ação no dispositivo atual, lido do `inkInputDisplayController`
-//     de um item da própria barra.
-
 @addMethod(ButtonHintListItem)
 public func BwmsInputDisplay() -> wref<inkInputDisplayController> {
     return this.m_buttonHint;
@@ -36,8 +17,6 @@ public class BwmsButtonHints extends IScriptable {
     private let m_travada: Bool;
     private let m_estilo: CName;
     private let m_via: Int32;
-
-    // --- Criação -------------------------------------------------------------------------------------------------------------------------
 
     public static func Spawn(controller: ref<inkGameController>, parent: ref<inkCompoundWidget>) -> ref<BwmsButtonHints> {
         if !IsDefined(controller) || !IsDefined(parent) {
@@ -63,12 +42,10 @@ public class BwmsButtonHints extends IScriptable {
         return h;
     }
 
-    // Qual via criou a barra: 1 `SpawnFromExternal` direto, 2 a partir de uma barra viva do jogo na árvore do controller; 0 no `Wrap`.
     public func SpawnPath() -> Int32 {
         return this.m_via;
     }
 
-    // A 1ª barra de dicas viva na árvore (busca em largura, até 4096 nós).
     private static func AcharBarra(raiz: ref<inkWidget>) -> ref<ButtonHints> {
         let fila: array<ref<inkWidget>>;
         if IsDefined(raiz) {
@@ -101,7 +78,6 @@ public class BwmsButtonHints extends IScriptable {
         return null;
     }
 
-    // Envolve uma barra que já existe (a de uma tela do jogo, ou uma criada pelo mod de outro jeito).
     public static func Wrap(root: ref<inkWidget>) -> ref<BwmsButtonHints> {
         if !IsDefined(root) {
             return null;
@@ -130,7 +106,6 @@ public class BwmsButtonHints extends IScriptable {
         return this.m_barra;
     }
 
-    // Tira a barra do pai. Depois disto o objeto fica inválido.
     public func Destroy() -> Void {
         let raiz: ref<inkWidget> = this.m_raiz;
         let pai: ref<inkWidget> = BwmsWidgetFind.Parent(raiz);
@@ -142,8 +117,6 @@ public class BwmsButtonHints extends IScriptable {
         this.m_barra = null;
     }
 
-    // --- Dicas ---------------------------------------------------------------------------------------------------------------------------
-
     public func Add(action: CName, label: String) -> Void {
         if this.m_travada || !IsDefined(this.m_barra) {
             return;
@@ -152,7 +125,6 @@ public class BwmsButtonHints extends IScriptable {
         this.EstilizarItem(this.Item(action));
     }
 
-    // Rótulo por chave de localização.
     public func AddLocalized(action: CName, labelKey: CName) -> Void {
         if this.m_travada || !IsDefined(this.m_barra) {
             return;
@@ -161,7 +133,6 @@ public class BwmsButtonHints extends IScriptable {
         this.EstilizarItem(this.Item(action));
     }
 
-    // Dica de "segurar" (o jogo prefixa o rótulo com o texto de segurar).
     public func AddHold(action: CName, labelKey: CName) -> Void {
         if this.m_travada || !IsDefined(this.m_barra) {
             return;
@@ -170,7 +141,6 @@ public class BwmsButtonHints extends IScriptable {
         this.EstilizarItem(this.Item(action));
     }
 
-    // A dica de girar o personagem das telas de inventário e espelho.
     public func AddRotate() -> Void {
         if this.m_travada || !IsDefined(this.m_barra) {
             return;
@@ -197,7 +167,6 @@ public class BwmsButtonHints extends IScriptable {
         return IsDefined(item);
     }
 
-    // Quantas dicas a barra mostra (a de girar conta).
     public func Count() -> Int32 {
         let holder: ref<inkCompoundWidget> = this.Holder();
         if !IsDefined(holder) {
@@ -205,8 +174,6 @@ public class BwmsButtonHints extends IScriptable {
         };
         return holder.GetNumChildren();
     }
-
-    // --- Visibilidade e trava ------------------------------------------------------------------------------------------------------------
 
     public func Show() -> Void {
         if IsDefined(this.m_barra) {
@@ -239,8 +206,6 @@ public class BwmsButtonHints extends IScriptable {
         return this.m_travada;
     }
 
-    // --- Estilo --------------------------------------------------------------------------------------------------------------------------
-
     public func SetStyle(style: CName) -> Void {
         this.m_estilo = style;
         let holder: ref<inkCompoundWidget> = this.Holder();
@@ -267,10 +232,6 @@ public class BwmsButtonHints extends IScriptable {
         return this.m_estilo;
     }
 
-    // --- Tecla da ação -------------------------------------------------------------------------------------------------------------------
-
-    // Nome do ícone que o jogo mostra pra ação no dispositivo atual (a parte da textura do ícone de entrada). Usa o item da ação se a barra
-    // já tiver um; senão põe um item provisório e tira em seguida (se a barra estiver travada, não põe e devolve vazio).
     public func ActionKey(action: CName) -> String {
         if !IsDefined(this.m_barra) {
             return "";
@@ -304,8 +265,6 @@ public class BwmsButtonHints extends IScriptable {
         return nome;
     }
 
-    // --- Interno -------------------------------------------------------------------------------------------------------------------------
-
     private func Holder() -> ref<inkCompoundWidget> {
         if !IsDefined(this.m_barra) {
             return null;
@@ -338,7 +297,6 @@ public class BwmsButtonHints extends IScriptable {
         return null;
     }
 
-    // Só o estilo `popup` mexe no rótulo (corpo 38, o do rodapé de popup do jogo); voltar a `n""` não desfaz o que já foi aplicado.
     private func EstilizarItem(item: ref<ButtonHintListItem>) -> Void {
         if !IsDefined(item) || NotEquals(this.m_estilo, n"popup") {
             return;

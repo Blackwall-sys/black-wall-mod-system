@@ -280,6 +280,14 @@ pub fn map_macos_keycode_to_einputkey(kc: i32, ch: Option<char>) -> i32 {
         120 => 113, // F2       -> IK_F2
         99 => 114,  // F3       -> IK_F3
         118 => 115, // F4       -> IK_F4
+        96 => 116,  // F5       -> IK_F5
+        97 => 117,  // F6       -> IK_F6
+        98 => 118,  // F7       -> IK_F7
+        100 => 119, // F8       -> IK_F8
+        101 => 120, // F9       -> IK_F9
+        109 => 121, // F10      -> IK_F10
+        103 => 122, // F11      -> IK_F11
+        111 => 123, // F12      -> IK_F12
         _ => 0,     // IK_None — não mapeado
     }
 }

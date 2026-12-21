@@ -58,7 +58,10 @@ pub const RESOURCE_PATCH: Tabela = Tabela {
 };
 pub const RESFIXES: Tabela = Tabela { arquivo: "bwms-resfixes.txt", formato: "<resource> | names|paths|context | <old ou parâmetro> | <new ou valor>" };
 pub const RESSCOPES: Tabela = Tabela { arquivo: "bwms-resscopes.txt", formato: "<hash do caminho do escopo> | <caminho do alvo>" };
-pub const CUSTOMIZATIONS: Tabela = Tabela { arquivo: "bwms-customizations.txt", formato: "<male|female> | <caminho do recurso>" };
+pub const CUSTOMIZATIONS: Tabela = Tabela {
+    arquivo: "bwms-customizations.txt",
+    formato: "<male|female> | <caminho do recurso>; bodyType | <nome>",
+};
 
 /// As 9, na ordem em que o install as grava.
 pub const TODAS: [Tabela; 9] = [RESLINK, STREAMING, QUESTPHASE, JOURNAL, LOCALIZACAO, RESOURCE_PATCH, RESFIXES, RESSCOPES, CUSTOMIZATIONS];
@@ -380,6 +383,61 @@ impl<'a> Customizacao<'a> {
 
     pub fn gravar(&self, out: &mut String) {
         gravar_colunas(out, &[if self.feminino { "female" } else { "male" }, self.caminho]);
+    }
+}
+
+/// Tipo de corpo declarado por `player.bodyTypes`.
+pub struct TipoDeCorpo<'a> {
+    pub nome: &'a str,
+}
+
+impl<'a> TipoDeCorpo<'a> {
+    pub fn ler(c: &[&'a str]) -> Option<Self> {
+        let ["bodyType", nome] = *c else { return None };
+        Self::valido(nome).then_some(Self { nome })
+    }
+
+    pub fn valido(nome: &str) -> bool {
+        !matches!(nome, "" | "None") && !nome.contains(['|', '\r', '\n', '\0'])
+    }
+
+    pub fn gravar(&self, out: &mut String) {
+        gravar_colunas(out, &["bodyType", self.nome]);
+    }
+}
+
+/// Definição adicional de olhos, com nome único na lista do personagem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OlhoExtra<'a> {
+    pub feminino: bool,
+    pub caminho: &'a str,
+    pub aparencia: &'a str,
+    pub icone: &'a str,
+}
+
+impl<'a> OlhoExtra<'a> {
+    pub fn ler(c: &[&'a str]) -> Option<Self> {
+        let [variante, caminho, aparencia, icone] = *c else { return None };
+        let feminino = match variante {
+            "female-eye" => true,
+            "male-eye" => false,
+            _ => return None,
+        };
+        let descricao = Self { feminino, caminho, aparencia, icone };
+        descricao.valida().then_some(descricao)
+    }
+
+    pub fn valida(&self) -> bool {
+        let coluna = |s: &str| !s.contains(['|', '\r', '\n', '\0']);
+        self.caminho.get(self.caminho.len().saturating_sub(4)..).is_some_and(|ext| ext.eq_ignore_ascii_case(".app"))
+            && !self.aparencia.is_empty()
+            && self.aparencia != "None"
+            && self.aparencia.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && [self.caminho, self.icone].into_iter().all(coluna)
+    }
+
+    pub fn gravar(&self, out: &mut String) {
+        gravar_colunas(out, &[if self.feminino { "female-eye" } else { "male-eye" }, self.caminho, self.aparencia, self.icone]);
     }
 }
 

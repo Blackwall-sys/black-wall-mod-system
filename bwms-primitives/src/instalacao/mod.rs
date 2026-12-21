@@ -12,6 +12,7 @@
 
 pub mod apply;
 pub mod classify;
+pub mod input;
 pub mod localizacao;
 pub mod migracao;
 pub mod tabelas_de_runtime;

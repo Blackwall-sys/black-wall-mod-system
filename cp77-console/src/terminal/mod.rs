@@ -7,6 +7,7 @@ pub(crate) mod catalogo;
 
 /// Primitivas de desenho compartilhadas pelo splash, pelo terminal e pelo overlay: fonte, atlas e malha de vértices (ver o módulo).
 pub(crate) mod malha_de_desenho;
+mod glifos_chineses;
 
 /// Atalho que abre e fecha o terminal, gravado pela aba Mods no `bwms.toml`.
 pub(crate) mod atalho;

@@ -1,5 +1,3 @@
-// Genealogia e nome dos records que os mods criam (o TweakDB do jogo só guarda o hash): se o record é original (não foi criado por mod), o
-// primeiro ancestral original de um clone, os clones de um record em qualquer geração (por contagem e índice) e o nome legível de um id.
 native func BwmsTweakIsOriginalRecord(id: TweakDBID) -> Bool;
 native func BwmsTweakGetOriginalParent(id: TweakDBID) -> TweakDBID;
 native func BwmsTweakGetDescendantCount(id: TweakDBID) -> Int32;

@@ -328,13 +328,130 @@ unsafe fn funcao(ty: *mut c_void, nome: &str) -> Option<crate::rtti::ResolvedFn>
     crate::rtti::resolve_in_class(ty, nome)
 }
 
+/// O CET aceita `instancia.GetXxxSystem()`. Em Redscript, o getter é estático e o primeiro argumento é a instância do jogo.
+fn getter_da_instancia(
+    lua: &bwms_lua::Lua,
+    s: &Struct,
+    chamar_getter: impl Fn(&bwms_lua::Lua, &[bwms_lua::Value]) -> bwms_lua::Result<bwms_lua::Value> + 'static,
+) -> bwms_lua::Result<bwms_lua::Function> {
+    let tipo = s.tipo;
+    let receptor = lua.create_userdata(Struct { tipo, bytes: s.bytes.clone() })?;
+    lua.create_function(move |lua, args: bwms_lua::MultiValue| {
+        let mut args: Vec<_> = args.into_iter().collect();
+        let instancia_passada = matches!(
+            args.first(),
+            Some(bwms_lua::Value::UserData(ud)) if ud.borrow::<Struct>().is_ok_and(|s| s.tipo == tipo)
+        );
+        if !instancia_passada {
+            args.insert(0, bwms_lua::Value::UserData(receptor.clone()));
+        }
+        chamar_getter(lua, &args)
+    })
+}
+
+pub(super) unsafe fn raycast_de_grupo_do_cet(
+    lua: &bwms_lua::Lua,
+    queries: Handle,
+    args: &[bwms_lua::Value],
+) -> bwms_lua::Result<bwms_lua::MultiValue> {
+    use bwms_lua::{Error, MultiValue, Value};
+    let func = crate::registry()
+        .map(|reg| crate::rtti::resolve_global_function_robust(reg, "BwmsRaycastByCollisionGroup"))
+        .filter(|func| !func.is_null())
+        .ok_or_else(|| Error::RuntimeError("SyncRaycastByCollisionGroup: ponte redscript indisponível".into()))?;
+    let rf = crate::rtti::ResolvedFn { func, ret_type: crate::rtti::ret_type_of(func), is_static: true };
+    let mut entradas = Vec::with_capacity(args.len() + 1);
+    entradas.push(Value::UserData(lua.create_userdata(queries)?));
+    entradas.extend_from_slice(args);
+    let Value::UserData(retorno) = chamar(lua, &rf, std::ptr::null_mut(), &entradas)? else {
+        return Err(Error::RuntimeError("SyncRaycastByCollisionGroup: retorno da ponte indisponível".into()));
+    };
+    let resultado = retorno.borrow::<Struct>()?;
+    let ler = |nome: &str| {
+        let (tipo, offset) = campo(resultado.tipo, nome)
+            .ok_or_else(|| Error::RuntimeError(format!("SyncRaycastByCollisionGroup: campo {nome} indisponível")))?;
+        ler_valor(lua, resultado.bytes.as_ptr().add(offset as usize), tipo)
+    };
+    Ok(MultiValue::from_vec(vec![ler("hit")?, ler("trace")?]))
+}
+
+#[cfg(test)]
+#[test]
+fn getter_lua_aceita_instancia_implicita_e_explicita() {
+    use bwms_lua::Value;
+
+    let lua = bwms_lua::Lua::new();
+    let tipo = std::ptr::null_mut();
+    let instancia = Struct { tipo, bytes: vec![17] };
+    let getter = getter_da_instancia(&lua, &instancia, |_, args| match args {
+        [Value::UserData(ud), Value::Integer(num)] => {
+            Ok(Value::Integer(i64::from(ud.borrow::<Struct>()?.bytes[0]) + num))
+        }
+        _ => panic!("argumentos do getter: {args:?}"),
+    }).expect("getter");
+    lua.globals().set("getter", getter).expect("getter global");
+    lua.globals().set("outra", lua.create_userdata(Struct { tipo, bytes: vec![29] }).expect("outra instância"))
+        .expect("instância explícita");
+    let valores = lua.load("return getter(2), getter(outra, 3)").call::<(i64, i64)>(()).expect("chamadas Lua");
+    assert_eq!(valores, (19, 32));
+}
+
+#[cfg(test)]
+#[test]
+fn quaternion_zerado_do_jb_tem_igualdade_por_valor() {
+    extern "C" fn quaternion(_: *mut c_void) -> u64 {
+        crate::cname::cname("Quaternion")
+    }
+    let lua = bwms_lua::Lua::new();
+    let vtable = [0, 0, quaternion as *const () as usize];
+    let mut rtti = [vtable.as_ptr() as usize, 0, 0];
+    let tipo = rtti.as_mut_ptr().cast();
+    for (nome, valores) in [
+        ("sem_rotacao", [0.0_f32, -0.0, 0.0, 0.0]),
+        ("zero", [0.0, 0.0, 0.0, 0.0]),
+        ("identidade", [0.0, 0.0, 0.0, 1.0]),
+        ("invalido", [f32::NAN, 0.0, 0.0, 0.0]),
+    ] {
+        lua.globals().set(nome, lua.create_userdata(Struct {
+            tipo,
+            bytes: valores.into_iter().flat_map(f32::to_le_bytes).collect(),
+        }).expect("quaternion")).expect("global");
+    }
+    lua.load(r#"
+        assert(sem_rotacao == zero)
+        assert(identidade ~= zero)
+        assert(invalido ~= zero)
+    "#).exec().expect("comparação usada pelo JB");
+}
+
 impl bwms_lua::UserData for Struct {
     fn add_methods<M: bwms_lua::UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(bwms_lua::MetaMethod::Eq, |_, s, outro: bwms_lua::AnyUserData| {
+            let Ok(outro) = outro.borrow::<Struct>() else { return Ok(false); };
+            if s.tipo != outro.tipo || s.bytes.len() != 16 || outro.bytes.len() != 16
+                || unsafe { crate::rtti::type_name_getname(s.tipo) } != crate::cname::cname("Quaternion")
+            {
+                return Ok(false);
+            }
+            // Igualdade numérica campo a campo, como no CET (incluindo -0.0 == 0.0).
+            let (esq, _) = s.bytes.as_chunks::<4>();
+            let (dir, _) = outro.bytes.as_chunks::<4>();
+            Ok(esq.iter().zip(dir).all(|(a, b)| f32::from_le_bytes(*a) == f32::from_le_bytes(*b)))
+        });
         m.add_meta_method(bwms_lua::MetaMethod::Index, |lua, s, chave: String| unsafe {
             if let Some((ct, off)) = campo(s.tipo, &chave) {
                 return ler_valor(lua, s.bytes.as_ptr().add(off as usize), ct);
             }
             match funcao(s.tipo, &chave) {
+                Some(rf) if rf.is_static
+                    && crate::rtti::type_name_getname(s.tipo) == crate::cname::cname("ScriptGameInstance")
+                    && crate::rtti::fn_param_itype(rf.func, 0) == s.tipo =>
+                {
+                    let f = getter_da_instancia(lua, s, move |lua, args| {
+                        chamar(lua, &rf, std::ptr::null_mut(), args)
+                    })?;
+                    Ok(bwms_lua::Value::Function(f))
+                }
                 // Método da struct: `v:Metodo(...)`. Estática recebe a própria struct como 1º argumento; de instância, os bytes são o `this`.
                 Some(rf) => {
                     let tipo = s.tipo;
@@ -392,10 +509,20 @@ impl bwms_lua::UserData for Tipo {
             match funcao(ty, &chave) {
                 // `Tipo.Estatica(...)` e `GetSingleton('Tipo'):Estatica(...)`: o `:` passa o próprio `Tipo` como 1º argumento, que sai.
                 Some(rf) => {
+                    let eixo_angulo = chave == "SetAxisAngle" && crate::rtti::type_name_getname(ty) == crate::cname::cname("Quaternion");
                     let f = lua.create_function(move |lua, args: bwms_lua::MultiValue| {
                         let mut args: Vec<bwms_lua::Value> = args.into_iter().collect();
                         if matches!(args.first(), Some(bwms_lua::Value::UserData(ud)) if ud.is::<Tipo>()) {
                             args.remove(0);
+                        }
+                        // O CET devolve o parâmetro out de SetAxisAngle quando o Lua passa só eixo e ângulo.
+                        if eixo_angulo && args.len() == 2 {
+                            let func = crate::registry()
+                                .map(|reg| crate::rtti::resolve_global_function_robust(reg, "BwmsQuaternionFromAxisAngle"))
+                                .filter(|func| !func.is_null())
+                                .ok_or_else(|| bwms_lua::Error::RuntimeError("Quaternion.SetAxisAngle: ponte redscript indisponível".into()))?;
+                            let ponte = crate::rtti::ResolvedFn { func, ret_type: crate::rtti::ret_type_of(func), is_static: true };
+                            return chamar(lua, &ponte, std::ptr::null_mut(), &args);
                         }
                         let rf = crate::rtti::ResolvedFn { func: rf.func, ret_type: rf.ret_type, is_static: rf.is_static };
                         // Contexto do `GetSingleton`: o sistema desse tipo no `GameInstance` (`SingletonReference::GetHandle`); tipo que não é
@@ -435,11 +562,13 @@ pub(crate) unsafe fn funcao_do_jogo(nome: &str) -> Option<crate::rtti::ResolvedF
     if nome == "GetSystemRequestsHandler" {
         return crate::rtti::resolve_func(reg, "inkMenuScenario", nome);
     }
-    let f = crate::rtti::resolve_global_function_robust(reg, nome);
-    if !f.is_null() {
-        return Some(crate::rtti::ResolvedFn { func: f, ret_type: crate::rtti::ret_type_of(f), is_static: true });
-    }
-    crate::rtti::resolve_any(reg, &["ScriptGameInstance", "GameInstance", "gameScriptGameInstance"], nome)
+    crate::rtti::com_cache_de_game(nome, || {
+        let f = crate::rtti::resolve_global_function_robust(reg, nome);
+        if !f.is_null() {
+            return Some(crate::rtti::ResolvedFn { func: f, ret_type: crate::rtti::ret_type_of(f), is_static: true });
+        }
+        crate::rtti::resolve_any(reg, &["ScriptGameInstance", "GameInstance", "gameScriptGameInstance"], nome)
+    })
 }
 
 /// `EnumValueToName(enum, valor)`: `{ value = "Nome" }`, ou `nil` sem o membro.

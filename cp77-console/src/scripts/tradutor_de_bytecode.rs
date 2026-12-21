@@ -900,10 +900,16 @@ mod teste {
     }
 
     /// O que a função do teste E2E exige da tradução: as referências que ela tem e o nome de cada
-    /// alvo (é por nome que a resolução acontece). Roda contra o blob do jogo, sem tocar no jogo.
+    /// alvo (é por nome que a resolução acontece). A função de prova pode ser compilada à parte.
     #[test]
     fn referencias_da_funcao_do_teste() {
-        let Some(b) = blob_do_jogo() else { return };
+        let b = match std::env::var_os("BWMS_TESTE_TROCA_BLOB") {
+            Some(caminho) => blob::ler(std::path::Path::new(&caminho)).expect("cache da prova de tradução"),
+            None => match blob_do_jogo() {
+                Some(b) => b,
+                None => return,
+            },
+        };
         let Some(i) = (0..b.defs.len()).find(|&i| {
             b.defs[i].tipo == blob::TIPO_FUNCAO && b.nome(b.defs[i].nome).starts_with("BwmsTrocaValor;")
         }) else {

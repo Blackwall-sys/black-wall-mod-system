@@ -1,12 +1,3 @@
-// bwms-journalmanager.reds — entradas do `JournalManager`.
-//
-// A forma genérica `@addMethod(JournalManager) public native func GetEntries(request: script_ref<JournalRequestContext>) ->
-// array<wref<JournalEntry>>` chamaria `Raw::JournalManager::GetEntries`, um RawFunc genérico
-// que decide a categoria por dentro; o endereço dele não está resolvido no Mac.
-//
-// Aqui, `BwmsGetEntries` recebe o `kind` explícito e despacha pro getter vanilla da categoria — `GetQuests`/`GetMetaQuests`/
-// `GetContacts`/`GetTarots`/`GetInternetSites`/`GetInternetPages`/`GetCodexCategories`/`GetBriefings`, todos `native const func` de
-// `redscript-src/core/systems/journalManager.script`. Só redscript, sem native do BWMS.
 public enum BwmsJournalKind {
     Quests = 0,
     MetaQuests = 1,

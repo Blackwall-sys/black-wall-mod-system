@@ -72,7 +72,7 @@ unsafe extern "C" fn caminho_servido(caminho: u64) -> u64 {
 }
 
 /// Gancho do `CheckResource`; a original fica em `ORIG_CHECK`. Responde pela união: o caminho do jogo pela original; a cópia pelo original dela;
-/// o pedido de `resource.link` pelo alvo dele. Quem quer saber se o caminho existe de fato no depot (a recusa de link por existência) pergunta à
+/// o pedido de `resource.link` pelo alvo dele, inclusive quando o alvo é uma cópia. Quem quer saber se o caminho existe de fato no depot pergunta à
 /// original, não a este gancho.
 unsafe extern "C" fn check(depot: *mut c_void, caminho: u64) -> u8 {
     let original: unsafe extern "C" fn(*mut c_void, u64) -> u8 = core::mem::transmute(crate::ganchos::original_publicado(&ORIG_CHECK));
@@ -80,7 +80,12 @@ unsafe extern "C" fn check(depot: *mut c_void, caminho: u64) -> u8 {
     if r != 0 {
         return r;
     }
-    match original_de(caminho).or_else(|| crate::arquivos_do_jogo::reslink_alvo(caminho)) {
+    // O loader troca o link antes de RequestResource, que serve os bytes do original da cópia.
+    let servido = original_de(caminho).or_else(|| {
+        let alvo = crate::arquivos_do_jogo::reslink_alvo(caminho)?;
+        Some(original_de(alvo).unwrap_or(alvo))
+    });
+    match servido {
         Some(outro) => original(depot, outro),
         None => 0,
     }
@@ -436,6 +441,43 @@ mod testes {
         assert_eq!([vanilla, copia, pedido].map(pelo_gancho), [1, 1, 1]);
         assert_eq!([vanilla, copia, pedido].map(pelo_original), [1, 0, 0]);
         assert_eq!([ausente, copia_de_ausente, pedido_de_ausente].map(pelo_gancho), [0, 0, 0]);
+    }
+
+    #[test]
+    fn patch_app_mantem_parte_servida_por_link_para_copia() {
+        use super::super::{A17_PROP_PARTSVALUES, mesclar_definicao, reslink_texto};
+        use crate::jogo::aparencia::APPDEF_PARTSVALUES_OFF;
+        use bwms_primitives::resource_path_hash;
+
+        let _trava = travar_tabelas_xl();
+        let xl = bwms_primitives::instalacao::xl::parse_xl(
+            "resource:\n  link:\n    bwms/teste_parte/pedido.ent: bwms/teste_parte/copia.ent\n    bwms/teste_parte/quebrado.ent: bwms/teste_parte/copia_ausente.ent\n  copy:\n    bwms/teste_parte/real.ent: [bwms/teste_parte/copia.ent]\n    bwms/teste_parte/ausente.ent: [bwms/teste_parte/copia_ausente.ent]\n",
+        ).unwrap();
+        let tabela = bwms_primitives::instalacao::tabelas_de_runtime::emit_reslink(&xl);
+        assert_eq!(reslink_texto(&tabela, false), 4);
+        unsafe extern "C" fn depot_falso(_depot: *mut c_void, caminho: u64) -> u8 {
+            u8::from(caminho == resource_path_hash("bwms/teste_parte/real.ent"))
+        }
+        let anterior = ORIG_CHECK.swap(depot_falso as *const () as u64, Ordering::Relaxed);
+        let pedido = resource_path_hash("bwms/teste_parte/pedido.ent");
+        let quebrado = resource_path_hash("bwms/teste_parte/quebrado.ent");
+        let mut saida = [0u64; 2];
+        let entrada = [pedido, quebrado];
+        let mut alvo = [0u64; 64];
+        let mut patch = [0u64; 64];
+        let off = APPDEF_PARTSVALUES_OFF / size_of::<u64>();
+        alvo[off..off + 2].copy_from_slice(&[saida.as_mut_ptr() as u64, 2]);
+        patch[off..off + 2].copy_from_slice(&[entrada.as_ptr() as u64, (2 << 32) | 2]);
+
+        let aplicados = unsafe {
+            mesclar_definicao(alvo.as_mut_ptr().cast(), patch.as_ptr().cast(), A17_PROP_PARTSVALUES, |parte| {
+                check(core::ptr::null_mut(), parte) != 0
+            })
+        };
+        ORIG_CHECK.store(anterior, Ordering::Relaxed);
+        assert_eq!(aplicados, [1, 0, 0, 0]);
+        assert_eq!(saida[0], pedido);
+        assert_eq!(alvo[off + 1] >> 32, 1);
     }
 
     /// `apply-03`: a recarga troca a tabela de cópias inteira, com a regra de `adicionar_copia` (a cópia repetida fica com o último original, o caminho

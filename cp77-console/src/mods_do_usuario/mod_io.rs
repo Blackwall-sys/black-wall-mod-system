@@ -39,6 +39,7 @@ pub(crate) struct ModsDoModIo {
     pub(crate) luzes: Vec<ModStatus>,
     /// Uma linha `"<pt> / <en>"` por motivo, separadas por `\n`; vazio no verde.
     pub(crate) motivos: Vec<String>,
+    pub(crate) traducoes: super::TraducoesDosMotivos,
 }
 
 impl ModsDoModIo {
@@ -51,6 +52,7 @@ impl ModsDoModIo {
             archives: Vec::new(),
             luzes: Vec::new(),
             motivos: Vec::new(),
+            traducoes: super::TraducoesDosMotivos::new(),
         }
     }
 
@@ -75,6 +77,11 @@ impl ModsDoModIo {
         }
     }
 
+    pub(super) fn marcar_localizado(&mut self, i: usize, luz: ModStatus, motivo: super::MotivoLocalizado) {
+        self.marcar(i, luz, &motivo.original);
+        self.traducoes.insert(motivo.original, motivo.interface);
+    }
+
     /// Os ligados, na ordem em que o jogo os monta, com os archives: a entrada do mod.io na conta dos conflitos (`pasta_mods::conflitos`).
     pub(crate) fn na_ordem_de_carga(&self) -> Vec<(Caminho, String, Vec<PathBuf>)> {
         (0..self.len()).filter(|&i| self.ligados[i] == Some(true)).map(|i| (Caminho::ModIo, self.rotulos[i].clone(), self.archives[i].clone())).collect()
@@ -85,7 +92,7 @@ impl ModsDoModIo {
         let mut m = self.clone();
         for c in conflitos.iter().filter(|c| c.perde_no == Caminho::ModIo) {
             if let Some(i) = m.rotulos.iter().position(|r| *r == c.perde) {
-                m.marcar(i, ModStatus::Warning, &c.motivo_de_quem_perde());
+                m.marcar_localizado(i, ModStatus::Warning, c.motivo_de_quem_perde_localizado());
             }
         }
         m
@@ -120,9 +127,10 @@ struct Pecas {
     xls: Vec<PathBuf>,
     /// Os `.json` sem a extensão, para casar com o `.xl` de mesmo nome (`X.archive.xl` ↔ `X.archive.json`).
     jsons: HashSet<PathBuf>,
+    tweaks_json_nao_validados: Vec<PathBuf>,
     reds: usize,
     /// `.yaml`/`.yml`/`.tweak`: o carregador de tweaks do jogo só lê `*.json` (o binário não tem a string `yaml`, z020).
-    tweaks_de_texto: usize,
+    tweaks_de_texto: Vec<PathBuf>,
     redscripts: usize,
     luas: usize,
     dlls: usize,
@@ -137,9 +145,17 @@ fn pecas(pasta: &Path) -> Pecas {
             "xl" => p.xls.push(a),
             "json" if a.file_name().is_some_and(|n| n != "about.json") => {
                 p.jsons.insert(a.with_extension(""));
+                let em_tweaks = a.strip_prefix(pasta).is_ok_and(|relativo| {
+                    relativo.parent().is_some_and(|dir| dir.components().any(|c| c.as_os_str() == "tweaks"))
+                });
+                if em_tweaks && !std::fs::read_to_string(&a).is_ok_and(|texto| {
+                    bwms_primitives::json::ler(texto.strip_prefix('\u{feff}').unwrap_or(&texto)).is_ok()
+                }) {
+                    p.tweaks_json_nao_validados.push(a);
+                }
             }
             "reds" => p.reds += 1,
-            "yaml" | "yml" | "tweak" => p.tweaks_de_texto += 1,
+            "yaml" | "yml" | "tweak" => p.tweaks_de_texto.push(a),
             "redscripts" => p.redscripts += 1,
             "lua" => p.luas += 1,
             "dll" => p.dlls += 1,
@@ -147,6 +163,58 @@ fn pecas(pasta: &Path) -> Pecas {
         }
     }
     p
+}
+
+/// O pacote pode trazer o YAML de origem ao lado da configuração JSON para o jogo.
+fn tem_json_do_yaml(tweak: &Path, jsons: &HashSet<PathBuf>) -> bool {
+    use bwms_primitives::{json, tweaks::yaml};
+
+    let yaml = tweak.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml")
+    });
+    if !yaml || !jsons.contains(&tweak.with_extension("")) {
+        return false;
+    }
+    let (Ok(origem), Ok(compilado)) = (std::fs::read_to_string(tweak), std::fs::read_to_string(tweak.with_extension("json"))) else { return false };
+    let (Ok(origem), Ok(compilado)) = (yaml::parse(&origem), json::ler(&compilado)) else { return false };
+    origem.as_map().is_some_and(|campos| !campos.is_empty()) && mesmo_tweak(&origem, &compilado, "")
+}
+
+fn mesmo_tweak(yaml: &bwms_primitives::tweaks::yaml::Node, json: &bwms_primitives::json::Valor, campo: &str) -> bool {
+    use bwms_primitives::{json::Valor, tweaks::yaml::Kind};
+    if yaml.tag.is_some() {
+        return false;
+    }
+
+    match (&yaml.kind, json) {
+        (Kind::Map(origem), Valor::Objeto(destino)) => {
+            let mut chaves = HashSet::with_capacity(origem.len());
+            origem.len() == destino.len() && origem.iter().all(|(chave, valor)| {
+                chaves.insert(chave) && json.campo(chave).is_some_and(|v| mesmo_tweak(valor, v, chave))
+            })
+        }
+        (Kind::Seq(origem), Valor::Lista(destino)) => {
+            origem.len() == destino.len() && origem.iter().zip(destino).all(|(a, b)| mesmo_tweak(a, b, ""))
+        }
+        (Kind::Scalar(a), Valor::Texto(b)) if campo == "$type" => a == b || b.strip_prefix("gamedata").and_then(|b| b.strip_suffix("_Record")) == Some(a),
+        (Kind::Scalar(a), Valor::Texto(b)) => {
+            a == b && (yaml.aspas || (!matches!(a.as_str(), "null" | "~") && bwms_primitives::tweaks::deduzir_tipo(yaml).is_none()))
+        }
+        (Kind::Scalar(a), Valor::Numero(b)) if !yaml.aspas => numero_decimal(a) == numero_decimal(b),
+        (Kind::Scalar(a), Valor::Bool(b)) if !yaml.aspas => a == if *b { "true" } else { "false" },
+        (Kind::Scalar(a), Valor::Nulo) if !yaml.aspas => a == "null" || a == "~",
+        _ => false,
+    }
+}
+
+// Preserve a precisão do texto. A conversão pode trocar 300.0 por 300.
+fn numero_decimal(texto: &str) -> &str {
+    let Some((inteiro, fracao)) = texto.split_once('.') else { return texto };
+    if fracao.is_empty() || !fracao.bytes().all(|c| c.is_ascii_digit()) {
+        return texto;
+    }
+    let fracao = fracao.trim_end_matches('0');
+    if fracao.is_empty() { inteiro } else { &texto[..inteiro.len() + 1 + fracao.len()] }
 }
 
 /// Os mods do mod.io da `home`.
@@ -158,6 +226,7 @@ pub(crate) fn ler(home: &Path) -> ModsDoModIo {
 /// traz. Cinza: desligado no menu, ou estado desconhecido (lista ilegível; o motivo diz). Vermelho/amarelo só com motivo medido no disco: a
 /// pasta ligada não existe, `.archive` que não passa no `archive_valido` (o motor não o monta), `.xl` sem o `.json`, `.reds`, `.lua`, `.dll`.
 pub(crate) fn ler_em(pasta_dos_mods: &Path, enabled: &Path) -> ModsDoModIo {
+    use super::MotivoLocalizado;
     let ligados = mods_ligados_do_modio(enabled);
     let mut no_disco: Vec<PathBuf> = std::fs::read_dir(pasta_dos_mods)
         .into_iter()
@@ -204,89 +273,106 @@ pub(crate) fn ler_em(pasta_dos_mods: &Path, enabled: &Path) -> ModsDoModIo {
         m.motivos.push(String::new());
         match ligado {
             Some(false) => {
-                m.luzes[i] = ModStatus::Inactive;
-                m.motivos[i] = "desligado no menu Mods do jogo / disabled in the game's Mods menu".into();
+                m.marcar_localizado(i, ModStatus::Inactive, MotivoLocalizado::bilingue([
+                    "desligado no menu Mods do jogo", "disabled in the game's Mods menu", "已在游戏的模组菜单中禁用",
+                ].map(str::to_string)));
                 continue;
             }
             None => {
                 let erro = ligados.as_ref().err().cloned().unwrap_or_default();
-                m.luzes[i] = ModStatus::Inactive;
-                m.motivos[i] = format!(
-                    "o BWMS não leu a lista de mods ligados do jogo (EnabledMods.json: {erro}); abra o menu Mods do jogo uma vez para ele a \
-                     regravar / BWMS could not read the game's enabled mod list (EnabledMods.json: {erro}); open the game's Mods menu once so it \
-                     rewrites it"
-                );
+                m.marcar_localizado(i, ModStatus::Inactive, MotivoLocalizado::bilingue([
+                    format!("o BWMS não leu a lista de mods ligados do jogo (EnabledMods.json: {erro}); abra o menu Mods do jogo uma vez para ele a regravar"),
+                    format!("BWMS could not read the game's enabled mod list (EnabledMods.json: {erro}); open the game's Mods menu once so it rewrites it"),
+                    format!("BWMS 无法读取已启用的模组列表（EnabledMods.json: {erro}）。请打开一次游戏的模组菜单以重新生成列表。"),
+                ]));
                 continue;
             }
             Some(true) => {}
         }
         if !pasta.is_dir() {
-            m.marcar(
+            m.marcar_localizado(
                 i,
                 ModStatus::Error,
-                "a pasta do mod não existe; reinstale o mod pelo menu Mods do jogo / the mod folder does not exist; reinstall the mod from the \
-                 game's Mods menu",
+                MotivoLocalizado::bilingue([
+                    "a pasta do mod não existe; reinstale o mod pelo menu Mods do jogo",
+                    "the mod folder does not exist; reinstall the mod from the game's Mods menu",
+                    "模组文件夹不存在。请从游戏的模组菜单重新安装。",
+                ].map(str::to_string)),
             );
             continue;
         }
         let p = pecas(&pasta);
         let rel = |a: &Path| a.strip_prefix(&pasta).unwrap_or(a).display().to_string();
-        let validos: Vec<PathBuf> = p.archives.iter().filter(|a| crate::arquivos_do_jogo::archive_valido(&a.to_string_lossy()).is_some()).cloned().collect();
+        let validos: Vec<PathBuf> = p.archives.iter().filter(|a| crate::arquivos_do_jogo::archive_valido(a).is_some()).cloned().collect();
         let xls_sem_json: Vec<&PathBuf> = p.xls.iter().filter(|x| !p.jsons.contains(&x.with_extension(""))).collect();
         // O que o jogo carrega deste mod: archive válido, config `.json`, blob de script.
         let carrega = !validos.is_empty() || !p.jsons.is_empty() || p.redscripts > 0;
         let parte_ou_nada = if carrega { ModStatus::Warning } else { ModStatus::Error };
         for a in p.archives.iter().filter(|a| !validos.contains(a)) {
-            m.marcar(
+            m.marcar_localizado(
                 i,
                 parte_ou_nada,
-                &format!(
-                    "{}: não é um .archive válido e o jogo não o monta; reinstale o mod pelo menu Mods do jogo / not a valid .archive and the game \
-                     does not mount it; reinstall the mod from the game's Mods menu",
-                    rel(a)
-                ),
+                MotivoLocalizado::com_contexto(&rel(a), [
+                    "não é um .archive válido e o jogo não o monta; reinstale o mod pelo menu Mods do jogo",
+                    "not a valid .archive and the game does not mount it; reinstall the mod from the game's Mods menu",
+                    ".archive 文件无效，游戏无法加载。请通过游戏的模组菜单重新安装。",
+                ]),
             );
         }
         for x in xls_sem_json {
-            m.marcar(
+            m.marcar_localizado(
                 i,
                 parte_ou_nada,
-                &format!(
-                    "{}: o jogo não lê .xl (só o .json de mesmo nome), e o BWMS não aplica .xl do mod.io / the game does not read .xl (only the \
-                     .json with the same name), and BWMS does not apply mod.io .xl files",
-                    rel(x)
-                ),
+                MotivoLocalizado::com_contexto(&rel(x), [
+                    "o jogo não lê .xl (só o .json de mesmo nome), e o BWMS não aplica .xl do mod.io",
+                    "the game does not read .xl (only the .json with the same name), and BWMS does not apply mod.io .xl files",
+                    "游戏只读取同名的 .json 文件。BWMS 不会应用 mod.io 的 .xl 文件。",
+                ]),
             );
         }
         if p.reds > 0 {
-            m.marcar(
+            m.marcar_localizado(
                 i,
                 parte_ou_nada,
-                &format!(
-                    "{} .reds: o jogo não compila .reds e o BWMS não compila os do mod.io; o mesmo mod na pasta Mods entra / the game does not \
-                     compile .reds and BWMS does not compile mod.io ones; the same mod in the Mods folder loads",
-                    p.reds
-                ),
+                MotivoLocalizado::com_contexto(&format!("{} .reds", p.reds), [
+                    "o jogo não compila .reds e o BWMS não compila os do mod.io; o mesmo mod na pasta Mods entra",
+                    "the game does not compile .reds and BWMS does not compile mod.io ones; the same mod in the Mods folder loads",
+                    "游戏和 BWMS 都不会编译 mod.io 的 .reds 文件。可将模组安装到 Mods 文件夹。",
+                ]),
             );
         }
-        if p.tweaks_de_texto > 0 {
-            m.marcar(
+        for tweak in p.tweaks_de_texto.iter().filter(|t| !tem_json_do_yaml(t, &p.jsons)) {
+            m.marcar_localizado(
                 i,
                 parte_ou_nada,
-                &format!(
-                    "{} .yaml/.tweak: o jogo só lê tweaks .json do mod.io e o BWMS não aplica os do mod.io; o mesmo mod na pasta Mods entra / the \
-                     game only reads .json tweaks from mod.io and BWMS does not apply mod.io ones; the same mod in the Mods folder loads",
-                    p.tweaks_de_texto
-                ),
+                MotivoLocalizado::com_contexto(&rel(tweak), [
+                    "o jogo só lê tweaks .json do mod.io; o BWMS lê formatos de texto compatíveis pela pasta Mods",
+                    "the game only reads .json tweaks from mod.io; BWMS reads supported text formats from the Mods folder",
+                    "游戏只读取 mod.io 的 .json 调整文件。BWMS 可从 Mods 文件夹读取受支持的文本格式。",
+                ]),
             );
         }
-        if p.luas + p.dlls > 0 {
-            m.marcar(
+        // Uma falha no leitor estrito do BWMS não é prova de rejeição pelo leitor do jogo.
+        for tweak in &p.tweaks_json_nao_validados {
+            m.marcar_localizado(
                 i,
-                parte_ou_nada,
-                ".lua (mod Lua) só roda pela pasta Mods e .dll (plugin de Windows) não carrega no Mac / .lua (Lua mod) only runs from the Mods \
-                 folder and .dll (Windows plugin) does not load on a Mac",
+                ModStatus::Warning,
+                MotivoLocalizado::com_contexto(&rel(tweak), [
+                    "o BWMS não conseguiu ler este JSON de tweak",
+                    "BWMS could not read this tweak JSON",
+                    "BWMS 无法读取此 Tweak JSON 文件。",
+                ]),
             );
+        }
+        if p.luas > 0 {
+            m.marcar_localizado(i, parte_ou_nada, MotivoLocalizado::bilingue([
+                ".lua (mod Lua) só roda pela pasta Mods", ".lua (Lua mod) only runs from the Mods folder", ".lua 脚本只能从 Mods 文件夹加载",
+            ].map(str::to_string)));
+        }
+        if p.dlls > 0 {
+            m.marcar_localizado(i, parte_ou_nada, MotivoLocalizado::bilingue([
+                ".dll (plugin de Windows) não carrega no Mac", ".dll (Windows plugin) does not load on a Mac", "macOS 无法加载 Windows 的 .dll 插件",
+            ].map(str::to_string)));
         }
         m.archives[i] = validos;
     }
@@ -411,10 +497,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&b);
     }
 
+    #[test]
+    #[ignore = "requer os arquivos originais do Body Shield"]
+    fn body_shield_tem_json_equivalente_ao_yaml() {
+        let yaml = PathBuf::from(std::env::var_os("BWMS_BODY_SHIELD_YAML").expect("informe o YAML do Body Shield"));
+        let jsons = HashSet::from([yaml.with_extension("")]);
+        assert!(tem_json_do_yaml(&yaml, &jsons));
+    }
+
     /// Tweak do mod.io: o `tweaks/*.json` é do carregador do jogo (`TweakXLModLoader` `0x1037f93e0`) e o mod fica verde; `.yaml`/`.tweak` o
-    /// jogo não lê — sozinho o mod fica vermelho, com `.json` amarelo, e o motivo diz que pela `Mods/` entra.
+    /// jogo não lê. O YAML de origem ao lado do JSON válido não gera aviso de arquivo faltando.
     #[test]
     fn tweaks_do_modio_json_do_jogo_e_yaml_avisado() {
+        use ModStatus::{Error, Ok, Warning};
+
         let b = base("tweaks");
         let mods = b.join("mods");
         let (json, yaml, misto) = (mods.join("7000001"), mods.join("7000002"), mods.join("7000003"));
@@ -422,13 +518,46 @@ mod tests {
         escrever(&yaml.join("tweaks/meu_mod/itens.yaml"), b"Items.X:\n  mass: 1\n");
         escrever(&misto.join("tweaks/a.json"), b"{}");
         escrever(&misto.join("tweaks/b.tweak"), b"X { y = 1; }");
+        let convertido = mods.join("7000004");
+        escrever(&convertido.join("r6/tweaks/itens.yaml"), b"Items.X:\n  mass: 1\n");
+        escrever(&convertido.join("r6/tweaks/itens.json"), br#"{"Items.X":{"mass":1}}"#);
+        let invalido = mods.join("7000005");
+        escrever(&invalido.join("r6/tweaks/itens.yml"), b"Items.X:\n  mass: 1\n");
+        escrever(&invalido.join("r6/tweaks/itens.json"), b"{");
+        let diferente = mods.join("7000006");
+        escrever(&diferente.join("r6/tweaks/itens.yaml"), b"Items.X:\n  mass: 1\n");
+        escrever(&diferente.join("r6/tweaks/itens.json"), br#"{"Items.X":{"mass":2}}"#);
+        let apenas_invalido = mods.join("7000007");
+        escrever(&apenas_invalido.join("r6/tweaks/itens.json"), b"{");
+        let archive_e_invalido = mods.join("7000008");
+        escrever(&archive_e_invalido.join("archive/a.archive"), &archive(&[1]));
+        escrever(&archive_e_invalido.join("r6/tweaks/itens.json"), b"{");
         let enabled = b.join("EnabledMods.json");
-        escrever(&enabled, lista(&[(&json, 7000001, "Json"), (&yaml, 7000002, "Yaml"), (&misto, 7000003, "Misto")]).as_bytes());
+        escrever(&enabled, lista(&[
+            (&json, 7000001, "Json"), (&yaml, 7000002, "Yaml"), (&misto, 7000003, "Misto"),
+            (&convertido, 7000004, "Convertido"), (&invalido, 7000005, "Inválido"),
+            (&diferente, 7000006, "Diferente"),
+            (&apenas_invalido, 7000007, "Apenas inválido"), (&archive_e_invalido, 7000008, "Archive e inválido"),
+        ]).as_bytes());
         let m = ler_em(&mods, &enabled);
-        assert_eq!(m.luzes, [ModStatus::Ok, ModStatus::Error, ModStatus::Warning]);
+        assert_eq!(m.luzes, [Ok, Error, Warning, Ok, Warning, Warning, Warning, Warning]);
         assert!(m.motivos[0].is_empty());
-        assert!(m.motivos[1].starts_with("1 .yaml/.tweak: o jogo só lê tweaks .json do mod.io") && m.motivos[1].contains("pasta Mods entra"), "{}", m.motivos[1]);
-        assert!(m.motivos[2].starts_with("1 .yaml/.tweak"), "{}", m.motivos[2]);
+        assert!(m.motivos[1].starts_with("tweaks/meu_mod/itens.yaml: o jogo só lê tweaks .json do mod.io"), "{}", m.motivos[1]);
+        assert!(m.motivos[2].starts_with("tweaks/b.tweak:") && m.motivos[2].contains("formatos de texto compatíveis"), "{}", m.motivos[2]);
+        assert!(m.motivos[3].is_empty());
+        assert!(m.motivos[4].starts_with("r6/tweaks/itens.yml:"));
+        assert!(m.motivos[5].starts_with("r6/tweaks/itens.yaml:"));
+        for i in [4, 6, 7] {
+            assert!(m.motivos[i].contains("r6/tweaks/itens.json: o BWMS não conseguiu ler este JSON de tweak"));
+        }
+        let com_tipo_errado = bwms_primitives::json::ler(r#"{ "mass": "1" }"#).unwrap();
+        let numero = bwms_primitives::tweaks::yaml::parse("mass: 1").unwrap();
+        assert!(!mesmo_tweak(&numero, &com_tipo_errado, ""));
+        let texto = bwms_primitives::tweaks::yaml::parse("mass: '1'").unwrap();
+        assert!(mesmo_tweak(&texto, &com_tipo_errado, ""));
+        let traduzido = &m.traducoes[m.motivos[1].as_str()];
+        assert!(traduzido[1].starts_with("tweaks/meu_mod/itens.yaml: the game only reads"));
+        assert!(traduzido[2].starts_with("tweaks/meu_mod/itens.yaml: 游戏只读取"));
         let _ = std::fs::remove_dir_all(&b);
     }
 

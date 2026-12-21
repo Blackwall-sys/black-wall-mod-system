@@ -2,12 +2,18 @@
 
 #![allow(dead_code)]
 
+mod configuracao_do_no;
+mod luzes_distantes;
+mod transformacoes_instanciadas;
+use transformacoes_instanciadas::MalhaCozida;
+
 use crate::jogo::sessao::*;
 use crate::jogo::sessao::sistema_da_sessao;
 use crate::jogo::recursos::PostLoadFn;
 use crate::jogo::recursos::hash_do_caminho_do_recurso;
 use crate::jogo::listas::dynarray_no_campo;
 use bwms_primitives::{resource_path_hash, LOCKEY_PREFIXO};
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicPtr;
 use crate::missoes_e_mapa::*;
@@ -628,12 +634,7 @@ pub(crate) unsafe extern "C" fn tramp_sector_setup_set_u64(_c: *mut c_void, fram
 pub(crate) unsafe extern "C" fn tramp_sector_setup_set_node_index(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let (path, i, indice, _) = setup_escrita_args(frame);
     let ok = match setup_e_no(&path, i, indice) {
-        Some((setup, no, nos)) if indice < nos as usize && indice as u64 <= SETUP_NO_INDICE_MASCARA && no != 0 => {
-            let campo = setup.add(SETUP_NO_INDICE) as *mut u64;
-            campo.write_unaligned(campo.read_unaligned() & !SETUP_NO_INDICE_MASCARA | indice as u64);
-            (setup.add(NODESETUP_NO_OFF) as *mut u64).write_unaligned(no);
-            true
-        }
+        Some((setup, no, _)) => configuracao_do_no::substituir_no(setup, no, indice),
         _ => false,
     };
     write_bool_ret(out, ok);
@@ -698,6 +699,9 @@ pub(crate) unsafe extern "C" fn tramp_sector_vtable_slot(_c: *mut c_void, frame:
 }
 
 pub(crate) unsafe fn register_sector_86_utils(reg: &Registry, proto: *mut c_void) {
+    configuracao_do_no::registrar(reg, proto);
+    luzes_distantes::registrar(reg, proto);
+    transformacoes_instanciadas::registrar(reg, proto);
     let a = registro_de_prova!(register_argful_by_types(reg, proto, &["String"], "BwmsSectorNodeCount", "BwmsSectorNodeCount", corpo_de_prova!(tramp_sector_node_count)));
     let b = registro_de_prova!(register_argful_by_types(reg, proto, &["String"], "BwmsSectorClass", "BwmsSectorClass", corpo_de_prova!(tramp_sector_class)));
     // `BwmsLongStr` — a saída pro limite de 20 bytes do retorno de String (ver
@@ -921,15 +925,10 @@ pub(crate) unsafe fn node_registry() -> Option<(*mut c_void, usize)> {
     Some((r, f))
 }
 
-// Instância de nó, parte 85b (2026-09-12, RE offline do layout da instância de nó, seção 4): campos do `worldInstancedMeshNode` num
-// setor do cache do depot, só leitura, contra o CR2W do mesmo setor. O nó sai da lista `nodes` do setor (`SECTOR_NODES`) pelo vptr `0x1078e5130`; cada campo
-// é lido no offset do registro RTTI desta build, conferido com o da RE. O cozido omite o campo igual ao padrão da classe, então o censo separa os valores
-// iguais ao padrão de uma instância nova (pelo `CreateInstance`, AL-2c), que o CR2W não grava, dos diferentes, que são os gravados.
-#[cfg(feature = "devtools")]
+// O formato 1 distribui as malhas por nós. No formato 2 cada nó reúne registros e faixas.
 pub(crate) const INSTANCEDMESHNODE_TAMANHO: usize = 0xa0;
 
 /// `(propriedade RTTI, offset na RE, largura em bytes, deslocamento dentro da propriedade)`, na ordem dos campos do `BwmsSectorInstancedMeshCensus`.
-#[cfg(feature = "devtools")]
 pub(crate) const INSTANCEDMESHNODE_CAMPOS: [(&str, usize, usize, usize); 10] = [
     ("castShadows", 0x97, 1, 0),
     ("castLocalShadows", 0x98, 1, 0),
@@ -946,6 +945,8 @@ pub(crate) const INSTANCEDMESHNODE_CAMPOS: [(&str, usize, usize, usize); 10] = [
 #[cfg(feature = "devtools")]
 pub(crate) struct CensoInstanced {
     pub(crate) nos: u64,
+    donos: u64,
+    formato: u64,
     pub(crate) offsets_iguais: u64,
     pub(crate) padrao: Option<[u64; 10]>,
     pub(crate) valores: Vec<[u64; 10]>,
@@ -967,37 +968,45 @@ pub(crate) unsafe fn campo_de_largura(obj: *const u8, off: usize, largura: usize
     }
 }
 
-/// Censo dos `worldInstancedMeshNode` do setor; `Err` -1 sem registro, -2 `nodes` incoerente.
+unsafe fn layout_instanciado_v1(classe: *mut c_void, tamanho: usize) -> bool {
+    tamanho == INSTANCEDMESHNODE_TAMANHO
+        && INSTANCEDMESHNODE_CAMPOS.iter().all(|&(nome, off, largura, dentro)| {
+            off + dentro + largura <= tamanho
+                && matches!(rtti::resolve_prop_in_class(classe, nome),
+                    Some((valor, _, false)) if valor as usize == off)
+        })
+}
+
+/// Sem registro ou layout conhecido (-1), setor ou faixa ilegível (-2).
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn censo_instanced(sec: *mut c_void) -> Result<CensoInstanced, i32> {
     let reg = crate::registry().ok_or(-1)?;
     let cls = reg.class_by_name("worldInstancedMeshNode");
-    let mut offs = [0usize; 10];
-    let mut iguais = 0u64;
-    for (i, (nome, off_re, largura, dentro)) in INSTANCEDMESHNODE_CAMPOS.iter().enumerate() {
-        let prop = if rtti::sane(cls) { rtti::find_property_in_class(cls, nome) } else { std::ptr::null_mut() };
-        let off_rtti = if rtti::sane(prop) { Some(rd_u32(prop as *const c_void, 0x20) as usize) } else { None };
-        iguais += (off_rtti == Some(*off_re)) as u64;
-        offs[i] = off_rtti.filter(|o| o + dentro + largura <= INSTANCEDMESHNODE_TAMANHO).unwrap_or(*off_re) + dentro;
+    if !rtti::sane(cls) || !crate::memoria::is_readable(cls, CCLASS_TAMANHO_OFF + 4) {
+        return Err(-1);
     }
-    if !crate::memoria::is_readable(sec as *const c_void, SECTOR_NODES + 0x10) {
-        return Err(-2);
+    let tamanho = rd_u32(cls, CCLASS_TAMANHO_OFF) as usize;
+    let cozido = transformacoes_instanciadas::classe_cozida(cls, tamanho);
+    if !cozido && !layout_instanciado_v1(cls, tamanho) {
+        crate::veredito_dev!("[cw85-setor] layout de malha não reconhecido, tamanho={tamanho:#x}");
+        return Err(-1);
     }
-    let (entries, size, cap) = dynarray_em((sec as usize + SECTOR_NODES) as *const c_void);
-    if entries == 0 || !dynarray_coerente(entries, size, cap) || !crate::memoria::is_readable(entries as *const c_void, size as usize * 16) {
-        return Err(-2);
-    }
-    let le = |obj: *const u8| {
+    let (entries, size) = sector_array(sec, SECTOR_NODES).ok_or(-2)?;
+    let le_v1 = |obj: *const u8| {
+        let mut copia = [0; INSTANCEDMESHNODE_TAMANHO];
+        crate::memoria::read_chunk(obj as usize, &mut copia).then_some(())?;
         let mut v = [0u64; 10];
-        for (i, (_, _, largura, _)) in INSTANCEDMESHNODE_CAMPOS.iter().enumerate() {
-            v[i] = campo_de_largura(obj, offs[i], *largura);
+        for (i, &(_, off, largura, dentro)) in INSTANCEDMESHNODE_CAMPOS.iter().enumerate() {
+            v[i] = campo_de_largura(copia.as_ptr(), off + dentro, largura);
         }
-        v
+        Some((v, copia[0x96] == 1, campo_de_largura(copia.as_ptr(), 0x81, 8)))
     };
     let vptr = crate::rebase(crate::jogo::mundo::NO_MALHA_INSTANCIADA_VPTR_VM) as u64;
     let mut c = CensoInstanced {
         nos: size as u64,
-        offsets_iguais: iguais,
+        donos: 0,
+        formato: if cozido { 2 } else { 1 },
+        offsets_iguais: if cozido { 2 } else { 10 },
         padrao: None,
         valores: Vec::new(),
         castshadows_1b_antes: 0,
@@ -1005,44 +1014,54 @@ pub(crate) unsafe fn censo_instanced(sec: *mut c_void) -> Result<CensoInstanced,
         faixas_quebradas: 0,
     };
     for i in 0..size as usize {
-        let no = rd_u64(entries as *const c_void, i * 16) as *const u8;
-        if !rtti::sane(no as *mut c_void) || !crate::memoria::is_readable(no as *const c_void, INSTANCEDMESHNODE_TAMANHO) || (no as *const u64).read_unaligned() != vptr {
+        let entrada = entries.checked_add(i * HANDLE_STRIDE).ok_or(-2)?;
+        let no = crate::memoria::read_u64(entrada).ok_or(-2)? as *const u8;
+        if no.is_null() || crate::memoria::read_u64(no as usize) != Some(vptr) {
             continue;
         }
-        c.valores.push(le(no));
-        c.castshadows_1b_antes += (*no.add(0x96) == 1) as u64;
-        c.mesh_1b_depois_xor ^= (no.add(0x81) as *const u64).read_unaligned();
-    }
-    let mut faixas: Vec<(u64, u64)> = c.valores.iter().map(|v| (v[8], v[9])).collect();
-    faixas.sort_unstable();
-    let quebras: Vec<String> = faixas.windows(2).filter(|w| w[0].0 + w[0].1 != w[1].0).map(|w| format!("{}+{}→{}", w[0].0, w[0].1, w[1].0)).collect();
-    c.faixas_quebradas = quebras.len() as u64;
-    crate::veredito_dev!("[cw85-setor] faixas startIndex+numElements ordenadas: {} quebra(s) {:?}", quebras.len(), &quebras[..quebras.len().min(8)]);
-    // Boot 82: sem quebras e com a mesma contagem, a soma dos inícios ainda veio 3 abaixo do CR2W — tuplas por nó pra comparar com o arquivo offline.
-    let mut por_inicio: Vec<[u64; 4]> = c.valores.iter().map(|v| [v[8], v[9], v[6], v[7]]).collect();
-    por_inicio.sort_unstable();
-    for (k, bloco) in por_inicio.chunks(24).enumerate() {
-        let texto: Vec<String> = bloco.iter().map(|t| format!("{}+{}:{:x}:{:x}", t[0], t[1], t[2], t[3])).collect();
-        crate::veredito_dev!("[cw85-setor] nós por início, bloco {k}: {}", texto.join(" "));
-    }
-    c.padrao = {
-        let obj = rtti::new_object(reg, "worldInstancedMeshNode") as *const u8;
-        if obj.is_null() || !crate::memoria::is_readable(obj as *const c_void, INSTANCEDMESHNODE_TAMANHO) {
-            None
-        } else {
-            let v = le(obj);
-            let mut dono = [0u64; 2];
-            rtti::make_handle(dono.as_mut_ptr() as *mut c_void, obj as *mut c_void);
-            let _ = crate::jogo::objetos::soltar_handle_contando(&mut dono);
-            Some(v)
+        if rtti::class_of(no as *mut c_void) != cls {
+            return Err(-2);
         }
-    };
+        c.donos += 1;
+        let primeiro = c.valores.len();
+        let mut guardar = |(campos, anterior, deslocado): ([u64; 10], bool, u64)| {
+            c.valores.push(campos);
+            c.castshadows_1b_antes += u64::from(anterior);
+            c.mesh_1b_depois_xor ^= deslocado;
+        };
+        if cozido {
+            let malha = MalhaCozida::ler_no(no).ok_or(-2)?;
+            for j in 0..malha.quantidade() {
+                guardar(malha.registro(j).ok_or(-2)?);
+            }
+            // Cada proprietário tem buffer próprio. Os inícios são relativos a ele.
+            c.faixas_quebradas += quebras_de_faixa(&c.valores[primeiro..]);
+        } else {
+            guardar(le_v1(no).ok_or(-2)?);
+        }
+    }
+    if !cozido {
+        c.faixas_quebradas = quebras_de_faixa(&c.valores);
+        let obj = rtti::new_object(reg, "worldInstancedMeshNode");
+        if !obj.is_null() {
+            let mut dono = [0u64; 2];
+            rtti::make_handle(dono.as_mut_ptr() as *mut c_void, obj);
+            c.padrao = le_v1(obj as *const u8).map(|r| r.0);
+            let _ = crate::jogo::objetos::soltar_handle_contando(&mut dono);
+        }
+    }
     crate::veredito_dev!(
-        "[cw85-setor] setor {sec:p}: {size} nós, {} worldInstancedMeshNode, offsets RTTI iguais aos da RE {iguais}/10, padrão da instância nova {:?}",
-        c.valores.len(),
-        c.padrao
+        "[cw85-setor] {size} nós, {} proprietários, {} registros v{}, {} campos RTTI conferidos, {} quebras de faixa",
+        c.donos, c.valores.len(), c.formato, c.offsets_iguais, c.faixas_quebradas
     );
     Ok(c)
+}
+
+#[cfg(feature = "devtools")]
+fn quebras_de_faixa(valores: &[[u64; 10]]) -> u64 {
+    let mut faixas: Vec<_> = valores.iter().map(|v| (v[8], v[9])).collect();
+    faixas.sort_unstable();
+    faixas.windows(2).filter(|w| w[0].0 + w[0].1 != w[1].0).count() as u64
 }
 
 /// Valor `what` do censo (ver `BwmsSectorInstancedMeshCensus`); `u64::MAX` sem padrão ou código desconhecido.
@@ -1053,22 +1072,41 @@ pub(crate) fn censo_instanced_valor(c: &CensoInstanced, what: i32) -> u64 {
         1 => c.nos,
         2 => c.offsets_iguais,
         3 => c.padrao.is_some() as u64,
+        4 => c.formato,
+        5 => c.donos,
         900 => c.castshadows_1b_antes,
         901 => c.mesh_1b_depois_xor,
         902 => c.faixas_quebradas,
         w if (1000..11000).contains(&w) => {
             let f = (w / 1000 - 1) as usize;
-            let Some(p) = c.padrao else { return u64::MAX };
-            let dif: Vec<u64> = c.valores.iter().map(|v| v[f]).filter(|x| *x != p[f]).collect();
-            let combinado = if f == 6 || f == 7 { dif.iter().fold(0u64, |a, x| a ^ *x) } else { dif.iter().fold(0u64, |a, x| a.wrapping_add(*x)) };
-            match w % 1000 {
-                0 => p[f],
-                1 => c.valores.iter().filter(|v| v[f] == p[f]).count() as u64,
-                2 => combinado & 0xffff_ffff,
-                3 => dif.len() as u64,
-                4 => combinado >> 32,
-                999 => c.valores.iter().filter(|v| v[f] == 0xffff_0000).count() as u64,
-                m if m >= 10 => c.valores.iter().filter(|v| v[f] == (m - 10) as u64).count() as u64,
+            let codigo = w % 1000;
+            let contar = |x| c.valores.iter().filter(|v| v[f] == x).count() as u64;
+            match codigo {
+                0 => c.padrao.map_or(u64::MAX, |p| p[f]),
+                1 => c.padrao.map_or(u64::MAX, |p| contar(p[f])),
+                2..=4 => {
+                    // No formato 2 o arquivo armazena todos os campos. Não há valor omitido.
+                    if c.formato == 1 && c.padrao.is_none() {
+                        return u64::MAX;
+                    }
+                    let mut n = 0;
+                    let mut combinado = 0u64;
+                    for v in &c.valores {
+                        if c.padrao.is_some_and(|p| v[f] == p[f]) {
+                            continue;
+                        }
+                        n += 1;
+                        combinado = if f == 6 || f == 7 { combinado ^ v[f] } else { combinado.wrapping_add(v[f]) };
+                    }
+                    match codigo {
+                        2 => combinado & 0xffff_ffff,
+                        3 => n,
+                        _ => combinado >> 32,
+                    }
+                }
+                5 => contar(0xffff_ffff),
+                999 => contar(0xffff_0000),
+                m if m >= 10 => contar((m - 10) as u64),
                 _ => u64::MAX,
             }
         }
@@ -1076,12 +1114,33 @@ pub(crate) fn censo_instanced_valor(c: &CensoInstanced, what: i32) -> u64 {
     }
 }
 
-/// `BwmsSectorInstancedMeshCensus(path, what) -> Uint64`: censo dos `worldInstancedMeshNode` do setor no cache do depot — 0 nós da classe (vptr), 1 nós do
-/// setor, 2 offsets RTTI iguais aos da RE (de 10), 3 padrão lido de uma instância nova (1/0); por campo f (0 castShadows, 1 castLocalShadows, 2 occluderType,
-/// 3 meshLODScales, 4 occluderAutohideDistanceScale, 5 version, 6 mesh, 7 meshAppearance, 8 startIndex e 9 numElements do `worldTransformsBuffer`), o código
-/// `1000·(f+1) + m`: m 0 padrão, 1 nós com o padrão, 2/4 32 bits baixos/altos da soma dos valores diferentes do padrão (XOR em mesh e meshAppearance), 3 nós
-/// diferentes do padrão, 10+v nós com o valor v, 999 nós com `0xffff0000`; controles 900 nós com o byte antes do castShadows igual a 1 e 901 XOR do u64 1 B
-/// depois do mesh. `u64::MAX` sem padrão ou código desconhecido, `u64::MAX - 1` setor fora do cache, `u64::MAX - 2` `nodes` incoerente ou sem registro.
+#[cfg(all(test, feature = "devtools"))]
+#[test]
+fn censo_distingue_campos_gravados_de_padrao_omitido() {
+    let mut c = CensoInstanced {
+        nos: 1, donos: 1, formato: 2, offsets_iguais: 2, padrao: None,
+        valores: vec![[1, 1, 0, 0xffff_ffff, 224, 2, 0x1_0000_0003, 0, 0, 3],
+                      [2, 1, 1, 0xffff_0000, 224, 2, 0x3_0000_0001, 0, 3, 1]],
+        castshadows_1b_antes: 0, mesh_1b_depois_xor: 0, faixas_quebradas: 0,
+    };
+    for (codigo, valor) in [(4,2), (5,1), (1000,u64::MAX), (1001,u64::MAX), (1011,1),
+            (3003,2), (3010,1), (4005,1), (4999,1), (7002,2), (7004,2),
+            (9002,3), (9003,2), (10002,4), (11000,u64::MAX)] {
+        assert_eq!(censo_instanced_valor(&c, codigo), valor, "código {codigo}");
+    }
+    assert_eq!(quebras_de_faixa(&c.valores), 0);
+    c.valores[1][8] = 2;
+    assert_eq!(quebras_de_faixa(&c.valores), 1);
+    c.formato = 1;
+    assert_eq!(censo_instanced_valor(&c, 9002), u64::MAX);
+    c.padrao = Some([0; 10]);
+    assert_eq!(censo_instanced_valor(&c, 9003), 1);
+    assert_eq!(censo_instanced_valor(&c, 9001), 1);
+}
+
+/// 0 registros, 1 nós do setor, 2 campos conferidos, 3 presença de padrão, 4 formato, 5 proprietários.
+/// Por campo f, 1000 × (f+1) + m. 0/1 valor e frequência do padrão (só v1). 2/4 metades da soma ou XOR,
+/// 3 número de registros gravados. 5 conta 0xffffffff, 999 conta 0xffff0000, 10+v conta v.
 #[cfg(feature = "devtools")]
 pub(crate) unsafe extern "C" fn tramp_sector_instanced_mesh_census(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let (a, strings) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
@@ -1091,7 +1150,7 @@ pub(crate) unsafe extern "C" fn tramp_sector_instanced_mesh_census(_c: *mut c_vo
     let v = if sec.is_null() {
         u64::MAX - 1
     } else if let Ok(mut cache) = CENSO_INSTANCED.lock() {
-        if cache.as_ref().map_or(true, |(s, _)| *s != sec as usize) {
+        if what == 0 || cache.as_ref().map_or(true, |(s, _)| *s != sec as usize) {
             *cache = censo_instanced(sec).ok().map(|c| (sec as usize, c));
         }
         cache.as_ref().map_or(u64::MAX - 2, |(_, c)| censo_instanced_valor(c, what))
@@ -1320,60 +1379,85 @@ pub(crate) unsafe extern "C" fn tramp_sector_node_field(_c: *mut c_void, frame: 
     write_uint_ret(out, v, 8);
 }
 
-/// `BwmsSectorNodeArraySize(path, index, offset) -> Int32`: tamanho do `DynArray` em `offset` do nó `index` do setor (os arrays de runtime do
-/// `worldInstancedMeshNode` ficam em `0x50`, `0x60` e `0x70`, fora do RTTI); -1 sem nó, fora do tamanho da classe ou array incoerente.
-pub(crate) unsafe extern "C" fn tramp_sector_node_array_size(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let (a, strings) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
-    let path = strings.first().cloned().flatten().unwrap_or_default();
-    let indice = a.get(1).map(|(v, _)| *v as u32 as i32).unwrap_or(-1);
-    let off = a.get(2).and_then(|(v, _)| usize::try_from(*v as u32 as i32).ok());
-    let n = match (setor_no(&path, indice), off) {
-        (Some(no), Some(off)) => match setor_no_tamanho(no) {
-            Some(tamanho) if off + 0x10 <= tamanho => {
-                let (entries, size, cap) = dynarray_em((no as usize + off) as *const c_void);
-                if dynarray_coerente(entries, size, cap) { size as i32 } else { -1 }
+/// Para nós instanciados, só os formatos identificados têm vetores acessíveis.
+/// A malha da versão 2 reúne a caixa e os campos de cada submalha em 64 bytes.
+unsafe fn vetor_do_no(no: *const u8, off: usize) -> Option<VetorDoNo> {
+    let tamanho = setor_no_tamanho(no)?;
+    if off.checked_add(0x10)? > tamanho {
+        return None;
+    }
+    let classe = rtti::class_of(no as *mut c_void);
+    if rtti::type_name_hash(classe) == cname("worldInstancedMeshNode") {
+        if tamanho != INSTANCEDMESHNODE_TAMANHO {
+            if off != crate::diagnostico::NO_INSTANCIADO_DADOS {
+                return None;
             }
-            _ => -1,
-        },
-        _ => -1,
-    };
-    write_uint_ret(out, n as u32 as u64, 4);
+            return Some(VetorDoNo::Caixas(MalhaCozida::ler_no(no)?));
+        }
+        if !layout_instanciado_v1(classe, tamanho) {
+            return None;
+        }
+    }
+    let mut cabecalho = [0; 16];
+    crate::memoria::read_chunk((no as usize).checked_add(off)?, &mut cabecalho).then_some(())?;
+    let a = bwms_primitives::dynarray::DynArray::decodificar(&cabecalho, 0)?;
+    (a.estrutura_valida() && a.capacidade_plausivel()).then_some(VetorDoNo::Lista(a))
 }
 
-/// Endereço de `largura` bytes em `dentro` do elemento `elemento` (passo `passo`) do `DynArray` em `off` do nó `indice` do setor; `None` fora do array, do
-/// tamanho da classe, do passo ou com array incoerente.
-pub(crate) unsafe fn setor_no_elemento(path: &str, indice: i32, off: i32, elemento: i32, passo: i32, dentro: i32, largura: usize) -> Option<*const u8> {
+enum VetorDoNo {
+    Caixas(MalhaCozida),
+    Lista(bwms_primitives::dynarray::DynArray),
+}
+
+/// `BwmsSectorNodeArraySize` devolve -1 para vetor ausente ou ilegível.
+pub(crate) unsafe extern "C" fn tramp_sector_node_array_size(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let (a, strings) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
+    let n = (|| {
+        let no = setor_no(strings.first()?.as_deref()?, a.get(1)?.0 as i32)?;
+        let off = usize::try_from(a.get(2)?.0 as i32).ok()?;
+        match vetor_do_no(no, off)? {
+            VetorDoNo::Caixas(malha) => Some(malha.quantidade() as i32),
+            VetorDoNo::Lista(lista) => Some(lista.size as i32),
+        }
+    })();
+    write_i32_ret(out, n.unwrap_or(-1));
+}
+
+/// Copia os quatro bytes durante a consulta, sem entregar endereços do setor em streaming.
+unsafe fn setor_no_elemento(path: &str, indice: i32, off: i32, elemento: i32, passo: i32, dentro: i32) -> Option<u32> {
     let no = setor_no(path, indice)?;
-    let tamanho = setor_no_tamanho(no)?;
     let (off, elemento, passo, dentro) = (usize::try_from(off).ok()?, usize::try_from(elemento).ok()?, usize::try_from(passo).ok()?, usize::try_from(dentro).ok()?);
-    if off + 0x10 > tamanho || passo == 0 || dentro + largura > passo {
+    if dentro.checked_add(4)? > passo {
         return None;
     }
-    let (entries, size, cap) = dynarray_em((no as usize + off) as *const c_void);
-    if !dynarray_coerente(entries, size, cap) || elemento >= size as usize {
-        return None;
+    match vetor_do_no(no, off)? {
+        VetorDoNo::Caixas(malha) if passo == crate::diagnostico::DADO_COZIDO_TAM => malha.caixa(elemento, dentro),
+        VetorDoNo::Lista(lista) if elemento < lista.size as usize => {
+            let p = (lista.entries as usize).checked_add(elemento.checked_mul(passo)?)?.checked_add(dentro)?;
+            let mut bytes = [0; 4];
+            crate::memoria::read_chunk(p, &mut bytes).then(|| u32::from_le_bytes(bytes))
+        }
+        _ => None,
     }
-    let p = (entries + elemento * passo + dentro) as *const u8;
-    crate::memoria::is_readable(p as *const c_void, largura).then_some(p)
 }
 
 /// `BwmsSectorNodeArrayF32(path, index, offset, element, stride, inner) -> Float`: f32 em `inner` do elemento `element` (passo `stride`) do `DynArray` em
-/// `offset` do nó `index` do setor (85c: caixas em `0x50` com passo 32, distâncias em `0x60` com passo 4); NaN fora do array.
+/// `offset` do nó `index` do setor (caixas na v1 em `0x50` com passo 32, na v2 em `0x70` com passo 64); NaN fora do array.
 pub(crate) unsafe extern "C" fn tramp_sector_node_array_f32(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let (a, strings) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
     let path = strings.first().cloned().flatten().unwrap_or_default();
     let arg = |i: usize| a.get(i).map(|(v, _)| *v as u32 as i32).unwrap_or(-1);
-    let v = setor_no_elemento(&path, arg(1), arg(2), arg(3), arg(4), arg(5), 4).map_or(f32::NAN, |p| (p as *const f32).read_unaligned());
+    let v = setor_no_elemento(&path, arg(1), arg(2), arg(3), arg(4), arg(5)).map_or(f32::NAN, f32::from_bits);
     write_uint_ret(out, v.to_bits() as u64, 4);
 }
 
 /// `BwmsSectorNodeArrayU32(path, index, offset, element, stride, inner) -> Uint32`: u32 em `inner` do elemento `element` do `DynArray` em `offset` do nó
-/// `index` do setor (85c: lotes de instância em `0x70` com passo 4); `0xFFFFFFFF` fora do array.
+/// `index` do setor (lotes da v1 em `0x70` com passo 4); `0xFFFFFFFF` fora do array.
 pub(crate) unsafe extern "C" fn tramp_sector_node_array_u32(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let (a, strings) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
     let path = strings.first().cloned().flatten().unwrap_or_default();
     let arg = |i: usize| a.get(i).map(|(v, _)| *v as u32 as i32).unwrap_or(-1);
-    let v = setor_no_elemento(&path, arg(1), arg(2), arg(3), arg(4), arg(5), 4).map_or(u32::MAX, |p| (p as *const u32).read_unaligned());
+    let v = setor_no_elemento(&path, arg(1), arg(2), arg(3), arg(4), arg(5)).unwrap_or(u32::MAX);
     write_uint_ret(out, v as u64, 4);
 }
 
@@ -1526,9 +1610,11 @@ pub(crate) unsafe extern "C" fn tramp_weathersystem_set_weather(_c: *mut c_void,
     let rt = weathersystem_runtime(sys);
     let mut ok = false;
     if !rt.is_null() && clima != 0 {
-        let set_weather: extern "C" fn(*mut c_void, u64, u64, f32, u64) -> bool =
-            std::mem::transmute(crate::rebase(WEATHER_SETWEATHER_HELPER_VM));
-        ok = set_weather(rt, clima, 0, blend, prioridade as u64);
+        let endereco = crate::rebase(WEATHER_SETWEATHER_HELPER_VM);
+        if !endereco.is_null() {
+            let set_weather: extern "C" fn(*mut c_void, u64, u64, f32, u64) -> bool = std::mem::transmute(endereco);
+            ok = set_weather(rt, clima, 0, blend, prioridade as u64);
+        }
     }
     crate::log_dev!(
         "[weathersystem] BwmsWeatherSystemSetWeather(clima={clima:#x}, blend={blend}, prioridade={prioridade}) rt={rt:p} -> {ok}"
@@ -1543,21 +1629,58 @@ pub(crate) unsafe extern "C" fn tramp_weathersystem_reset_weather(_c: *mut c_voi
     let forcar = args.get(1).map(|(v, _)| rtti::bool_do_script(*v)).unwrap_or(false);
     let blend = f32::from_bits(args.get(2).map(|(v, _)| *v as u32).unwrap_or(0));
     let rt = weathersystem_runtime(sys);
-    let mut ok = false;
-    if !rt.is_null() {
-        let set_cycle: extern "C" fn(*mut c_void, u32) = std::mem::transmute(crate::rebase(WEATHER_SETCYCLE_VM));
-        set_cycle(rt, 1);
-        ok = true;
-        if forcar {
-            let by_index: extern "C" fn(*mut c_void, u32, u64, f32, f32, u64, u64) -> bool =
-                std::mem::transmute(crate::rebase(WEATHER_SETBYINDEX_VM));
-            ok = by_index(rt, 0, 0, blend, 0.0, 0, 0);
-        }
-    }
+    let ok = restaurar_ciclo_de_clima(rt, forcar, blend, crate::rebase);
     crate::log_dev!(
         "[weathersystem] BwmsWeatherSystemResetWeather(forcar={forcar}, blend={blend}) rt={rt:p} -> {ok}"
     );
     write_bool_ret(out, ok);
+}
+
+unsafe fn restaurar_ciclo_de_clima(
+    rt: *mut c_void, forcar: bool, blend: f32, resolver: impl Fn(u64) -> *mut c_void,
+) -> bool {
+    if rt.is_null() {
+        return false;
+    }
+    let ciclo = resolver(WEATHER_SETCYCLE_VM);
+    let por_indice = forcar.then(|| resolver(WEATHER_SETBYINDEX_VM));
+    if ciclo.is_null() || por_indice.is_some_and(|endereco| endereco.is_null()) {
+        return false;
+    }
+    let set_cycle: extern "C" fn(*mut c_void, u32) = std::mem::transmute(ciclo);
+    set_cycle(rt, 1);
+    por_indice.is_none_or(|endereco| {
+        let by_index: extern "C" fn(*mut c_void, u32, u64, f32, f32, u64, u64) -> bool = std::mem::transmute(endereco);
+        by_index(rt, 0, 0, blend, 0.0, 0, 0)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn clima_so_altera_ciclo_quando_todas_as_rotinas_estao_disponiveis() {
+    extern "C" fn ciclo(rt: *mut c_void, _: u32) {
+        unsafe { rt.cast::<u32>().write(1) };
+    }
+    extern "C" fn indice(rt: *mut c_void, _: u32, _: u64, _: f32, _: f32, _: u64, _: u64) -> bool {
+        unsafe { rt.cast::<u32>().write(2) };
+        true
+    }
+    let resolver = |ausente| move |vm| match vm {
+        vm if vm == ausente => std::ptr::null_mut(),
+        WEATHER_SETCYCLE_VM => ciclo as *mut c_void,
+        WEATHER_SETBYINDEX_VM => indice as *mut c_void,
+        _ => std::ptr::null_mut(),
+    };
+    let mut estado = 0u32;
+    let rt = (&mut estado as *mut u32).cast();
+    for ausente in [WEATHER_SETCYCLE_VM, WEATHER_SETBYINDEX_VM] {
+        assert!(!unsafe { restaurar_ciclo_de_clima(rt, true, 0.5, resolver(ausente)) });
+        assert_eq!(estado, 0);
+    }
+    assert!(unsafe { restaurar_ciclo_de_clima(rt, false, 0.5, resolver(WEATHER_SETBYINDEX_VM)) });
+    assert_eq!(estado, 1);
+    assert!(unsafe { restaurar_ciclo_de_clima(rt, true, 0.5, resolver(0)) });
+    assert_eq!(estado, 2);
 }
 
 pub(crate) unsafe fn register_weathersystem_set_natives(reg: &Registry, proto: *mut c_void) {
@@ -1647,7 +1770,11 @@ pub(crate) const WEATHER_STATE_NAME_VM: u64 = 0x1_01ae_0ae4;
 /// Quantos estados a definição de clima ativa tem.
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn clima_quantos_estados(rt: *mut c_void) -> u32 {
-    let f: extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(crate::rebase(WEATHER_STATE_COUNT_VM));
+    let endereco = crate::rebase(WEATHER_STATE_COUNT_VM);
+    if endereco.is_null() {
+        return 0;
+    }
+    let f: extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(endereco);
     f(rt)
 }
 
@@ -1657,10 +1784,11 @@ pub(crate) unsafe fn clima_estado(rt: *mut c_void, indice: u32) -> (u64, u64) {
     let mut h = [0u64; 2];
     crate::jogo::chamada::sret_chamar(crate::rebase(WEATHER_STATE_BY_INDEX_VM) as *mut c_void, [rt as u64, u64::from(indice), 0, 0], h.as_mut_ptr() as *mut c_void);
     let obj = h[0];
-    let nome = if obj == 0 {
+    let endereco = crate::rebase(WEATHER_STATE_NAME_VM);
+    let nome = if obj == 0 || endereco.is_null() {
         0
     } else {
-        let f: extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(crate::rebase(WEATHER_STATE_NAME_VM));
+        let f: extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(endereco);
         f(obj as *mut c_void)
     };
     crate::jogo::objetos::soltar_handle(&mut h);
@@ -1681,14 +1809,22 @@ pub(crate) unsafe fn clima_estado_atual(rt: *mut c_void) -> u64 {
 /// o que o `SetWeatherByName` recusa.
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn clima_por_indice(rt: *mut c_void, indice: u32, fonte: u64, quinto: u32, prioridade: u32) -> bool {
-    let f: extern "C" fn(*mut c_void, u32, u64, f32, f32, u64, u64) -> bool = std::mem::transmute(crate::rebase(WEATHER_SETBYINDEX_VM));
+    let endereco = crate::rebase(WEATHER_SETBYINDEX_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut c_void, u32, u64, f32, f32, u64, u64) -> bool = std::mem::transmute(endereco);
     f(rt, indice, fonte, 0.0, 0.0, u64::from(quinto), u64::from(prioridade))
 }
 
 /// `CycleWeather` do motor (`strb w1, [x0, #0x8c]`).
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn clima_ciclo(rt: *mut c_void, ligado: bool) {
-    let f: extern "C" fn(*mut c_void, u32) = std::mem::transmute(crate::rebase(WEATHER_SETCYCLE_VM));
+    let endereco = crate::rebase(WEATHER_SETCYCLE_VM);
+    if endereco.is_null() {
+        return;
+    }
+    let f: extern "C" fn(*mut c_void, u32) = std::mem::transmute(endereco);
     f(rt, u32::from(ligado));
 }
 
@@ -1960,7 +2096,11 @@ pub(crate) unsafe fn fact_gravar(sys: *const c_void, fact: u32, valor: i32) -> b
     if fm.is_null() {
         return false;
     }
-    let f: extern "C" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(crate::rebase(FACT_SET_VM));
+    let endereco = crate::rebase(FACT_SET_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(endereco);
     f(fm, FACTS_STORE_NOMEADO, fact, valor);
     true
 }
@@ -2001,10 +2141,14 @@ pub(crate) const FORCESTARTNODE: (u64, u32) = (0x1_02a0_d6a0, 0xa9ba_6ffc);
 pub(crate) unsafe fn nodehashmap_inserir(sys: *mut c_void, chave: u32, caminho: &[u16]) -> bool {
     #[repr(C)]
     struct Sret([u64; 4]);
+    let endereco = crate::rebase(NODEHASHMAP_INSERIR_VM);
+    if endereco.is_null() {
+        return false;
+    }
     let buf = caminho.to_vec();
     let n = buf.len() as u64;
     let arr: [u64; 2] = [buf.as_ptr() as u64, (n << 32) | n];
-    let f: extern "C" fn(*mut c_void, *const u32, *const [u64; 2]) -> Sret = std::mem::transmute(crate::rebase(NODEHASHMAP_INSERIR_VM));
+    let f: extern "C" fn(*mut c_void, *const u32, *const [u64; 2]) -> Sret = std::mem::transmute(endereco);
     if !quests_travar(sys) {
         return false;
     }
@@ -2308,18 +2452,14 @@ pub(crate) const JOURNALTREE_PAI_INSERE_VM: u64 = 0x1_0523_2f70;
 /// Append de `dono` nos `entries` da pasta, sob a trava dela, com 1 strong a mais pro array. 1 = ok; -7 reserve sem capacidade (nada anexado). É o passo
 /// (a) do `journal_anexar` e a mescla inteira na raiz da 7e-6b-2, onde o `Initialize` de cada entrada, que roda depois, faz o vínculo e o índice.
 pub(crate) unsafe fn journal_anexar_so_entries(pasta: *mut c_void, dono: [u64; 2]) -> i32 {
-    let mover = (crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64).read_unaligned();
-    let arr = (pasta as *mut u8).add(JOURNAL_CONTAINER_ENTRIES_OFF);
+    let base = pasta.cast::<u8>();
     journal_trava(pasta);
-    let cap = (arr.add(0x08) as *const u32).read_unaligned();
-    let tam = (arr.add(0x0C) as *const u32).read_unaligned();
-    if tam == cap {
-        crate::jogo::listas::reservar(arr as *mut c_void, tam + 1, 0x10, 8, if tam == 0 { std::ptr::null() } else { mover as *const c_void });
-    }
-    if (arr.add(0x08) as *const u32).read_unaligned() <= tam {
+    if !crate::missoes_e_mapa::handles_folga(base, JOURNAL_CONTAINER_ENTRIES_OFF, JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM) {
         journal_solta(pasta);
         return -7;
     }
+    let arr = base.add(JOURNAL_CONTAINER_ENTRIES_OFF);
+    let tam = (arr.add(0x0C) as *const u32).read_unaligned();
     let ptr = (arr as *const u64).read_unaligned() as *mut u64;
     handle_strong_soma(&dono, 1);
     ptr.add(tam as usize * 2).write_unaligned(dono[0]);
@@ -2333,15 +2473,19 @@ pub(crate) unsafe fn journal_anexar_so_entries(pasta: *mut c_void, dono: [u64; 2
 /// índices A/B pelo slot `0x1e0`. 1 = ok; -7 reserve sem capacidade (nada anexado). Mover e slots são conferidos por quem chama.
 pub(crate) unsafe fn journal_anexar(jm: *mut c_void, tree: *mut c_void, pasta: *mut c_void, pasta_h: [u64; 2], dono: *mut [u64; 2]) -> i32 {
     let vt = (jm as *const u64).read_unaligned();
-    let slot = |off: u64| ((vt + off) as *const u64).read_unaligned();
+    let registrar = ((vt + 0x1e0) as *const u64).read_unaligned() as usize;
+    let insere = crate::rebase(JOURNALTREE_PAI_INSERE_VM);
+    if registrar == 0 || insere.is_null() {
+        return -10;
+    }
     // (a) append nos `entries` da pasta, sob a trava dela
     if journal_anexar_so_entries(pasta, *dono) != 1 {
         return -7;
     }
     // (b) vínculo filho→pai
-    journal_pai_inserir(tree, *dono, pasta_h);
+    journal_pai_inserir(tree, *dono, pasta_h, insere);
     // (c) índices A/B
-    let register: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(slot(0x1e0) as usize);
+    let register: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(registrar);
     register(jm, dono);
     1
 }
@@ -2463,14 +2607,22 @@ pub(crate) struct PinDeModPendente {
     pub(crate) noderef: u64,
     pub(crate) offset: [f32; 3],
     pub(crate) caminho: String,
-    pub(crate) tentativas: u32,
+}
+
+impl PinDeModPendente {
+    fn posicao(&self, posicao_do_no: Option<[f32; 3]>) -> Option<[f32; 3]> {
+        if self.noderef == 0 {
+            return Some(self.offset);
+        }
+        posicao_do_no.map(|no| [no[0] + self.offset[0], no[1] + self.offset[1], no[2] + self.offset[2]])
+    }
 }
 
 pub(crate) static JOURNAL_MODS: std::sync::Mutex<Vec<JournalDeMod>> = std::sync::Mutex::new(Vec::new());
 
 pub(crate) static JOURNAL_MODS_JM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub(crate) static PINS_DE_MOD: std::sync::Mutex<Vec<PinDeModPendente>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static PINS_DE_MOD: std::sync::Mutex<VecDeque<PinDeModPendente>> = std::sync::Mutex::new(VecDeque::new());
 
 /// Pins já registrados na tabela de mappins de mod: `(hash, poi)`, pra o desfazer do teste retirar.
 pub(crate) static PINS_DE_MOD_REGISTRADOS: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
@@ -2658,11 +2810,11 @@ pub(crate) unsafe fn journal_descendentes(topo: [u64; 2], caminho: &str) -> Vec<
 }
 
 /// Vínculo filho→pai no tree com cópias dos dois handles: o motor move as cópias; o que sobra (chave já existente) volta com -1.
-pub(crate) unsafe fn journal_pai_inserir(tree: *mut c_void, filho: [u64; 2], pai: [u64; 2]) {
+unsafe fn journal_pai_inserir(tree: *mut c_void, filho: [u64; 2], pai: [u64; 2], endereco: *mut c_void) {
     let (mut f, mut p) = (filho, pai);
     handle_strong_soma(&f, 1);
     handle_strong_soma(&p, 1);
-    let insere: unsafe extern "C" fn(*mut c_void, *mut [u64; 2], *mut [u64; 2]) = std::mem::transmute(crate::rebase(JOURNALTREE_PAI_INSERE_VM));
+    let insere: unsafe extern "C" fn(*mut c_void, *mut [u64; 2], *mut [u64; 2]) = std::mem::transmute(endereco);
     insere(tree, &mut f, &mut p);
     if f[0] != 0 {
         handle_strong_soma(&f, -1);
@@ -2924,7 +3076,6 @@ pub(crate) unsafe fn journal_pin_de_mod(entrada: *mut c_void, caminho: &str) -> 
         noderef,
         offset,
         caminho: caminho.to_string(),
-        tentativas: 0,
     })
 }
 
@@ -2938,10 +3089,15 @@ pub(crate) unsafe fn journal_mod_mesclar(reg: &Registry, jm: *mut c_void, res: *
     if modc == vivo {
         return -6;
     }
-    if (crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64).read_unaligned() != crate::rebase(JOURNAL_ENTRY_MOVER_VM) as u64 {
+    if crate::jogo::listas::mover_conferido(JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM).is_none() {
         return -9;
     }
-    if journal_slot(jm, 0x1e0) != crate::rebase(JOURNALMANAGER_REGISTER_VM) as usize || journal_slot(jm, 0x1e8) != crate::rebase(JOURNALMANAGER_UNREGISTER_VM) as usize {
+    let registrar = crate::rebase(JOURNALMANAGER_REGISTER_VM);
+    let desregistrar = crate::rebase(JOURNALMANAGER_UNREGISTER_VM);
+    let insere = crate::rebase(JOURNALTREE_PAI_INSERE_VM);
+    if registrar.is_null() || desregistrar.is_null() || insere.is_null()
+        || journal_slot(jm, 0x1e0) != registrar as usize || journal_slot(jm, 0x1e8) != desregistrar as usize
+    {
         return -10;
     }
     #[cfg(feature = "devtools")]
@@ -2975,7 +3131,7 @@ pub(crate) unsafe fn journal_mod_mesclar(reg: &Registry, jm: *mut c_void, res: *
             }
         }
     }
-    let register: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(journal_slot(jm, 0x1e0));
+    let register: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(registrar);
     let mut pins = Vec::new();
     for (pasta, pasta_h, topo, caminho) in faltam {
         let mut dono = topo;
@@ -2986,7 +3142,7 @@ pub(crate) unsafe fn journal_mod_mesclar(reg: &Registry, jm: *mut c_void, res: *
         }
         let desc = journal_descendentes(topo, &caminho);
         for (filho, pai, _) in &desc {
-            journal_pai_inserir(tree, *filho, *pai);
+            journal_pai_inserir(tree, *filho, *pai, insere);
             let mut d = *filho;
             register(jm, &mut d);
         }
@@ -3252,7 +3408,7 @@ pub(crate) unsafe fn journal_mod_mesclar_na_raiz(raiz: *mut c_void, res: *mut c_
     if modc == raiz {
         return -6;
     }
-    if (crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64).read_unaligned() != crate::rebase(JOURNAL_ENTRY_MOVER_VM) as u64 {
+    if crate::jogo::listas::mover_conferido(JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM).is_none() {
         return -9;
     }
     if crate::marcador_individual("journal-7e-teste") {
@@ -3439,24 +3595,14 @@ pub(crate) unsafe fn volume_de_mod(reg: &Registry, id: u64) -> [u64; 2] {
 /// Registra até `PINS_POR_TICK` pins pendentes na tabela de mappins de mod do `MappinSystem` que o hook do `OnStreamingWorldLoaded` guardou: posição do
 /// nó do NodeRef ou o offset sem NodeRef. Nó fora do registro, sistema ausente ou busca sem hook (-1/-2) ficam pra depois; hash já cozido (-3) sai.
 pub(crate) unsafe fn pins_de_mod_tick(reg: &Registry) {
-    let sys = crate::missoes_e_mapa::MAPPIN_SISTEMA.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void;
+    let sys = crate::missoes_e_mapa::MAPPIN_SISTEMA.load(Ordering::Acquire) as *mut c_void;
     if sys.is_null() {
         return;
     }
     let Ok(mut g) = PINS_DE_MOD.try_lock() else { return };
-    if g.is_empty() {
-        return;
-    }
-    let mut feitos = 0;
-    g.retain_mut(|p| {
-        if feitos >= PINS_POR_TICK {
-            return true;
-        }
-        feitos += 1;
+    processar_pins_pendentes(&mut g, |p| {
         let id = if p.noderef == 0 { None } else { resolver_noderef(reg, p.noderef) };
-        let posicao = if p.noderef == 0 { Some(p.offset) } else { id.and_then(|id| posicao_do_no(id)) };
-        let Some(pos) = posicao else {
-            p.tentativas += 1;
+        let Some(pos) = p.posicao(id.and_then(|id| posicao_do_no(id))) else {
             return true;
         };
         let volume = match (p.poi, id) {
@@ -3464,7 +3610,9 @@ pub(crate) unsafe fn pins_de_mod_tick(reg: &Registry) {
             _ => [0, 0],
         };
         let com_volume = volume[0] != 0;
-        let r = crate::missoes_e_mapa::mappin_de_mod_registrar(busca_do_codigo(if p.poi { 10 } else { 0 }), sys, p.hash, Some(pos), volume);
+        let r = crate::missoes_e_mapa::mappin_de_mod_registrar(
+            busca_do_codigo(if p.poi { 10 } else { 0 }), sys, p.hash, Some(pos), volume, p.noderef,
+        );
         crate::veredito_dev!(
             "[a44-7e3] pin {} ({:#x}, {}) na posição {pos:?}, volume {com_volume} -> {r}",
             p.caminho,
@@ -3478,6 +3626,16 @@ pub(crate) unsafe fn pins_de_mod_tick(reg: &Registry) {
         }
         r == -1 || r == -2
     });
+}
+
+fn processar_pins_pendentes(fila: &mut VecDeque<PinDeModPendente>, mut tentar: impl FnMut(&PinDeModPendente) -> bool) {
+    // Pins à espera de streaming cedem a vez aos demais sem serem tentados duas vezes no mesmo tick.
+    for _ in 0..fila.len().min(PINS_POR_TICK) {
+        let Some(pin) = fila.pop_front() else { break };
+        if tentar(&pin) {
+            fila.push_back(pin);
+        }
+    }
 }
 
 
@@ -3557,17 +3715,89 @@ pub(crate) const OUTLINEVOLUME_PONTOS_OFF: usize = 0x38;
 
 
 
-/// Monta um `QuestContext` do `QuestsSystem` vivo em `ctx` (buffer de `QUESTCTX_TAM` do chamador) com os campos que o próprio sistema passa.
-pub(crate) unsafe fn questctx_montar(ctx: *mut c_void, sys: *mut c_void) {
-    let s = sys as u64;
-    let ctor: extern "C" fn(*mut c_void, u32, u32, i32, i32, u64, u64, u64, u64, u64, u64, u64) = std::mem::transmute(crate::rebase(QUESTCTX_CTOR_VM));
-    ctor(ctx, 1, 0, -1, -1, rd_u64(sys, 0xe8), s + 0xa8, s + 0xb8, s + 0x78, s + 0x1d0, rd_u64(sys, 0x2c8), rd_u64(sys, 0x40));
+pub(crate) struct QuestContextoMontado {
+    ptr: *mut c_void,
+    destruir: extern "C" fn(*mut c_void),
 }
 
-/// Destrói o `QuestContext` montado por [`questctx_montar`].
-pub(crate) unsafe fn questctx_destruir(ctx: *mut c_void) {
-    let dtor: extern "C" fn(*mut c_void) = std::mem::transmute(crate::rebase(QUESTCTX_DTOR_VM));
-    dtor(ctx);
+impl Drop for QuestContextoMontado {
+    fn drop(&mut self) {
+        (self.destruir)(self.ptr);
+    }
+}
+
+/// O buffer do chamador deve permanecer no mesmo endereço até destruir o contexto.
+pub(crate) unsafe fn questctx_montar(ctx: *mut c_void, sys: *mut c_void) -> Option<QuestContextoMontado> {
+    let enderecos = [QUESTCTX_CTOR_VM, QUESTCTX_DTOR_VM].map(crate::rebase);
+    questctx_montar_nos_enderecos(ctx, sys, enderecos)
+}
+
+unsafe fn questctx_montar_nos_enderecos(
+    ctx: *mut c_void, sys: *mut c_void, [construtor, destrutor]: [*mut c_void; 2],
+) -> Option<QuestContextoMontado> {
+    if construtor.is_null() || destrutor.is_null() {
+        return None;
+    }
+    let s = sys as u64;
+    let ctor: extern "C" fn(*mut c_void, u32, u32, i32, i32, u64, u64, u64, u64, u64, u64, u64) = std::mem::transmute(construtor);
+    ctor(ctx, 1, 0, -1, -1, rd_u64(sys, 0xe8), s + 0xa8, s + 0xb8, s + 0x78, s + 0x1d0, rd_u64(sys, 0x2c8), rd_u64(sys, 0x40));
+    Some(QuestContextoMontado { ptr: ctx, destruir: std::mem::transmute(destrutor) })
+}
+
+fn enderecos_da_execucao_do_no(resolver: impl Fn(u64) -> *mut c_void) -> Option<[*mut c_void; 4]> {
+    let enderecos = [
+        QUESTCTX_EMPILHA_VM, QUESTCTX_DESEMPILHA_VM, EXECUTENODE_VM, crate::jogo::listas::LISTA_RESERVAR_VM,
+    ].map(resolver);
+    enderecos.iter().all(|p| !p.is_null()).then_some(enderecos)
+}
+
+pub(crate) unsafe fn soltar_saida_do_no(saida: *mut c_void) {
+    let (_, _, cap) = dynarray_em(saida);
+    if cap != 0 {
+        // Elemento {CName, u8} sem destrutor. A reserva com zero libera o buffer do motor.
+        saida.cast::<u8>().add(0x0c).cast::<u32>().write_unaligned(0);
+        crate::jogo::listas::reservar(saida, 0, 0x10, 8, std::ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod testes_do_contexto_de_quest {
+    use super::*;
+
+    #[test]
+    fn contexto_exige_destrutor_antes_de_construir() {
+        extern "C" fn construir(ctx: *mut c_void, _: u32, _: u32, _: i32, _: i32, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64) {
+            unsafe { ctx.cast::<u8>().write(1) };
+        }
+        extern "C" fn destruir(ctx: *mut c_void) {
+            unsafe { ctx.cast::<u8>().write(2) };
+        }
+        let mut contexto = 0u8;
+        let ptr = std::ptr::addr_of_mut!(contexto).cast();
+        let sys = [0u64; 0x2d0 / 8];
+        let sys = sys.as_ptr().cast_mut().cast::<c_void>();
+        let funcoes = [construir as *mut c_void, destruir as *mut c_void];
+        for i in 0..funcoes.len() {
+            let mut incompletas = funcoes;
+            incompletas[i] = std::ptr::null_mut();
+            assert!(unsafe { questctx_montar_nos_enderecos(ptr, sys, incompletas) }.is_none());
+            assert_eq!(contexto, 0);
+        }
+        let montado = unsafe { questctx_montar_nos_enderecos(ptr, sys, funcoes) }.expect("ambas as rotinas estão disponíveis");
+        assert_eq!(contexto, 1);
+        drop(montado);
+        assert_eq!(contexto, 2);
+    }
+
+    #[test]
+    fn execucao_exige_ida_volta_e_liberacao_da_saida() {
+        for ausente in [QUESTCTX_EMPILHA_VM, QUESTCTX_DESEMPILHA_VM, EXECUTENODE_VM, crate::jogo::listas::LISTA_RESERVAR_VM] {
+            assert!(enderecos_da_execucao_do_no(|vm| {
+                if vm == ausente { std::ptr::null_mut() } else { std::ptr::dangling_mut() }
+            }).is_none());
+        }
+        assert!(enderecos_da_execucao_do_no(|_| std::ptr::dangling_mut()).is_some());
+    }
 }
 
 
@@ -3603,7 +3833,7 @@ pub(crate) unsafe fn quests_execute_node(sys: *mut c_void, no: *mut c_void, sock
     quests_execute_node_com(sys, no, socket, |_| true)
 }
 
-/// `quests_execute_node` com `guarda(ctx)` conferindo o `QuestContext` montado antes da execução; `Err(-6)` quando ela recusa.
+/// A guarda pode recusar o contexto (-6). Rotinas incompletas impedem a execução (-7).
 pub(crate) unsafe fn quests_execute_node_com(sys: *mut c_void, no: *mut c_void, socket: u64, guarda: fn(*const u8) -> bool) -> Result<QuestsExecucao, i32> {
     if !rtti::sane(sys) || !crate::memoria::is_readable(sys as *const c_void, 0x2d0) {
         return Err(-1);
@@ -3615,21 +3845,20 @@ pub(crate) unsafe fn quests_execute_node_com(sys: *mut c_void, no: *mut c_void, 
     if !rtti::sane(no) || !classe_deriva_de_nome(rtti::class_of(no), crate::cname::cname("questNodeDefinition")) {
         return Err(-3);
     }
+    let [empilhar, desempilhar, executar, _] = enderecos_da_execucao_do_no(crate::rebase).ok_or(-7)?;
     let mut buf = BufQuestCtx([0u8; QUESTCTX_TAM]);
     let ctx = buf.0.as_mut_ptr() as *mut c_void;
-    let empilha: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(QUESTCTX_EMPILHA_VM));
-    let desempilha: extern "C" fn(*mut c_void) -> *mut c_void = std::mem::transmute(crate::rebase(QUESTCTX_DESEMPILHA_VM));
-    questctx_montar(ctx, sys);
+    let empilha: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(empilhar);
+    let desempilha: extern "C" fn(*mut c_void) -> *mut c_void = std::mem::transmute(desempilhar);
+    let montado = questctx_montar(ctx, sys).ok_or(-7)?;
     empilha(ctx, fase);
     let pilha_empilhada = rd_u32(ctx, 0x104);
     if !guarda(ctx as *const u8) {
         desempilha(ctx);
-        questctx_destruir(ctx);
         return Err(-6);
     }
     if !quests_travar(sys) {
         desempilha(ctx);
-        questctx_destruir(ctx);
         return Err(-5);
     }
     let mut sock = [0u8; 16];
@@ -3637,12 +3866,12 @@ pub(crate) unsafe fn quests_execute_node_com(sys: *mut c_void, no: *mut c_void, 
     // `DynArray` vazio: {entries, capacity, size}.
     let mut saida = [0u64; 2];
     let execute_node: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u32 =
-        std::mem::transmute(crate::rebase(EXECUTENODE_VM));
+        std::mem::transmute(executar);
     let resultado = execute_node(fase, no, ctx, sock.as_mut_ptr() as *mut c_void, saida.as_mut_ptr() as *mut c_void) & 0xff;
     quests_soltar(sys);
     desempilha(ctx);
     let pilha_depois = rd_u32(ctx, 0x104);
-    questctx_destruir(ctx);
+    drop(montado);
     let (entries, size, cap) = dynarray_em(saida.as_ptr() as *const c_void);
     let mut saidas = Vec::new();
     if entries != 0 && dynarray_coerente(entries, size, cap) {
@@ -3650,11 +3879,7 @@ pub(crate) unsafe fn quests_execute_node_com(sys: *mut c_void, no: *mut c_void, 
             saidas.push(((entries + i * 0x10) as *const u64).read_unaligned());
         }
     }
-    if cap != 0 {
-        // Elemento é `{CName, u8}`, sem destrutor: zera o tamanho e devolve o buffer pelo `realloc` do motor com capacidade 0.
-        core::ptr::write_unaligned((saida.as_mut_ptr() as *mut u8).add(0x0c) as *mut u32, 0);
-        crate::jogo::listas::reservar(saida.as_mut_ptr() as *mut c_void, 0, 0x10, 8, std::ptr::null_mut());
-    }
+    soltar_saida_do_no(saida.as_mut_ptr().cast());
     Ok(QuestsExecucao { resultado, saidas, pilha_empilhada, pilha_depois })
 }
 
@@ -4431,18 +4656,23 @@ pub(crate) const SETUP_SIZE: usize = 0x90;
 /// Setup `i` do setor (ponteiro dos 0x90 B), o `instance` do nó `k` do array `nodes` (0 fora da faixa) e a quantidade de nós; `None` sem o setup.
 pub(crate) unsafe fn setup_e_no(path: &str, i: usize, k: usize) -> Option<(*mut u8, u64, u32)> {
     let sec = setor_por_path(path);
-    let (entries, size) = sector_setups(sec)?;
+    setup_e_no_no_setor(sec, sector_setups(sec)?, i, k)
+}
+
+unsafe fn setup_e_no_no_setor(sec: *mut c_void, (entries, size): (usize, u32), i: usize, k: usize) -> Option<(*mut u8, u64, u32)> {
     if i >= size as usize || !crate::memoria::is_readable(sec, SECTOR_NODES + 0x10) {
         return None;
     }
     let (nos, total, capacidade) = dynarray_em((sec as usize + SECTOR_NODES) as *const c_void);
-    let entrada = nos + k * 0x10;
-    let no = if dynarray_coerente(nos, total, capacidade) && k < total as usize && crate::memoria::is_readable(entrada as *const c_void, 8) {
-        rd_u64(entrada as *const c_void, 0)
-    } else {
-        0
-    };
+    let no = entrada_do_no(nos, total, capacidade, k).and_then(|entrada| crate::memoria::read_u64(entrada)).unwrap_or(0);
     Some(((entries + i * SETUP_SIZE) as *mut u8, no, total))
+}
+
+fn entrada_do_no(nos: usize, total: u32, capacidade: u32, k: usize) -> Option<usize> {
+    if k >= total as usize || !dynarray_coerente(nos, total, capacidade) {
+        return None;
+    }
+    nos.checked_add(k * 0x10)
 }
 
 /// Ponteiro da `RuntimeScene` capturado no `OnWorldAttached`. Só escrita
@@ -4482,13 +4712,8 @@ pub(crate) unsafe fn traceresult_result_id(traceresult: u64) -> Option<u32> {
 /// Chama uma função do motor que devolve Handle por sret (`x8`), com `w0`/`w1` de argumento.
 pub(crate) unsafe fn chamar_handle_sret(vmaddr: u64, w0: u32, w1: u32) -> [u64; 2] {
     let mut out = [0u64; 2];
-    core::arch::asm!(
-        "blr {f}",
-        f = in(reg) crate::rebase(vmaddr),
-        in("x0") w0 as u64,
-        in("x1") w1 as u64,
-        in("x8") out.as_mut_ptr(),
-        clobber_abi("C"),
+    crate::jogo::chamada::sret_chamar(
+        crate::rebase(vmaddr), [u64::from(w0), u64::from(w1), 0, 0], out.as_mut_ptr().cast(),
     );
     out
 }
@@ -4720,7 +4945,11 @@ pub(crate) unsafe fn copiar_lista_u64(arr: *mut u8, origem: *const u8) -> bool {
         }
     }
     if on > 0 {
-        std::ptr::copy(ob, dynarray_no_campo(arr, 0).0, on * 8);
+        let destino = dynarray_no_campo(arr, 0).0;
+        if destino.is_null() {
+            return false;
+        }
+        std::ptr::copy(ob, destino, on * 8);
     }
     (arr.add(0x0c) as *mut u32).write_unaligned(on as u32);
     true
@@ -5518,6 +5747,58 @@ pub(crate) unsafe fn entradas_do_mapa(mapa: *const u8) -> Vec<(u64, *mut u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pin_com_noderef_soma_offset_e_aguarda_a_posicao_do_no() {
+        let mut pin = PinDeModPendente {
+            hash: 1,
+            poi: true,
+            noderef: 42,
+            offset: [1.0, -2.0, 3.5],
+            caminho: "quests/mod/objetivo".to_owned(),
+        };
+        assert_eq!(pin.posicao(None), None);
+        assert_eq!(pin.posicao(Some([10.0, 20.0, 30.0])), Some([11.0, 18.0, 33.5]));
+        pin.noderef = 0;
+        assert_eq!(pin.posicao(None), Some([1.0, -2.0, 3.5]));
+    }
+
+    #[test]
+    fn pins_de_areas_pendentes_deixam_passar_os_pins_prontos() {
+        let limite = PINS_POR_TICK as u32;
+        let mut fila: VecDeque<_> = (0..=limite).map(|hash| PinDeModPendente {
+            hash,
+            poi: hash == limite,
+            noderef: if hash == limite { 0 } else { u64::from(hash) + 1 },
+            offset: [1.0, 2.0, 3.0],
+            caminho: format!("quests/mod/objetivo/{hash}"),
+        }).collect();
+        let mut tentados = Vec::new();
+        let mut prontos = Vec::new();
+        let mut tentar = |pin: &PinDeModPendente| {
+            tentados.push(pin.hash);
+            if pin.noderef != 0 {
+                return true;
+            }
+            prontos.push((pin.hash, pin.poi, pin.offset));
+            false
+        };
+        processar_pins_pendentes(&mut fila, &mut tentar);
+        assert_eq!(fila.front().map(|p| p.hash), Some(limite));
+        processar_pins_pendentes(&mut fila, &mut tentar);
+        assert_eq!(tentados, (0..=limite).chain(0..limite - 1).collect::<Vec<_>>());
+        assert_eq!(prontos, [(limite, true, [1.0, 2.0, 3.0])]);
+        assert_eq!(fila.len(), PINS_POR_TICK);
+
+        fila.truncate(2);
+        let mut esperas = 0;
+        processar_pins_pendentes(&mut fila, |_| {
+            esperas += 1;
+            true
+        });
+        assert_eq!(esperas, 2);
+        assert_eq!(fila.len(), 2);
+    }
 
     /// `apply-N5`: as 2 linhas de um `.xl` com 2 journals levam o mesmo `mod_id` (`emit_journal_table` faz um laço em `xl.journals`). As voltas do tick
     /// montam o plano dos dois, sem repetir o plano de um journal já planejado, e a mescla de cada raiz pega só os journals com plano dela.

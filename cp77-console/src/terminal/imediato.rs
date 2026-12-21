@@ -14,6 +14,7 @@
 
 use crate::terminal::edicao::{AreaDeTransferencia, Edicao, Evento, Mods, Pedido};
 use crate::terminal::malha_de_desenho::*;
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- tema
 
@@ -253,7 +254,7 @@ fn colunas_e_linhas(t: &str) -> (usize, usize) {
     let mut colunas = 0;
     let mut linhas = 0;
     for linha in corpo.split('\n') {
-        colunas = colunas.max(linha.chars().filter(|c| *c != '\r').count());
+        colunas = colunas.max(colunas_do_texto(linha));
         linhas += 1;
     }
     (colunas, linhas)
@@ -414,6 +415,11 @@ pub(crate) enum Arraste {
     Texto { indice: usize },
 }
 
+pub(crate) enum ItemApertado {
+    Posicao(usize),
+    Mod(std::path::PathBuf),
+}
+
 /// O pouco que precisa sobreviver ao frame. Campos planos, um por assunto — nada de mapa de widget
 /// por id, que é o que faz UI imediata virar UI retida com outro nome.
 pub(crate) struct Persistente {
@@ -433,6 +439,8 @@ pub(crate) struct Persistente {
     pub(crate) com_barra: [bool; 8],
     /// Campo de texto com o foco, por ordem de aparição (o ↑/↓ do histórico vale com ele).
     pub(crate) foco: Option<usize>,
+    /// Caminho do mod quando o campo em foco pertence a uma linha da aba Mods.
+    pub(crate) caminho_do_campo_focado: Option<PathBuf>,
     /// Edição em curso no campo em foco. `None` com foco = o campo segue focado mas as teclas voltaram ao jogo (depois do Enter/Esc).
     pub(crate) edicao: Option<Edicao>,
     /// O Tab do campo anterior pediu edição no campo `foco` assim que ele for desenhado.
@@ -445,8 +453,8 @@ pub(crate) struct Persistente {
     pub(crate) texto_do_numero: String,
     /// Botão `−`/`+` seguro: (identidade, relógio). O relógio começa em −0,275 s e cada volta acima de zero repete a cada 0,05 s.
     pub(crate) repete: Option<(usize, f32)>,
-    /// Item que recebeu o aperto do mouse e ainda está seguro (o item ativo), pela ordem de aparição.
-    pub(crate) item_apertado: Option<usize>,
+    /// Item que recebeu o aperto do mouse e ainda está seguro.
+    pub(crate) item_apertado: Option<ItemApertado>,
     /// Aba escolhida em cada barra de abas, por ordem de aparição.
     pub(crate) aba_ativa: [usize; 4],
     /// Tamanho da tela no quadro anterior: quando ele muda, a janela volta inteira para dentro (`janela_dentro_da_tela`).
@@ -464,6 +472,7 @@ impl Default for Persistente {
             rolagem: [0.0; 8],
             com_barra: [false; 8],
             foco: None,
+            caminho_do_campo_focado: None,
             edicao: None,
             comecar_edicao: false,
             rolagem_do_campo: 0.0,
@@ -546,13 +555,21 @@ pub(crate) struct Tela<'a> {
     achados: Vec<ItemAchado>,
 }
 
-/// Índice (em `cs`) do fim da linha que começa em `ini`, com fonte monoespaçada de 1 coluna por caractere.
+/// Índice em `cs` do fim da linha que começa em `ini`, medido em colunas da fonte.
 fn fim_da_linha(cs: &[char], ini: usize, colunas: usize) -> usize {
     let n = cs.len();
     if ini >= n {
         return ini;
     }
-    let limite = (ini + colunas.max(1)).min(n);
+    let mut limite = ini;
+    let mut ocupadas = 0;
+    while limite < n {
+        ocupadas += colunas_do_caractere(cs[limite]);
+        if ocupadas > colunas && limite > ini {
+            break;
+        }
+        limite += 1;
+    }
     let mut quebra = ini;
     for p in ini..=limite {
         if p == n {
@@ -572,6 +589,31 @@ fn fim_da_linha(cs: &[char], ini: usize, colunas: usize) -> usize {
         }
     }
     if quebra > ini { quebra } else { limite }
+}
+
+fn caractere_na_coluna(texto: &str, coluna: f32) -> usize {
+    let mut esquerda = 0.0;
+    for (i, c) in texto.chars().enumerate() {
+        let largura = colunas_do_caractere(c) as f32;
+        if coluna < esquerda + largura * 0.5 {
+            return i;
+        }
+        esquerda += largura;
+    }
+    texto.chars().count()
+}
+
+fn colunas_ate(texto: &str, indice: usize) -> f32 {
+    texto.chars().take(indice).map(colunas_do_caractere).sum::<usize>() as f32
+}
+
+#[test]
+fn quebra_e_cursor_usam_a_largura_de_glifos_chineses() {
+    assert_eq!(linhas_quebradas("A简体B", 3), ["A简", "体B"]);
+    assert_eq!(linhas_quebradas("简体", 1), ["简", "体"]);
+    assert_eq!(caractere_na_coluna("A简B", 1.8), 1);
+    assert_eq!(caractere_na_coluna("A简B", 2.2), 2);
+    assert_eq!(colunas_ate("A简B", 2), 3.0);
 }
 
 fn branco_que_quebra(c: char) -> bool {
@@ -918,7 +960,7 @@ impl<'a> Tela<'a> {
         let mut maior = 0usize;
         for (i, linha) in linhas.iter().enumerate() {
             self.escrever(x, y + i as f32 * LINHA * self.escala, c, linha);
-            maior = maior.max(linha.chars().count());
+            maior = maior.max(colunas_do_texto(linha));
         }
         // Um item só: as linhas da quebra ficam coladas (13 px), e o espaço entre itens vem depois do texto inteiro.
         self.colocou(maior as f32 * AVANCO * self.escala, linhas.len() as f32 * LINHA * self.escala);
@@ -934,12 +976,21 @@ impl<'a> Tela<'a> {
 
     /// Botão que pode ficar marcado (o tema escolhido): marcado usa a cor da aba ativa.
     pub(crate) fn botao_marcado(&mut self, rotulo: &str, marcado: bool) -> bool {
+        self.desenhar_botao(rotulo, marcado, None)
+    }
+
+    /// A lista pode mudar entre apertar e soltar. Só a mesma linha recebe a soltura.
+    pub(crate) fn botao_do_mod(&mut self, rotulo: &str, caminho: &std::path::Path) -> bool {
+        self.desenhar_botao(rotulo, false, Some(caminho))
+    }
+
+    fn desenhar_botao(&mut self, rotulo: &str, marcado: bool, mod_alvo: Option<&std::path::Path>) -> bool {
         let vis = rotulo_visivel(rotulo);
-        let l = vis.chars().count() as f32 * AVANCO * self.escala + RESPIRO_CAMPO[0] * 2.0;
+        let l = colunas_do_texto(vis) as f32 * AVANCO * self.escala + RESPIRO_CAMPO[0] * 2.0;
         let h = LINHA * self.escala + RESPIRO_CAMPO[1] * 2.0;
         let [x0, y0] = self.cursor();
         let r = [x0, y0, x0 + l, y0 + h];
-        let (sobre, seguro, disparou) = self.clique(r);
+        let (sobre, seguro, disparou) = self.clique(r, mod_alvo);
         self.anotar(TipoDeItem::Botao, rotulo, r, Some(marcado));
         let cor = self.cor(if seguro {
             BOTAO_ATIVO
@@ -960,14 +1011,21 @@ impl<'a> Tela<'a> {
     /// Clique da referência: o aperto em cima torna o item ativo, e ele só dispara ao soltar em cima se foi ele que
     /// recebeu o aperto — soltar um arraste em cima de um botão não o aciona. Com outro item ativo ou um arraste em curso, nenhum outro
     /// acende de "sobre". Devolve (sobre, seguro em cima, disparou).
-    fn clique(&mut self, r: [f32; 4]) -> (bool, bool, bool) {
+    fn clique(&mut self, r: [f32; 4], mod_alvo: Option<&std::path::Path>) -> (bool, bool, bool) {
         let id = self.n_itens;
         self.n_itens += 1;
         let sob = self.sob_o_mouse(r);
         if sob && self.entrada.apertou {
-            self.persistente.item_apertado = Some(id);
+            self.persistente.item_apertado = Some(match mod_alvo {
+                Some(caminho) => ItemApertado::Mod(caminho.to_path_buf()),
+                None => ItemApertado::Posicao(id),
+            });
         }
-        let ativo = self.persistente.item_apertado == Some(id);
+        let ativo = match (&self.persistente.item_apertado, mod_alvo) {
+            (Some(ItemApertado::Mod(apertado)), Some(caminho)) => apertado == caminho,
+            (Some(ItemApertado::Posicao(apertado)), None) => *apertado == id,
+            _ => false,
+        };
         let livre = self.persistente.item_apertado.is_none() && self.persistente.arraste == Arraste::Nenhum;
         (sob && (ativo || livre), sob && ativo && self.entrada.segurando, sob && ativo && self.entrada.soltou)
     }
@@ -985,9 +1043,9 @@ impl<'a> Tela<'a> {
         let lado = LINHA * self.escala + RESPIRO_CAMPO[1] * 2.0;
         let [x0, y0] = self.cursor();
         let caixa = [x0, y0, x0 + lado, y0 + lado];
-        let l_rotulo = vis.chars().count() as f32 * AVANCO * self.escala;
+        let l_rotulo = colunas_do_texto(vis) as f32 * AVANCO * self.escala;
         let total = lado + if vis.is_empty() { 0.0 } else { ESPACO_INTERNO[0] + l_rotulo };
-        let (sobre, seguro, disparou) = self.clique([x0, y0, x0 + total, y0 + lado]);
+        let (sobre, seguro, disparou) = self.clique([x0, y0, x0 + total, y0 + lado], None);
         self.anotar(TipoDeItem::Caixa, rotulo, [x0, y0, x0 + total, y0 + lado], Some(*valor));
         let fundo = if seguro {
             para_bytes(herdada::CAMPO_ATIVO)
@@ -1100,7 +1158,7 @@ impl<'a> Tela<'a> {
         let mut total = largura;
         if !vis.is_empty() {
             self.escrever(x0 + largura + ESPACO_INTERNO[0], y0 + RESPIRO_CAMPO[1], ct, vis);
-            total += ESPACO_INTERNO[0] + vis.chars().count() as f32 * AVANCO * self.escala;
+            total += ESPACO_INTERNO[0] + colunas_do_texto(vis) as f32 * AVANCO * self.escala;
         }
         self.colocou_com_base(total, h, RESPIRO_CAMPO[1]);
         novo
@@ -1109,19 +1167,49 @@ impl<'a> Tela<'a> {
     /// Campo de texto de uma linha, com dica apagada quando vazio. `largura <= 0` preenche até a borda
     /// menos `-largura`. Devolve (Enter apertado, campo em foco).
     pub(crate) fn campo_de_texto(&mut self, buf: &mut String, largura: f32, dica: &str) -> (bool, bool) {
-        let id = self.n_campos;
-        self.n_campos += 1;
+        self.campo_de_texto_identificado(None, buf, largura, dica)
+    }
+
+    /// Identifica a edição pelo caminho do mod para que outro mod na mesma posição não receba as teclas.
+    pub(crate) fn campo_de_texto_do_mod(&mut self, caminho: &Path, buf: &mut String, largura: f32, dica: &str) -> (bool, bool) {
+        self.campo_de_texto_identificado(Some(caminho), buf, largura, dica)
+    }
+
+    fn campo_de_texto_identificado(&mut self, caminho: Option<&Path>, buf: &mut String, largura: f32, dica: &str) -> (bool, bool) {
+        let id = self.proximo_campo(caminho);
         let largura = if largura > 0.0 { largura } else { self.largura_ate_a_borda(-largura) };
         let h = LINHA * self.escala + RESPIRO_CAMPO[1] * 2.0;
         let [x0, y0] = self.cursor();
-        let confirmou = self.campo_editavel(id, buf, [x0, y0, x0 + largura, y0 + h], dica, |_| true);
+        let confirmou = self.campo_editavel(id, caminho, buf, [x0, y0, x0 + largura, y0 + h], dica, |_| true);
         self.colocou_com_base(largura, h, RESPIRO_CAMPO[1]);
         (confirmou, self.persistente.foco == Some(id))
     }
 
+    fn desfocar_campo(&mut self) {
+        self.persistente.foco = None;
+        self.persistente.caminho_do_campo_focado = None;
+        self.persistente.edicao = None;
+        self.persistente.comecar_edicao = false;
+        if matches!(self.persistente.arraste, Arraste::Texto { .. }) {
+            self.persistente.arraste = Arraste::Nenhum;
+        }
+    }
+
+    fn proximo_campo(&mut self, caminho: Option<&Path>) -> usize {
+        let id = self.n_campos;
+        self.n_campos += 1;
+        if self.persistente.foco == Some(id)
+            && !self.persistente.comecar_edicao
+            && self.persistente.caminho_do_campo_focado.as_deref() != caminho
+        {
+            self.desfocar_campo();
+        }
+        id
+    }
+
     /// Miolo do campo editável `id` no retângulo `r`: foco e edição pelo mouse, teclado, rolagem horizontal e desenho. `aceita`
     /// diz o que pode ficar no texto (o numérico só aceita dígito e sinal). Devolve se o Enter confirmou.
-    fn campo_editavel(&mut self, id: usize, buf: &mut String, r: [f32; 4], dica: &str, aceita: fn(char) -> bool) -> bool {
+    fn campo_editavel(&mut self, id: usize, caminho: Option<&Path>, buf: &mut String, r: [f32; 4], dica: &str, aceita: fn(char) -> bool) -> bool {
         let [x0, y0, x1, y1] = r;
         let (largura, h) = (x1 - x0, y1 - y0);
         let sobre = self.sob_o_mouse(r);
@@ -1134,8 +1222,7 @@ impl<'a> Tela<'a> {
         let util = largura - RESPIRO_CAMPO[0] * 2.0;
         let deste = self.persistente.foco == Some(id);
         let rolagem = if deste && self.persistente.edicao.is_some() { self.persistente.rolagem_do_campo } else { 0.0 };
-        let total = buf.chars().count();
-        let caractere_sob = |mx: f32| (((mx - tx + rolagem) / passo).round().max(0.0) as usize).min(total);
+        let caractere_sob = |mx: f32| caractere_na_coluna(buf, (mx - tx + rolagem) / passo);
 
         // Mouse: o aperto dá foco e edição e põe o cursor sob o mouse (clique duplo pega a palavra); segurar e arrastar seleciona.
         if self.entrada.apertou && sobre {
@@ -1154,6 +1241,7 @@ impl<'a> Tela<'a> {
                 ed.ancora = Some(em);
             }
             self.persistente.foco = Some(id);
+            self.persistente.caminho_do_campo_focado = caminho.map(Path::to_path_buf);
             self.persistente.edicao = Some(ed);
             self.persistente.arraste = Arraste::Texto { indice: id };
             self.persistente.piscar = -0.3;
@@ -1165,6 +1253,7 @@ impl<'a> Tela<'a> {
             }
         }
         if self.persistente.foco == Some(id) && self.persistente.comecar_edicao {
+            self.persistente.caminho_do_campo_focado = caminho.map(Path::to_path_buf);
             self.persistente.edicao = Some(Edicao::comecar(buf));
             self.persistente.comecar_edicao = false;
             self.persistente.rolagem_do_campo = 0.0;
@@ -1218,7 +1307,7 @@ impl<'a> Tela<'a> {
                     // O cursor fica visível: a rolagem anda 1/4 da largura quando ele passa da borda (a regra do campo da referência).
                     let total = buf.chars().count();
                     ed.cursor = ed.cursor.min(total);
-                    let cx = ed.cursor as f32 * passo;
+                    let cx = colunas_ate(buf, ed.cursor) * passo;
                     let mut s = self.persistente.rolagem_do_campo;
                     if cx < s {
                         s = (cx - util * 0.25).max(0.0).floor();
@@ -1245,8 +1334,9 @@ impl<'a> Tela<'a> {
             if let Some((a, b)) = self.persistente.edicao.as_ref().and_then(Edicao::selecao) {
                 let (a, b) = (a.min(total), b.min(total));
                 let c = para_bytes(herdada::TEXTO_SELECIONADO);
-                let xa = tx - rolagem + a as f32 * passo;
-                self.malha.retangulo(xa, ty, xa + (b - a) as f32 * passo, ty + LINHA * self.escala, c);
+                let xa = tx - rolagem + colunas_ate(buf, a) * passo;
+                let xb = tx - rolagem + colunas_ate(buf, b) * passo;
+                self.malha.retangulo(xa, ty, xb, ty + LINHA * self.escala, c);
             }
         }
         if buf.is_empty() {
@@ -1260,7 +1350,7 @@ impl<'a> Tela<'a> {
         let piscar = self.persistente.piscar;
         if editando && (piscar <= 0.0 || piscar % 1.2 <= 0.8) {
             let cursor = self.persistente.edicao.as_ref().map_or(0, |e| e.cursor.min(total));
-            let cx = tx - rolagem + cursor as f32 * passo;
+            let cx = tx - rolagem + colunas_ate(buf, cursor) * passo;
             let c = self.cor(TEXTO);
             self.malha.retangulo(cx, ty, cx + 1.0, ty + LINHA * self.escala, c);
         }
@@ -1271,8 +1361,7 @@ impl<'a> Tela<'a> {
     /// Campo numérico com `−` e `+` à direita e o rótulo depois. `largura` é
     /// o total do campo com os dois botões. Devolve `true` se o valor mudou.
     pub(crate) fn campo_numerico(&mut self, rotulo: &str, valor: &mut i32, largura: f32) -> bool {
-        let id = self.n_campos;
-        self.n_campos += 1;
+        let id = self.proximo_campo(None);
         let vis = rotulo_visivel(rotulo);
         let h = LINHA * self.escala + RESPIRO_CAMPO[1] * 2.0;
         let lado = h;
@@ -1282,7 +1371,7 @@ impl<'a> Tela<'a> {
         // O número se digita como no terminal de hoje: o texto em edição vale a cada mudança que vira número.
         let editando = self.persistente.foco == Some(id) && self.persistente.edicao.is_some();
         let mut texto = if editando { self.persistente.texto_do_numero.clone() } else { valor.to_string() };
-        self.campo_editavel(id, &mut texto, campo, "", |c| c.is_ascii_digit() || c == '-' || c == '+');
+        self.campo_editavel(id, None, &mut texto, campo, "", |c| c.is_ascii_digit() || c == '-' || c == '+');
         if self.persistente.foco == Some(id) && self.persistente.edicao.is_some() {
             self.persistente.texto_do_numero = texto.clone();
         }
@@ -1297,7 +1386,7 @@ impl<'a> Tela<'a> {
         for (i, sinal) in ["-", "+"].iter().enumerate() {
             let bx = x0 + l_campo + ESPACO_INTERNO[0] + i as f32 * (lado + ESPACO_INTERNO[0]);
             let b = [bx, y0, bx + lado, y0 + h];
-            let (sobre, seguro, _) = self.clique(b);
+            let (sobre, seguro, _) = self.clique(b, None);
             let cor = self.cor(if seguro {
                 BOTAO_ATIVO
             } else if sobre {
@@ -1332,7 +1421,7 @@ impl<'a> Tela<'a> {
         let mut total = largura;
         if !vis.is_empty() {
             self.escrever(x0 + largura + ESPACO_INTERNO[0], y0 + RESPIRO_CAMPO[1], ct, vis);
-            total += ESPACO_INTERNO[0] + vis.chars().count() as f32 * AVANCO * self.escala;
+            total += ESPACO_INTERNO[0] + colunas_do_texto(vis) as f32 * AVANCO * self.escala;
         }
         self.colocou_com_base(total, h, RESPIRO_CAMPO[1]);
         mudou
@@ -1355,9 +1444,9 @@ impl<'a> Tela<'a> {
         for (i, r) in rotulos.iter().enumerate() {
             let vis = rotulo_visivel(r);
             // +1: a aba da referência mede texto + 2 × respiro + 1 (medido: "Console" = 58 px, não 57).
-            let l = vis.chars().count() as f32 * AVANCO * self.escala + RESPIRO_CAMPO[0] * 2.0 + 1.0;
+            let l = colunas_do_texto(vis) as f32 * AVANCO * self.escala + RESPIRO_CAMPO[0] * 2.0 + 1.0;
             let caixa = [x, y0, x + l, y0 + h];
-            let (sobre, _, _) = self.clique(caixa);
+            let (sobre, _, _) = self.clique(caixa, None);
             self.anotar(TipoDeItem::Aba, r, caixa, Some(i == ativa));
             let cor = self.cor(if i == ativa {
                 TITULO_ATIVO
@@ -1485,7 +1574,7 @@ impl<'a> Tela<'a> {
         let titulo_r = [x, y, x1, y + ALTURA_TITULO];
         let seta = [x + RESPIRO_CAMPO[0], y, x + RESPIRO_CAMPO[0] + LINHA, y + ALTURA_TITULO];
         // A seta é um botão (dispara ao soltar se o aperto foi nela); clique duplo no resto da barra também recolhe, como na referência.
-        let (_, _, seta_disparou) = self.clique(seta);
+        let (_, _, seta_disparou) = self.clique(seta, None);
         let clique_duplo_no_titulo = self.entrada.apertou && self.entrada.clique_duplo && self.dentro_desta(titulo_r) && !self.dentro(seta);
         if seta_disparou || clique_duplo_no_titulo {
             let j = &mut self.persistente.janelas[i];
@@ -1628,6 +1717,14 @@ impl<'a> Tela<'a> {
     }
 
     // ------------------------------------------------------------ áreas roláveis
+
+    pub(crate) fn reiniciar_rolagem_da_proxima_area(&mut self) {
+        let indice = self.n_rolaveis.min(self.persistente.rolagem.len() - 1);
+        self.persistente.rolagem[indice] = 0.0;
+        if matches!(self.persistente.arraste, Arraste::Rolagem { indice: i, .. } if i == indice) {
+            self.persistente.arraste = Arraste::Nenhum;
+        }
+    }
 
     /// Abre uma área rolável. `altura <= 0` significa "até o fim da área
     /// de fora menos isso" — o painel de log pede `-30` pra deixar a linha do comando embaixo.
@@ -1781,7 +1878,7 @@ impl<'a> Tela<'a> {
         self.ordenar_faixas();
         if let Some(t) = self.dica.take() {
             let m = self.entrada.mouse;
-            let l = t.chars().count() as f32 * AVANCO * self.escala + RESPIRO_JANELA[0] * 2.0;
+            let l = colunas_do_texto(&t) as f32 * AVANCO * self.escala + RESPIRO_JANELA[0] * 2.0;
             let h = LINHA * self.escala + RESPIRO_JANELA[1] * 2.0;
             let [x, y] = posicao_da_dica(m, [l, h], self.entrada.tamanho_da_tela);
             let fundo = para_bytes(herdada::FUNDO_DICA);
@@ -1796,8 +1893,7 @@ impl<'a> Tela<'a> {
         }
         // Clique fora de qualquer campo tira o foco e a edição — senão o teclado ficava preso no terminal.
         if self.entrada.apertou && !self.foco_reivindicado {
-            self.persistente.foco = None;
-            self.persistente.edicao = None;
+            self.desfocar_campo();
         }
         // Aperto em área vazia da janela (nenhum item pegou o clique) começa a mover a janela, como na referência; só aqui, no fim do quadro,
         // se sabe se algum widget pegou o aperto.
@@ -1817,10 +1913,13 @@ impl<'a> Tela<'a> {
         if self.entrada.apertou && !self.mouse_na_janela {
             self.persistente.janela_em_foco = None;
         }
-        // Tab no último campo volta ao primeiro.
-        if self.persistente.comecar_edicao && self.persistente.foco.is_some_and(|f| f >= self.n_campos) {
-            self.persistente.foco = (self.n_campos > 0).then_some(0);
-            self.persistente.comecar_edicao = self.n_campos > 0;
+        // Tab no último campo volta ao primeiro. Um campo removido precisa devolver o teclado ao jogo.
+        if self.persistente.foco.is_some_and(|f| f >= self.n_campos) {
+            if self.persistente.comecar_edicao && self.n_campos > 0 {
+                self.persistente.foco = Some(0);
+            } else {
+                self.desfocar_campo();
+            }
         }
         if self.entrada.soltou || !self.entrada.segurando {
             self.persistente.arraste = Arraste::Nenhum;
@@ -2025,6 +2124,54 @@ mod teste {
         let digita = Entrada { digitados: vec!['ç', 'ã', 'o'], ..Default::default() };
         com_janela(digita, &mut p, |t| t.campo_de_texto(&mut buf, 200.0, "dica"));
         assert_eq!(buf, "ção");
+    }
+
+    #[test]
+    fn campo_focado_so_retem_o_teclado_enquanto_esta_desenhado() {
+        let mut p = Persistente::default();
+        let mut buf = String::new();
+        let quadro = |entrada, p: &mut Persistente, campo: Option<&mut String>| {
+            let mut t = Tela::nova(entrada, p, 1);
+            t.abrir_janela("t");
+            if let Some(buf) = campo {
+                t.campo_de_texto(buf, 200.0, "Editar");
+            }
+            t.terminar()
+        };
+        let aperto = Entrada { apertou: true, segurando: true, mouse: no_conteudo(5.0, 5.0), ..Default::default() };
+        assert!(quadro(aperto, &mut p, Some(&mut buf)).quer_teclado);
+        let digita = Entrada { digitados: vec!['a'], ..Default::default() };
+        assert!(quadro(digita.clone(), &mut p, Some(&mut buf)).quer_teclado);
+        assert_eq!(buf, "a");
+        assert!(!quadro(Entrada::default(), &mut p, None).quer_teclado);
+        assert!(p.foco.is_none());
+        assert!(!quadro(digita, &mut p, Some(&mut buf)).quer_teclado);
+        assert_eq!(buf, "a");
+    }
+
+    #[test]
+    fn campo_de_outro_mod_na_mesma_posicao_nao_herda_edicao() {
+        let mut p = Persistente::default();
+        let (mut a, mut b) = (String::new(), String::new());
+        let quadro = |entrada, p: &mut Persistente, caminho: &Path, buf: &mut String| {
+            let mut t = Tela::nova(entrada, p, 1);
+            t.abrir_janela("t");
+            t.campo_de_texto_do_mod(caminho, buf, 120.0, "Novo slot");
+            t.terminar()
+        };
+        let mod_a = Path::new("Mods/A");
+        let mod_b = Path::new("Mods/B");
+        let aperto = Entrada { apertou: true, segurando: true, mouse: no_conteudo(5.0, 5.0), ..Default::default() };
+        let digita = Entrada { digitados: vec!['8'], ..Default::default() };
+        assert!(quadro(aperto.clone(), &mut p, mod_a, &mut a).quer_teclado);
+        assert!(quadro(digita.clone(), &mut p, mod_a, &mut a).quer_teclado);
+        assert_eq!(a, "8");
+        assert!(!quadro(digita.clone(), &mut p, mod_b, &mut b).quer_teclado);
+        assert!(b.is_empty());
+        assert!(p.foco.is_none());
+        assert!(quadro(aperto, &mut p, mod_b, &mut b).quer_teclado);
+        assert!(quadro(digita, &mut p, mod_b, &mut b).quer_teclado);
+        assert_eq!(b, "8");
     }
 
     #[test]

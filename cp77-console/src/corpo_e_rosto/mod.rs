@@ -12,6 +12,7 @@ use crate::register::*;
 use crate::entidades::*;
 use crate::aparencia::*;
 use crate::ganchos::*;
+use crate::jogo::recursos::SoltarToken;
 use crate::diagnostico::CUST_SO_MONTADAS;
 #[cfg(feature = "devtools")]
 use crate::diagnostico::{PUPPETSTATE_MIRROR_PTR, PUPPETSTATE_RECOVER_AT};
@@ -518,17 +519,28 @@ pub(crate) fn alvos_que_suportam(alvos: &[usize], tipo: TipoDoEvento) -> impl It
     alvos.iter().filter_map(|p| familia_do_alvo(*p).map(|f| (*p, f))).filter(move |(_, f)| familia_suporta(*f, tipo))
 }
 
-/// Os alvos de um handler contra o evento. `true` = handler
-/// filtrado: algum alvo suporta o evento e nenhum casa; `false` = dispara. Uma passada, que para no 1º alvo que casa.
-pub(crate) unsafe fn alvos_barram_o_disparo(alvos: &[usize], tipo: TipoDoEvento, args: &[rtti::Arg]) -> bool {
-    let mut tem_suportado = false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FiltroDoEvento {
+    Livre,
+    Recusado,
+    Alvo(usize),
+}
+
+/// O primeiro alvo compatível é também o único consumido por OncePerTarget.
+pub(crate) unsafe fn filtrar_evento(alvos: &[usize], tipo: TipoDoEvento, args: &[rtti::Arg]) -> FiltroDoEvento {
+    let mut filtro = FiltroDoEvento::Livre;
     for (p, f) in alvos_que_suportam(alvos, tipo) {
         if alvo_casa(p, f, tipo, args) {
-            return false;
+            return FiltroDoEvento::Alvo(p);
         }
-        tem_suportado = true;
+        filtro = FiltroDoEvento::Recusado;
     }
-    tem_suportado
+    filtro
+}
+
+#[cfg(test)]
+unsafe fn alvos_barram_o_disparo(alvos: &[usize], tipo: TipoDoEvento, args: &[rtti::Arg]) -> bool {
+    filtrar_evento(alvos, tipo, args) == FiltroDoEvento::Recusado
 }
 
 /// Extensão de customização (2026-08-14): `CustomizationEvent extends
@@ -746,7 +758,10 @@ pub(crate) unsafe fn cust_resolver(reg: &Registry) -> Result<CustCampos, String>
     let (app, morph, switcher) = (classe("gameuiAppearanceInfo")?, classe("gameuiMorphInfo")?, classe("gameuiSwitcherInfo")?);
     let listas = [lista(app, "definitions", "name")?, lista(morph, "morphNames", "localizedName")?, lista(switcher, "options", "localizedName")?];
     let (tags, _) = campo(listas[0].tipo as *mut c_void, "tags")?;
-    let (icone, _) = campo(listas[0].tipo as *mut c_void, "icon")?;
+    let (icone, tipo_icone) = campo(listas[0].tipo as *mut c_void, "icon")?;
+    if rtti::type_size(tipo_icone as *mut c_void) != 8 {
+        return Err("TweakDBID de icon fora de 8 bytes".into());
+    }
     if campo(classe("redTagList")?, "tags")?.0 != 0 {
         return Err("redTagList.tags fora do +0".into());
     }
@@ -851,8 +866,9 @@ pub(crate) unsafe fn cust_anexar_valor(arr: usize, tipo: usize, passo: usize, fo
     let vaga = e + n * passo;
     std::ptr::write_bytes(vaga as *mut u8, 0, passo);
     cust_tipo_fn(tipo, 0x40, vaga);
-    if fonte != 0 {
-        rtti::type_assign(tipo as *mut c_void, vaga as *mut c_void, fonte as *const c_void);
+    if fonte != 0 && !rtti::type_assign(tipo as *mut c_void, vaga as *mut c_void, fonte as *const c_void) {
+        cust_tipo_fn(tipo, 0x48, vaga);
+        return None;
     }
     ((arr + 0xc) as *mut u32).write_unaligned(n as u32 + 1);
     Some(vaga)
@@ -942,11 +958,6 @@ pub(crate) fn cust_casa(alvo: u64, alvo_texto: impl FnOnce() -> String, fonte: u
     }
 }
 
-/// Posição de `nome` no array ordenado do estado: `Ok` se já está, `Err` com onde entra para manter a ordem.
-pub(crate) fn cust_posicao_ordenada(v: &[u64], nome: u64) -> Result<usize, usize> {
-    v.binary_search(&nome)
-}
-
 /// Nomes de opção e de escolha que a mescla pôs nas listas do jogo.
 pub(crate) static CUST_NOMES: std::sync::RwLock<Option<std::collections::HashSet<u64>>> = std::sync::RwLock::new(None);
 
@@ -982,21 +993,67 @@ pub(crate) struct CustTroca {
     pub(crate) copia: Vec<u64>,
 }
 
-pub(crate) static CUST: Mutex<Option<CustMescla>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct OlhoExtra {
+    recurso: u64,
+    aparencia: u64,
+    icone: Option<u64>,
+}
+
+struct CustEstado {
+    olhos: [Vec<OlhoExtra>; 2],
+    mescla: Option<CustMescla>,
+    fontes: [Vec<CustFonte>; 2],
+    #[cfg(feature = "devtools")]
+    fontes_pedidas: usize,
+}
+
+static CUST: Mutex<CustEstado> = Mutex::new(CustEstado {
+    olhos: [Vec::new(), Vec::new()],
+    mescla: None,
+    fontes: [Vec::new(), Vec::new()],
+    #[cfg(feature = "devtools")]
+    fontes_pedidas: 0,
+});
+
+#[cfg(feature = "devtools")]
+pub(crate) fn cust_fontes_pedidas() -> Option<u32> {
+    u32::try_from(CUST.lock().ok()?.fontes_pedidas).ok()
+}
+
+struct CustToken {
+    bruto: [u64; 2],
+    soltar: SoltarToken,
+}
+
+impl Drop for CustToken {
+    fn drop(&mut self) {
+        unsafe { self.soltar.soltar(self.bruto) };
+    }
+}
 
 /// Fontes por gênero (masculino, feminino): o `SharedPtr<ResourceToken>` pedido na carga da tabela, ou (teste) o endereço de um recurso já montado.
-#[derive(Clone, Copy)]
-pub(crate) enum CustFonte {
-    Token([u64; 2]),
+enum CustFonte {
+    Token(CustToken),
     Recurso(usize),
 }
 
-pub(crate) static CUST_FONTES: Mutex<[Vec<CustFonte>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+impl CustEstado {
+    /// Separa os tokens da tabela anterior para que sejam soltos depois de liberar a trava.
+    fn trocar_fontes(&mut self, novas: [Vec<CustFonte>; 2]) -> Vec<CustFonte> {
+        let mut retiradas = Vec::new();
+        for (atuais, novas) in self.fontes.iter_mut().zip(novas) {
+            retiradas.extend(atuais.extract_if(.., |fonte| matches!(fonte, CustFonte::Token(_))));
+            atuais.extend(novas);
+        }
+        retiradas
+    }
+}
 
 #[cfg(feature = "devtools")]
 pub(crate) fn cust_fonte_teste(masc: bool, recurso: usize, ligar: bool) {
-    if let Ok(mut f) = CUST_FONTES.lock() {
-        let lista = &mut f[usize::from(!masc)];
+    if let Ok(mut estado) = CUST.lock() {
+        let lista = &mut estado.fontes[usize::from(!masc)];
         if ligar {
             lista.push(CustFonte::Recurso(recurso));
         } else {
@@ -1071,22 +1128,33 @@ pub(crate) unsafe fn cust_consertar_caminhos(c: &CustCampos, m: &mut CustMescla,
     }
 }
 
-/// Entradas de cada grupo da fonte vão ao fim do grupo homônimo do alvo. Grupo da fonte sem homônimo não vira grupo novo: a tela só
+/// Entradas novas de cada grupo da fonte vão ao fim do grupo homônimo do alvo. Grupo da fonte sem homônimo não vira grupo novo: a tela só
 /// mostra os grupos que o recurso do jogo declara.
 pub(crate) unsafe fn cust_mesclar_grupos(m: &mut CustMescla, alvo: usize, fonte: usize) {
     for i in 0..cust_arr(fonte).1 {
         let grupo_f = cust_arr(fonte).0 + i * CUST_GRUPO_PASSO;
-        let (nome, entradas_f) = (cu64(grupo_f), grupo_f + 8);
+        let nome = cu64(grupo_f);
+        let (dados_f, n_f, _) = cust_arr(grupo_f + 8);
+        if n_f == 0 {
+            continue;
+        }
         for j in 0..cust_arr(alvo).1 {
             let grupo_t = cust_arr(alvo).0 + j * CUST_GRUPO_PASSO;
             if cu64(grupo_t) != nome {
                 continue;
             }
             let entradas_t = grupo_t + 8;
-            for k in 0..cust_arr(entradas_f).1 {
-                let entrada = cu64(cust_arr(entradas_f).0 + k * 8);
+            let (dados_t, n_t, _) = cust_arr(entradas_t);
+            let mut presentes: std::collections::HashSet<u64> =
+                (0..n_t).map(|k| cu64(dados_t + k * 8)).collect();
+            for k in 0..n_f {
+                let entrada = cu64(dados_f + k * 8);
+                if presentes.contains(&entrada) {
+                    continue;
+                }
                 m.anotar(entradas_t, CustElemento::CName);
                 if cust_anexar_u64(entradas_t, entrada) {
+                    presentes.insert(entrada);
                     m.contagem.grupos += 1;
                     cust_registrar_nome(entrada);
                 }
@@ -1096,11 +1164,10 @@ pub(crate) unsafe fn cust_mesclar_grupos(m: &mut CustMescla, alvo: usize, fonte:
 }
 
 /// Opção de app sem nome e sem definições herda as definições (e o recurso, se não tem) da última opção sem nome cheia antes dela: o
-/// modder declara as definições uma vez e repete só o slot. Devolve quantas opções receberam.
-pub(crate) unsafe fn cust_expandir(c: &CustCampos, fonte: usize) -> u32 {
+/// modder declara as definições uma vez e repete só o slot.
+unsafe fn cust_expandir(c: &CustCampos, m: &mut CustMescla, fonte: usize) {
     let l = c.listas[CustTipo::App as usize];
     let mut cheia: Option<usize> = None;
-    let mut expandidas = 0;
     for i in 0..cust_arr(fonte).1 {
         let o = cust_opcao(fonte, i);
         if cust_tipo_da_opcao(c, o) != Some(CustTipo::App) || cu64(o + c.nome) != 0 {
@@ -1112,20 +1179,39 @@ pub(crate) unsafe fn cust_expandir(c: &CustCampos, fonte: usize) -> u32 {
             continue;
         }
         let Some(f) = cheia else { continue };
-        let (e, n, _) = cust_arr(f + l.campo);
-        let mut recebeu = false;
-        for k in 0..n {
-            recebeu |= cust_anexar_valor(definicoes, l.tipo, l.passo, e + k * l.passo).is_some();
-        }
-        if cu64(o + c.recurso) == 0 {
-            ((o + c.recurso) as *mut u64).write_unaligned(cu64(f + c.recurso));
-        }
-        expandidas += u32::from(recebeu);
+        cust_herdar_definicoes(c, m, o, f);
     }
-    expandidas
 }
 
-/// Escolhas da opção `src` na opção `t` do mesmo tipo: chave igual substitui, chave nova vai ao fim.
+unsafe fn cust_herdar_definicoes(c: &CustCampos, m: &mut CustMescla, opcao: usize, modelo: usize) {
+    let l = c.listas[CustTipo::App as usize];
+    let destino = opcao + l.campo;
+    let (origem, n, _) = cust_arr(modelo + l.campo);
+    if cust_arr(destino).2 < n {
+        // A lista está vazia. Reserve de uma vez para nunca herdar só parte das escolhas.
+        crate::jogo::listas::reservar(destino as *mut c_void, n as u32, l.passo as u32, 8, std::ptr::null());
+        if cust_arr(destino).2 < n {
+            return;
+        }
+    }
+    let elemento = CustElemento::Valor { tipo: l.tipo, passo: l.passo };
+    m.anotar(destino, elemento);
+    for i in 0..n {
+        if cust_anexar_valor(destino, l.tipo, l.passo, origem + i * l.passo).is_none() {
+            cust_truncar(destino, 0, elemento);
+            return;
+        }
+    }
+    let recurso = cu64(modelo + c.recurso);
+    if recurso != 0 && cu64(opcao + c.recurso) == 0 {
+        m.caminhos.push((opcao, 0));
+        ((opcao + c.recurso) as *mut u64).write_unaligned(recurso);
+    }
+    m.contagem.expandidas += 1;
+}
+
+/// Escolhas da opção `src` na opção `t` do mesmo tipo. A chave igual conserva o índice do alvo.
+/// Uma escolha nova entra no fim com um índice acima dos que o alvo já usa.
 pub(crate) unsafe fn cust_mesclar_escolhas(c: &CustCampos, m: &mut CustMescla, t: usize, src: usize, tipo: CustTipo) {
     let l = c.listas[tipo as usize];
     let (lista_t, lista_s) = (t + l.campo, src + l.campo);
@@ -1134,6 +1220,7 @@ pub(crate) unsafe fn cust_mesclar_escolhas(c: &CustCampos, m: &mut CustMescla, t
     // `resource` e `uiSlot` de cor de cabelo só existem no app: no morph e no switcher o offset é de outro campo.
     let (recurso_t, recurso_s) = if app { (cu64(t + c.recurso), cu64(src + c.recurso)) } else { (0, 0) };
     let cabelo = app && cu64(t + c.slot) == cname("hair_color");
+    let mut ultimo_indice = None;
     for j in 0..cust_arr(lista_s).1 {
         let es = cust_arr(lista_s).0 + j * l.passo;
         let chave = cust_chave(&l, tipo, es);
@@ -1141,29 +1228,51 @@ pub(crate) unsafe fn cust_mesclar_escolhas(c: &CustCampos, m: &mut CustMescla, t
         match (0..nt).find(|k| cust_chave(&l, tipo, et + k * l.passo) == chave) {
             Some(pos) => {
                 let el = et + pos * l.passo;
+                let campo_indice = (el + l.indice) as *mut i32;
+                let indice = campo_indice.read_unaligned();
                 // A escolha que outra fonte já pôs sai pelo truncamento ou pela cópia guardada da 1ª troca: guardar de novo voltaria a de mod.
+                let tamanho_original = m.tamanhos.iter().find(|(arr, _, _)| *arr == lista_t).map_or(nt, |(_, n, _)| *n);
                 let guardada = m.trocas.iter().any(|tr| tr.dono == t && tr.tipo == tipo && tr.pos == pos);
-                if !guardada && !cust_nome_de_mod(cust_nome_da_escolha(dono, &chave)) {
+                let copia = if pos < tamanho_original && !guardada {
                     let mut copia = vec![0u64; l.passo.div_ceil(8)];
                     let p = copia.as_mut_ptr() as usize;
                     cust_tipo_fn(l.tipo, 0x40, p);
-                    rtti::type_assign(l.tipo as *mut c_void, p as *mut c_void, el as *const c_void);
+                    if !rtti::type_assign(l.tipo as *mut c_void, p as *mut c_void, el as *const c_void) {
+                        cust_tipo_fn(l.tipo, 0x48, p);
+                        continue;
+                    }
+                    Some(copia)
+                } else {
+                    None
+                };
+                if !rtti::type_assign(l.tipo as *mut c_void, el as *mut c_void, es as *const c_void) {
+                    if let Some(mut copia) = copia {
+                        cust_tipo_fn(l.tipo, 0x48, copia.as_mut_ptr() as usize);
+                    }
+                    continue;
+                }
+                if let Some(copia) = copia {
                     m.trocas.push(CustTroca { dono: t, tipo, pos, copia });
                 }
-                rtti::type_assign(l.tipo as *mut c_void, el as *mut c_void, es as *const c_void);
+                campo_indice.write_unaligned(indice);
                 m.contagem.trocas += 1;
             }
             None => {
+                let ultimo = ultimo_indice.get_or_insert_with(|| {
+                    (0..nt).map(|pos| ((et + pos * l.passo + l.indice) as *const i32).read_unaligned())
+                        .max().unwrap_or(-1).max(-1)
+                });
+                let Some(indice) = ultimo.checked_add(1) else { continue };
                 m.anotar(lista_t, CustElemento::Valor { tipo: l.tipo, passo: l.passo });
-                if cust_anexar_valor(lista_t, l.tipo, l.passo, es).is_none() {
-                    continue;
-                }
+                let Some(nova) = cust_anexar_valor(lista_t, l.tipo, l.passo, es) else { continue };
+                ((nova + l.indice) as *mut i32).write_unaligned(indice);
+                *ultimo = indice;
                 m.contagem.escolhas[tipo as usize] += 1;
-                // A definição nova é pedida ao recurso do alvo: a troca de aparência leva o pedido ao recurso de mod.
-                if app && recurso_s != 0 && recurso_s != recurso_t {
-                    m.override_(recurso_t, recurso_s, cu64(es + l.chave));
-                }
             }
+        }
+        // O seletor consulta o recurso da opção alvo mesmo quando substituímos uma definição existente.
+        if app && recurso_s != 0 {
+            m.override_(recurso_t, recurso_s, cu64(es + l.chave));
         }
         cust_registrar_nome(cust_nome_da_escolha(dono, &chave));
         if cabelo {
@@ -1254,9 +1363,10 @@ pub(crate) unsafe fn cust_mesclar_opcoes(c: &CustCampos, m: &mut CustMescla, alv
     }
 }
 
-/// `index` de cada escolha = posição dela na lista: a tela e o save escolhem pelo índice, e a mescla deslocou as posições.
-pub(crate) unsafe fn cust_regenerar(c: &CustCampos, m: &mut CustMescla, opcoes: usize) {
-    for i in 0..cust_arr(opcoes).1 {
+/// Uma opção inteira nova recebe a numeração posicional. As escolhas das opções
+/// existentes já foram mantidas ou estendidas em `cust_mesclar_escolhas`.
+unsafe fn cust_regenerar_novas(c: &CustCampos, m: &mut CustMescla, opcoes: usize, primeira_nova: usize) {
+    for i in primeira_nova..cust_arr(opcoes).1 {
         let t = cust_opcao(opcoes, i);
         let Some(tipo) = cust_tipo_da_opcao(c, t) else { continue };
         let l = c.listas[tipo as usize];
@@ -1280,33 +1390,104 @@ pub(crate) unsafe fn cust_mesclar_recurso(c: &CustCampos, m: &mut CustMescla, al
     m.contagem.fontes += fontes.len() as u32;
     for k in [2, 1, 0] {
         let (opcoes, grupos) = (alvo + CUST_OPCOES_OFF[k], alvo + CUST_GRUPOS_OFF[k]);
+        let primeira_nova = cust_arr(opcoes).1;
         cust_consertar_caminhos(c, m, caminho, opcoes);
         for f in fontes {
             cust_mesclar_grupos(m, grupos, f + CUST_GRUPOS_OFF[k]);
-            m.contagem.expandidas += cust_expandir(c, f + CUST_OPCOES_OFF[k]);
+            cust_expandir(c, m, f + CUST_OPCOES_OFF[k]);
             cust_mesclar_opcoes(c, m, opcoes, f + CUST_OPCOES_OFF[k], false);
         }
         for f in fontes {
             cust_mesclar_opcoes(c, m, opcoes, f + CUST_OPCOES_OFF[k], true);
         }
-        cust_regenerar(c, m, opcoes);
+        cust_regenerar_novas(c, m, opcoes, primeira_nova);
     }
 }
 
-/// Recurso de customização de um `SharedPtr<ResourceToken>` terminado, com a classe conferida; espera até `espera_ms` o token terminar.
-pub(crate) unsafe fn cust_recurso_do_token(c: &CustCampos, token: u64, espera_ms: u64) -> Option<[u64; 2]> {
-    if token == 0 || !crate::memoria::is_readable(token as *const c_void, 0x60) {
-        return None;
+/// Adiciona definições de olhos no fim. A definição original fica viva e mantém
+/// seu ID. A cópia temporária mantém o modelo válido mesmo se o DynArray realocar.
+unsafe fn cust_anexar_olhos(c: &CustCampos, m: &mut CustMescla, t: usize, extras: &[OlhoExtra]) {
+    let l = c.listas[CustTipo::App as usize];
+    let lista = t + l.campo;
+    let (dados, n, _) = cust_arr(lista);
+    let recurso_base = cu64(t + c.recurso);
+    if extras.is_empty() || dados == 0 || n == 0 || recurso_base == 0 {
+        return;
+    }
+    let mut usados = std::collections::HashSet::new();
+    let mut maior_indice = i32::MIN;
+    for pos in 0..n {
+        let escolha = dados + pos * l.passo;
+        usados.insert(cu64(escolha + l.chave));
+        maior_indice = maior_indice.max(((escolha + l.indice) as *const i32).read_unaligned());
+    }
+    let mut modelo = vec![0u64; l.passo.div_ceil(8)];
+    let ptr = modelo.as_mut_ptr() as usize;
+    cust_tipo_fn(l.tipo, 0x40, ptr);
+    rtti::type_assign(l.tipo as *mut c_void, ptr as *mut c_void, dados as *const c_void);
+    for extra in extras {
+        if extra.aparencia == 0 || extra.recurso == 0 || !usados.insert(extra.aparencia) {
+            continue;
+        }
+        let Some(indice) = maior_indice.checked_add(1) else { break };
+        m.anotar(lista, CustElemento::Valor { tipo: l.tipo, passo: l.passo });
+        let Some(nova) = cust_anexar_valor(lista, l.tipo, l.passo, ptr) else { break };
+        ((nova + l.chave) as *mut u64).write_unaligned(extra.aparencia);
+        ((nova + l.indice) as *mut i32).write_unaligned(indice);
+        if let Some(icone) = extra.icone {
+            ((nova + c.icone) as *mut u64).write_unaligned(icone);
+        }
+        maior_indice = indice;
+        m.override_(recurso_base, extra.recurso, extra.aparencia);
+        cust_registrar_nome(extra.aparencia);
+        m.contagem.escolhas[CustTipo::App as usize] += 1;
+    }
+    cust_tipo_fn(l.tipo, 0x48, ptr);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CustCarga {
+    Pendente,
+    Pronta([u64; 2]),
+    Falhou,
+}
+
+/// Distingue um recurso que pode chegar no próximo Initialize de um erro definitivo de carga.
+unsafe fn cust_recurso_do_token(c: &CustCampos, token: u64, espera_ms: u64) -> CustCarga {
+    if token == 0 {
+        return CustCarga::Pendente;
+    }
+    if !crate::memoria::is_readable(token as *const c_void, 0x60) {
+        return CustCarga::Falhou;
     }
     let inicio = std::time::Instant::now();
-    while ((token + 0x58) as *const i32).read_volatile() == 0 && ((token + 0x5c) as *const i32).read_volatile() == 0 {
-        if inicio.elapsed().as_millis() as u64 >= espera_ms {
-            return None;
+    loop {
+        let terminou = ((token + 0x58) as *const i32).read_volatile();
+        let erro = ((token + 0x5c) as *const u8).read_volatile();
+        match crate::arquivos_do_jogo::resource_token_status(terminou, erro) {
+            1 => break,
+            2 => return CustCarga::Falhou,
+            _ if inicio.elapsed().as_millis() as u64 >= espera_ms => return CustCarga::Pendente,
+            _ => std::thread::sleep(std::time::Duration::from_millis(5)),
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let h = [cu64(token as usize + 0x28), cu64(token as usize + 0x30)];
-    (h[0] != 0 && h[1] != 0 && class_is_kind_of(rtti::class_of(h[0] as *mut c_void), c.classe_recurso as *mut c_void)).then_some(h)
+    if h[0] != 0 && h[1] != 0 && class_is_kind_of(rtti::class_of(h[0] as *mut c_void), c.classe_recurso as *mut c_void) {
+        CustCarga::Pronta(h)
+    } else {
+        CustCarga::Falhou
+    }
+}
+
+impl CustMescla {
+    fn recurso_pronto(&mut self, carga: CustCarga) -> Option<[u64; 2]> {
+        match carga {
+            CustCarga::Pendente => self.carga_pendente = true,
+            CustCarga::Falhou => {}
+            CustCarga::Pronta(handle) => return Some(handle),
+        }
+        None
+    }
 }
 
 /// Recurso base de cada variante no sistema de customização: `SharedPtr<ResourceToken>` masculino e feminino.
@@ -1316,27 +1497,27 @@ const CUST_TOKEN_CAMINHO: usize = 0x48;
 /// Espera do token do recurso base no `Initialize`: a carga do save já pediu o recurso, e o hook não pode segurar a thread do jogo.
 const CUST_ESPERA_DO_BASE_MS: u64 = 250;
 
-/// No `Initialize` do sistema de customização, antes do original: mescla as fontes de mod nos 2 recursos base, uma vez por processo.
+/// No `Initialize`, antes do original: mescla as fontes disponíveis nos dois recursos base.
 pub(crate) unsafe fn cust_mesclar_no_sistema(sys: u64) -> Option<CustContagem> {
     if !CUST_LIGADO.load(Ordering::Relaxed) || sys == 0 {
         return None;
     }
     let c = cust_campos()?;
     let mut g = CUST.lock().ok()?;
-    if g.as_ref().is_some_and(|m| m.mesclado) {
+    if !CUST_LIGADO.load(Ordering::Relaxed) || g.mescla.as_ref().is_some_and(|m| m.mesclado) {
         return None;
     }
-    let fontes_por_variante = CUST_FONTES.lock().ok()?.clone();
     let so_montadas = CUST_SO_MONTADAS.load(Ordering::Relaxed);
     let mut m = CustMescla::default();
     for (k, off) in CUST_SISTEMA_TOKENS.into_iter().enumerate() {
         let token = cu64(sys as usize + off);
-        let Some(base) = cust_recurso_do_token(&c, token, CUST_ESPERA_DO_BASE_MS) else { continue };
-        let fontes: Vec<usize> = fontes_por_variante[k]
+        let carga = cust_recurso_do_token(&c, token, CUST_ESPERA_DO_BASE_MS);
+        let Some(base) = m.recurso_pronto(carga) else { continue };
+        let fontes: Vec<usize> = g.fontes[k]
             .iter()
             .filter_map(|f| match f {
                 // Token da tabela que ainda não terminou fica de fora: esperar cada fonte aqui atrasaria a carga do save.
-                CustFonte::Token(t) if !so_montadas => cust_recurso_do_token(&c, t[0], 0).map(|h| h[0] as usize),
+                CustFonte::Token(t) if !so_montadas => m.recurso_pronto(cust_recurso_do_token(&c, t.bruto[0], 0)).map(|h| h[0] as usize),
                 CustFonte::Token(_) => None,
                 CustFonte::Recurso(r) => Some(*r),
             })
@@ -1345,6 +1526,15 @@ pub(crate) unsafe fn cust_mesclar_no_sistema(sys: u64) -> Option<CustContagem> {
         (*(base[1] as *const std::sync::atomic::AtomicU32)).fetch_add(1, Ordering::SeqCst);
         m.alvos.push(base);
         cust_mesclar_recurso(&c, &mut m, base[0] as usize, cu64(token as usize + CUST_TOKEN_CAMINHO), &fontes);
+        if !g.olhos[k].is_empty() {
+            let opcoes_da_cabeca = base[0] as usize + CUST_OPCOES_OFF[0];
+            let olhos = cname("eyes_color");
+            let alvo = (0..cust_arr(opcoes_da_cabeca).1).map(|i| cust_opcao(opcoes_da_cabeca, i))
+                .find(|&t| cust_tipo_da_opcao(&c, t) == Some(CustTipo::App) && cu64(t + c.nome) == olhos);
+            if let Some(alvo) = alvo {
+                cust_anexar_olhos(&c, &mut m, alvo, &g.olhos[k]);
+            }
+        }
     }
     if !m.cores.is_empty() {
         if let Some(t) = crate::tweakdb::singleton() {
@@ -1361,22 +1551,19 @@ pub(crate) unsafe fn cust_mesclar_no_sistema(sys: u64) -> Option<CustContagem> {
     }
     m.mesclado = true;
     let contagem = m.contagem;
-    *g = Some(m);
+    g.mescla = Some(m);
     crate::veredito_dev!("[a47c] mescla no Initialize: {contagem:?}");
     Some(contagem)
 }
 
-/// `RemoveCustomEntries`: as listas voltam ao tamanho de antes, as escolhas substituídas, os índices e os caminhos voltam, e saem os overrides, as cores
-/// e os nomes. `false` se não havia mescla.
-pub(crate) unsafe fn cust_remover() -> bool {
-    let Some(c) = cust_campos() else { return false };
-    let Ok(mut g) = CUST.lock() else { return false };
-    let Some(mut m) = g.take() else { return false };
-    if !m.mesclado {
-        return false;
-    }
-    for (arr, tamanho, el) in m.tamanhos.iter().rev() {
-        cust_truncar(*arr, *tamanho, *el);
+/// Reverte índices, escolhas e caminhos enquanto todas as opções ainda estão vivas.
+unsafe fn cust_desfazer_escolhas(c: &CustCampos, m: &mut CustMescla) {
+    for (dono, tipo, pos, antigo) in m.indices.drain(..).rev() {
+        let l = c.listas[tipo as usize];
+        let (e, n, _) = cust_arr(dono + l.campo);
+        if pos < n {
+            ((e + pos * l.passo + l.indice) as *mut i32).write_unaligned(antigo);
+        }
     }
     for tr in m.trocas.drain(..) {
         let l = c.listas[tr.tipo as usize];
@@ -1387,19 +1574,35 @@ pub(crate) unsafe fn cust_remover() -> bool {
         }
         cust_tipo_fn(l.tipo, 0x48, copia);
     }
-    for (dono, tipo, pos, antigo) in m.indices.drain(..).rev() {
-        let l = c.listas[tipo as usize];
-        let (e, n, _) = cust_arr(dono + l.campo);
-        if pos < n {
-            ((e + pos * l.passo + l.indice) as *mut i32).write_unaligned(antigo);
-        }
-    }
     for (dono, antigo) in m.caminhos.drain(..).rev() {
         ((dono + c.recurso) as *mut u64).write_unaligned(antigo);
     }
-    for (recurso, aparencia) in m.overrides.drain(..) {
-        remover_app_override(recurso, aparencia);
+    for (arr, tamanho, el) in m.tamanhos.iter().rev() {
+        cust_truncar(*arr, *tamanho, *el);
     }
+}
+
+/// Desfaz a mescla dos recursos e limpa os nomes das opções de mods. `false` se não havia mescla.
+pub(crate) unsafe fn cust_remover() -> bool {
+    cust_remover_quando(|_| true)
+}
+
+unsafe fn cust_remover_quando(pode_remover: impl FnOnce(&CustMescla) -> bool) -> bool {
+    let Some(c) = cust_campos() else { return false };
+    let Ok(mut estado) = CUST.lock() else { return false };
+    if !estado.mescla.as_ref().is_some_and(pode_remover) {
+        return false;
+    }
+    cust_retirar_mescla(&c, &mut estado.mescla)
+}
+
+unsafe fn cust_retirar_mescla(c: &CustCampos, mescla: &mut Option<CustMescla>) -> bool {
+    let Some(mut m) = mescla.take() else { return false };
+    if !m.mesclado {
+        return false;
+    }
+    cust_desfazer_escolhas(c, &mut m);
+    m.restaurar_overrides();
     if let (Some(antes), Some(t)) = (m.cores_antes.take(), crate::tweakdb::singleton()) {
         let id = bwms_primitives::tweak_db_id(CUST_CORES_FLAT);
         crate::tweakdb::set_flat_array_u64_by_id(t, id, id, &antes);
@@ -1416,7 +1619,7 @@ pub(crate) unsafe fn cust_remover() -> bool {
 
 #[cfg(feature = "devtools")]
 pub(crate) fn cust_contagem() -> Option<CustContagem> {
-    CUST.lock().ok()?.as_ref().filter(|m| m.mesclado).map(|m| m.contagem)
+    CUST.lock().ok()?.mescla.as_ref().filter(|m| m.mesclado).map(|m| m.contagem)
 }
 
 /// `(objeto da opção, nome, visível e ligada)` do `Handle<gameuiCharacterCustomizationOption>` em `opcao`.
@@ -1443,27 +1646,57 @@ unsafe fn cust_opcao_de_mod_visivel(opcao: u64) -> Option<(usize, u64)> {
     (visivel && cust_nome_de_mod(nome)).then_some((obj, nome))
 }
 
-/// No `InitializeAppOption`/`InitializeMorphOption`, antes do original: a opção de mod entra nas opções do estado do save (array
-/// ordenado), senão o motor não a monta e a escolha salva some.
+/// Nas duas rotinas de inicialização, o estado é `Map<CName, CName>`: chaves em +0,
+/// valores em +0x10 e a marca de ordenação em +0x20. A escolha nova começa sem valor.
+unsafe fn cust_inserir_no_estado(mapa: usize, nome: u64) -> bool {
+    if mapa == 0 || !crate::memoria::is_readable(mapa as *const c_void, 0x24) {
+        return false;
+    }
+    let chaves = mapa;
+    let valores = mapa + 0x10;
+    let (e, n, cap_chaves) = cust_arr(chaves);
+    let (v, m, cap_valores) = cust_arr(valores);
+    if n != m || n > cap_chaves || n > cap_valores || n == u32::MAX as usize {
+        return false;
+    }
+    if n != 0 && (e == 0 || v == 0 || e % 8 != 0 || v % 8 != 0
+        || !crate::memoria::is_readable(e as *const c_void, n * 8)
+        || !crate::memoria::is_readable(v as *const c_void, n * 8))
+    {
+        return false;
+    }
+    let atual = if n == 0 { &[] } else { std::slice::from_raw_parts(e as *const u64, n) };
+    let fora_de_ordem = (mapa as *const u8).add(0x20).read() & 1 != 0;
+    let pos = if fora_de_ordem {
+        if atual.contains(&nome) {
+            return false;
+        }
+        n
+    } else {
+        match atual.binary_search(&nome) {
+            Ok(_) => return false,
+            Err(pos) => pos,
+        }
+    };
+    if !cust_reservar_mais_um(chaves, 8) || !cust_reservar_mais_um(valores, 8) {
+        return false;
+    }
+    // Reserve pode mudar as duas bases. Os tamanhos só são publicados depois de inserir o par.
+    for (arr, dado) in [(chaves, nome), (valores, 0)] {
+        let dados = cust_arr(arr).0 as *mut u64;
+        std::ptr::copy(dados.add(pos), dados.add(pos + 1), n - pos);
+        dados.add(pos).write(dado);
+    }
+    ((chaves + 0xc) as *mut u32).write_unaligned(n as u32 + 1);
+    ((valores + 0xc) as *mut u32).write_unaligned(n as u32 + 1);
+    true
+}
+
 pub(crate) unsafe fn cust_marcar_estado(opcao: u64, estado: u64) -> bool {
     let Some((_, nome)) = cust_opcao_de_mod_visivel(opcao) else { return false };
-    if estado == 0 || !crate::memoria::is_readable(estado as *const c_void, 0x10) {
+    if !cust_inserir_no_estado(estado as usize, nome) {
         return false;
     }
-    let arr = estado as usize;
-    let (e, n, _) = cust_arr(arr);
-    if n != 0 && (e == 0 || !crate::memoria::is_readable(e as *const c_void, n * 8)) {
-        return false;
-    }
-    let atual: &[u64] = if n == 0 { &[] } else { std::slice::from_raw_parts(e as *const u64, n) };
-    let Err(pos) = cust_posicao_ordenada(atual, nome) else { return false };
-    if !cust_reservar_mais_um(arr, 8) {
-        return false;
-    }
-    let e = cust_arr(arr).0 as *mut u64;
-    std::ptr::copy(e.add(pos), e.add(pos + 1), n - pos);
-    e.add(pos).write_unaligned(nome);
-    ((arr + 0xc) as *mut u32).write_unaligned(n as u32 + 1);
     #[cfg(feature = "devtools")]
     CUST_MARCAS[0].fetch_add(1, Ordering::Relaxed);
     true
@@ -1486,29 +1719,60 @@ pub(crate) unsafe fn cust_marcar_ativo(opcao: u64) -> bool {
 /// `bwms-customizations.txt` (`<male|female> | <caminho>`, `bwms_primitives::tabelas::Customizacao`), na carga das tabelas (game thread): desfaz a mescla
 /// anterior (a tabela nova substitui a velha inteira), pede o token de cada recurso e liga os hooks. Devolve as fontes.
 pub(crate) unsafe fn cust_tabela(texto: &str) -> usize {
-    cust_remover();
-    // Índice em `CUST_FONTES`: 0 = masculino, 1 = feminino.
+    // Índice das fontes: 0 = masculino, 1 = feminino.
     let linhas: Vec<(usize, u64)> = bwms_primitives::tabelas::ler(texto, bwms_primitives::tabelas::Customizacao::ler)
         .flatten()
         .map(|c| (usize::from(c.feminino), bwms_primitives::resource_path_hash(c.caminho)))
         .collect();
+    let mut olhos = [Vec::new(), Vec::new()];
+    for olho in bwms_primitives::tabelas::ler(texto, bwms_primitives::tabelas::OlhoExtra::ler).flatten() {
+        if !crate::resource_exists(olho.caminho) {
+            crate::log_dev!("[a47c] aparência de olhos {} sem recurso: {}", olho.aparencia, olho.caminho);
+            continue;
+        }
+        olhos[usize::from(olho.feminino)].push(OlhoExtra {
+            recurso: bwms_primitives::resource_path_hash(olho.caminho),
+            aparencia: cname(olho.aparencia),
+            icone: (!olho.icone.is_empty()).then(|| bwms_primitives::tweak_db_id(olho.icone)),
+        });
+    }
     let mut n = 0;
-    if let Ok(mut f) = CUST_FONTES.lock() {
-        f[0].retain(|x| matches!(x, CustFonte::Recurso(_)));
-        f[1].retain(|x| matches!(x, CustFonte::Recurso(_)));
+    let mut novas = [Vec::new(), Vec::new()];
+    if !linhas.is_empty() {
+        let Some(soltar) = SoltarToken::resolver() else { return 0 };
         for (k, h) in &linhas {
-            if let Some(t) = crate::jogo::recursos::token_do_path(*h).filter(|t| t[0] != 0) {
-                f[*k].push(CustFonte::Token(t));
-                n += 1;
+            if let Some(bruto) = crate::jogo::recursos::token_do_path(*h) {
+                let token = CustToken { bruto, soltar };
+                if bruto[0] != 0 {
+                    novas[*k].push(CustFonte::Token(token));
+                    n += 1;
+                }
             }
         }
     }
-    let mescla_tem_fonte = cust_ligar_mescla(&CUST_LIGADO, n, || cust_campos().is_some());
+    let campos = cust_campos();
+    let Ok(mut estado) = CUST.lock() else { return 0 };
+    if let Some(c) = campos.as_ref() {
+        cust_retirar_mescla(c, &mut estado.mescla);
+    } else if estado.mescla.is_some() {
+        return 0;
+    }
+    let retiradas = estado.trocar_fontes(novas);
+    #[cfg(feature = "devtools")]
+    {
+        // O teste precisa detectar também as fontes que nem chegaram a produzir um token.
+        estado.fontes_pedidas = linhas.len();
+    }
+    let n_olhos = olhos.iter().map(Vec::len).sum::<usize>();
+    estado.olhos = olhos;
+    let mescla_tem_fonte = cust_ligar_mescla(&CUST_LIGADO, n + n_olhos, || campos.is_some());
+    drop(estado);
+    drop(retiradas);
     if mescla_tem_fonte {
         crate::corpo_e_rosto::install_a47_produto();
     }
-    crate::veredito_dev!("[a47c] customizations: {} linha(s), {n} token(s) pedido(s), mescla ligada {mescla_tem_fonte}", linhas.len());
-    n
+    crate::veredito_dev!("[a47c] customizations: {} linha(s), {n} token(s) pedido(s), {n_olhos} olho(s), mescla ligada {mescla_tem_fonte}", linhas.len());
+    n + n_olhos
 }
 
 /// Grava a mescla ligada nos dois sentidos: só com fonte da tabela e os campos do RTTI. Tabela sem fonte (vazia, ou ausente, que a recarga passa vazia)
@@ -1520,7 +1784,7 @@ pub(crate) fn cust_ligar_mescla(ligado: &std::sync::atomic::AtomicBool, fontes: 
 }
 
 /// Fonte pedida por tabela (`Token`) ainda guardada; a de teste (`Recurso`) não conta.
-pub(crate) fn cust_tem_fonte_de_tabela(fontes: &[Vec<CustFonte>; 2]) -> bool {
+fn cust_tem_fonte_de_tabela(fontes: &[Vec<CustFonte>; 2]) -> bool {
     fontes.iter().flatten().any(|f| matches!(f, CustFonte::Token(_)))
 }
 
@@ -1528,7 +1792,7 @@ pub(crate) fn cust_tem_fonte_de_tabela(fontes: &[Vec<CustFonte>; 2]) -> bool {
 /// vazia, desfaz a mescla, tira os tokens das fontes e desliga `CUST_LIGADO`. Sem fonte anterior não há o que desfazer, e o boot
 /// sem customizations não resolve os campos do RTTI.
 pub(crate) unsafe fn cust_tabela_ausente() {
-    if CUST_FONTES.lock().is_ok_and(|f| cust_tem_fonte_de_tabela(&f)) {
+    if CUST.lock().is_ok_and(|estado| cust_tem_fonte_de_tabela(&estado.fontes) || estado.olhos.iter().any(|v| !v.is_empty())) {
         cust_tabela("");
     }
 }
@@ -1665,12 +1929,13 @@ pub(crate) unsafe extern "C" fn tramp_entity_apply_morph_target(_c: *mut c_void,
     let region = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let valor = f32::from_bits(args.get(3).map(|(v, _)| *v as u32).unwrap_or(0));
     let manager = morph_manager_de(entity);
-    if manager.is_null() {
+    let aplicar = crate::rebase(MORPH_APPLY_VM);
+    if manager.is_null() || aplicar.is_null() {
         write_bool_ret(out, false);
         return;
     }
     // TODO(B4 §B.7): efeito do 5º argumento (`w3`) não medido; medir comparando `morph_peso` depois de chamar com 0 e com 1 no mesmo alvo.
-    let aplicar: unsafe extern "C" fn(*mut c_void, u64, u64, f32, u32) = std::mem::transmute(crate::rebase(MORPH_APPLY_VM));
+    let aplicar: unsafe extern "C" fn(*mut c_void, u64, u64, f32, u32) = std::mem::transmute(aplicar);
     aplicar(manager, target, region, valor, 0);
     write_bool_ret(out, true);
 }
@@ -1834,11 +2099,12 @@ pub(crate) struct CustMescla {
     pub(crate) trocas: Vec<CustTroca>,
     pub(crate) indices: Vec<(usize, CustTipo, usize, i32)>,
     pub(crate) caminhos: Vec<(usize, u64)>,
-    pub(crate) overrides: Vec<(u64, u64)>,
+    overrides: std::collections::HashMap<(u64, u64), Option<u64>>,
     pub(crate) cores: Vec<u64>,
     pub(crate) cores_antes: Option<Vec<u64>>,
     pub(crate) alvos: Vec<[u64; 2]>,
     pub(crate) mesclado: bool,
+    carga_pendente: bool,
     pub(crate) contagem: CustContagem,
 }
 
@@ -1849,11 +2115,22 @@ impl CustMescla {
         }
     }
     pub(crate) fn override_(&mut self, recurso: u64, substituto: u64, aparencia: u64) {
-        registrar_app_override(recurso, substituto, aparencia);
-        if !self.overrides.contains(&(recurso, aparencia)) {
-            self.overrides.push((recurso, aparencia));
+        let chave = (recurso, aparencia);
+        let novo = (recurso != substituto).then_some(substituto);
+        // Uma escolha posterior pode voltar a usar o .app base. Remova a rota
+        // criada pela mescla anterior desta mesma escolha.
+        if novo.is_none() && !self.overrides.contains_key(&chave) {
+            return;
         }
+        let anterior = trocar_app_override(recurso, aparencia, novo);
+        self.overrides.entry(chave).or_insert(anterior);
         self.contagem.overrides += 1;
+    }
+
+    fn restaurar_overrides(&mut self) {
+        for ((recurso, aparencia), anterior) in self.overrides.drain() {
+            trocar_app_override(recurso, aparencia, anterior);
+        }
     }
 }
 
@@ -2043,12 +2320,13 @@ pub(crate) unsafe extern "C" fn a47_initialize(sys: u64, puppet: u64, masc: u64,
     original(sys, puppet, masc, functor)
 }
 
-/// `Uninitialize(sys)`: só repassa. A mescla fica nos recursos base, que seguem em memória para o próximo `Initialize`.
+/// Depois de o motor fechar esta sessão, desfaça somente a mescla incompleta para o próximo `Initialize`.
 pub(crate) unsafe extern "C" fn a47_uninitialize(sys: u64) {
     #[cfg(feature = "devtools")]
     A47_CICLO_CHAMADAS[1].fetch_add(1, Ordering::Relaxed);
     let original: unsafe extern "C" fn(u64) = std::mem::transmute(original_publicado(&ORIG_A47_UNINITIALIZE));
-    original(sys)
+    original(sys);
+    cust_remover_quando(|m| m.carga_pendente);
 }
 
 /// Ganchos do ciclo do sistema de customização: `Initialize`, `Uninitialize` e os 3 `Initialize*Option`, cada um uma vez.
@@ -2549,10 +2827,41 @@ mod tabela_de_customizations {
     /// A recarga sem o arquivo só tem o que desfazer com fonte pedida por tabela (`Token`); a de teste (`Recurso`) não conta.
     #[test]
     fn so_fonte_de_tabela_pede_a_volta_sem_o_arquivo() {
+        let token = || CustFonte::Token(CustToken { bruto: [0x20, 0], soltar: SoltarToken::sem_alocador_do_jogo() });
         assert!(!cust_tem_fonte_de_tabela(&[vec![], vec![]]));
         assert!(!cust_tem_fonte_de_tabela(&[vec![CustFonte::Recurso(0x10)], vec![]]));
-        assert!(cust_tem_fonte_de_tabela(&[vec![CustFonte::Recurso(0x10)], vec![CustFonte::Token([0x20, 0x28])]]));
-        assert!(cust_tem_fonte_de_tabela(&[vec![CustFonte::Token([0x20, 0x28])], vec![]]));
+        assert!(cust_tem_fonte_de_tabela(&[vec![CustFonte::Recurso(0x10)], vec![token()]]));
+        assert!(cust_tem_fonte_de_tabela(&[vec![token()], vec![]]));
+    }
+
+    #[test]
+    fn recarregar_soltar_so_tokens_retirados() {
+        use std::sync::atomic::AtomicU32;
+        let antes = AtomicU32::new(2);
+        let depois = AtomicU32::new(2);
+        let token = |contagem: &AtomicU32| CustFonte::Token(CustToken {
+            bruto: [0x20, contagem as *const AtomicU32 as u64],
+            soltar: SoltarToken::sem_alocador_do_jogo(),
+        });
+        let mut estado = CustEstado {
+            olhos: [Vec::new(), Vec::new()],
+            mescla: None,
+            fontes: [vec![CustFonte::Recurso(0x10), token(&antes)], Vec::new()],
+            #[cfg(feature = "devtools")]
+            fontes_pedidas: 1,
+        };
+        let antigas = estado.trocar_fontes([Vec::new(), vec![token(&depois)]]);
+        assert_eq!(antes.load(Ordering::SeqCst), 2);
+        assert!(matches!(&estado.fontes[0][..], [CustFonte::Recurso(0x10)]));
+        assert!(matches!(&estado.fontes[1][..], [CustFonte::Token(_)]));
+        drop(antigas);
+        assert_eq!(antes.load(Ordering::SeqCst), 1);
+        assert_eq!(depois.load(Ordering::SeqCst), 2);
+
+        drop(estado.trocar_fontes([Vec::new(), Vec::new()]));
+        assert_eq!(depois.load(Ordering::SeqCst), 1);
+        assert!(!cust_tem_fonte_de_tabela(&estado.fontes));
+        assert!(matches!(&estado.fontes[0][..], [CustFonte::Recurso(0x10)]));
     }
 }
 
@@ -2673,19 +2982,6 @@ mod mescla_de_customizacao {
         assert_eq!(casa(1, "anything", 2, Some("")), (true, true));
     }
 
-    /// Vetores `[B3]`: busca no array ordenado do estado do save.
-    #[test]
-    fn posicao_ordenada_do_estado() {
-        let v = [3u64, 9, 20];
-        assert_eq!(cust_posicao_ordenada(&v, 9), Ok(1));
-        assert_eq!(cust_posicao_ordenada(&v, 1), Err(0));
-        assert_eq!(cust_posicao_ordenada(&v, 10), Err(2));
-        assert_eq!(cust_posicao_ordenada(&v, 99), Err(3));
-        assert_eq!(cust_posicao_ordenada(&v, 3), Ok(0));
-        assert_eq!(cust_posicao_ordenada(&v, 20), Ok(2));
-        assert_eq!(cust_posicao_ordenada(&[], 99), Err(0));
-    }
-
     /// Vetores `[B4]`: o conjunto de nomes de mod não conta repetido, não tem o vazio e some ao zerar.
     #[test]
     fn nomes_de_mod_contam_sem_repetir() {
@@ -2742,24 +3038,29 @@ mod mescla_de_customizacao {
         let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
         zerar_nomes();
         let (hairs, eyes, beard) = (0x4A11, 0xE7E5, 0xBEA4);
-        let (alvo_hairs, alvo_eyes) = (vazado([0xA1u64, 0xA2, 0, 0]), vazado([0xB1u64, 0]));
-        let (fonte_hairs, fonte_beard) = (vazado([0xF1u64, 0xF2]), vazado([0xF9u64]));
+        let (alvo_hairs, alvo_eyes) = (vazado([0u64; 10]), vazado([0xB1u64, 0]));
+        alvo_hairs[..2].copy_from_slice(&[0xA1, 0xA2]);
+        let (fonte_hairs, fonte_beard) = (vazado([0xA1u64, 0xF1, 0xF1, 0xF2]), vazado([0xF9u64]));
         // Grupo (0x18 B): `name` em +0, `options` (`DynArray<CName>`) em +8.
         let grupo = |nome: u64, a: [u64; 2]| [nome, a[0], a[1]];
         let ga = vazado([grupo(hairs, arr(alvo_hairs, 2)), grupo(eyes, arr(alvo_eyes, 1))]);
-        let gf = vazado([grupo(hairs, arr(fonte_hairs, 2)), grupo(beard, arr(fonte_beard, 1))]);
+        let gf = vazado([grupo(hairs, arr(fonte_hairs, 4)), grupo(beard, arr(fonte_beard, 1))]);
         let alvo = vazado([ga.as_mut_ptr() as u64, 2 | 2 << 32]);
         let fonte = vazado([gf.as_mut_ptr() as u64, 2 | 2 << 32]);
         let mut m = CustMescla::default();
-        unsafe { cust_mesclar_grupos(&mut m, alvo.as_mut_ptr() as usize, fonte.as_mut_ptr() as usize) };
+        for _ in 0..2 {
+            unsafe { cust_mesclar_grupos(&mut m, alvo.as_mut_ptr() as usize, fonte.as_mut_ptr() as usize) };
+        }
         let opcoes = |g: &[u64; 3]| lidos(&[g[1], g[2]]);
         let obtido = (opcoes(&ga[0]), opcoes(&ga[1]), unsafe { cust_arr(alvo.as_ptr() as usize) }.1);
-        let registrados = [0xF1, 0xF2, 0xF9].map(cust_nome_de_mod);
+        let registrados = [0xA1, 0xF1, 0xF2, 0xF9].map(cust_nome_de_mod);
         zerar_nomes();
         assert_eq!(obtido, (vec![0xA1, 0xA2, 0xF1, 0xF2], vec![0xB1], 2));
         assert_eq!(m.contagem.grupos, 2);
         assert_eq!(m.tamanhos.iter().map(|t| t.1).collect::<Vec<_>>(), vec![2]);
-        assert_eq!(registrados, [true, true, false]);
+        assert_eq!(registrados, [false, true, true, false]);
+        unsafe { cust_desfazer_escolhas(&campos_de_teste(), &mut m) };
+        assert_eq!(opcoes(&ga[0]), vec![0xA1, 0xA2]);
     }
 
     /// Campos de teste para `cust_opcao_do_estado`: no `info`, `name` em +0, `hidden` em +8, `enabled` em +0x10; no estado da opção, `info` em +0
@@ -2804,9 +3105,18 @@ mod mescla_de_customizacao {
             let handle = vazado([opcao.as_mut_ptr() as u64, 0]);
             let buf = vazado([0u64; 4]);
             buf[..estado_antes.len()].copy_from_slice(estado_antes);
-            let estado = vazado(arr(buf, estado_antes.len()));
+            let valores = vazado([11u64, 19, 0, 0]);
+            let ks = arr(buf, estado_antes.len());
+            let vs = arr(valores, estado_antes.len());
+            let estado = vazado([ks[0], ks[1], vs[0], vs[1], 0]);
             let marcou = unsafe { cust_marcar_estado(handle.as_ptr() as u64, estado.as_mut_ptr() as u64) };
-            let estado_depois = lidos(estado);
+            let estado_depois = lidos(&[estado[0], estado[1]]);
+            let valores_depois = lidos(&[estado[2], estado[3]]);
+            assert_eq!(estado_depois.len(), valores_depois.len());
+            for (&chave, valor) in estado_depois.iter().zip(valores_depois) {
+                let esperado = estado_antes.iter().position(|&n| n == chave).map_or(0, |i| [11, 19][i]);
+                assert_eq!(valor, esperado);
+            }
             let ativou = unsafe { cust_marcar_ativo(handle.as_ptr() as u64) };
             let ativo = unsafe { cu8(opcao.as_ptr() as usize + 8) };
             (marcou, estado_depois, ativou, ativo)
@@ -2836,6 +3146,235 @@ mod mescla_de_customizacao {
                 (true, vec![0x50], true, 1),
             ]
         );
+    }
+
+    #[test]
+    fn mapa_de_estado_respeita_pares_fora_de_ordem_e_recusa_tamanhos_diferentes() {
+        let mut chaves = [9, 3, 0, 0];
+        let mut valores = [90, 30, 0, 0];
+        let ks = arr(&mut chaves, 2);
+        let vs = arr(&mut valores, 1);
+        let mut mapa = [ks[0], ks[1], vs[0], vs[1], 1];
+        let ptr = mapa.as_mut_ptr() as usize;
+        assert!(!unsafe { cust_inserir_no_estado(ptr, 5) });
+        assert_eq!(chaves, [9, 3, 0, 0]);
+        assert_eq!(valores, [90, 30, 0, 0]);
+        mapa[3] = arr(&mut valores, 2)[1];
+        assert!(!unsafe { cust_inserir_no_estado(ptr, 3) });
+        assert!(unsafe { cust_inserir_no_estado(ptr, 5) });
+        assert_eq!(chaves, [9, 3, 5, 0]);
+        assert_eq!(valores, [90, 30, 0, 0]);
+        assert_eq!((mapa[1] >> 32, mapa[3] >> 32, mapa[4]), (3, 3, 1));
+    }
+
+    #[test]
+    fn carga_pendente_pede_nova_mescla_e_falha_definitiva_nao() {
+        let campos = campos_de_teste();
+        let mut token = [0u64; 12];
+        let mut mescla = CustMescla::default();
+        token[0x58 / 8] = 1 | (1 << 32);
+        let falhou = unsafe { cust_recurso_do_token(&campos, token.as_ptr() as u64, 0) };
+        assert_eq!(falhou, CustCarga::Falhou);
+        assert_eq!(mescla.recurso_pronto(falhou), None);
+        assert!(!mescla.carga_pendente);
+
+        token[0x58 / 8] = 0;
+        let pendente = unsafe { cust_recurso_do_token(&campos, token.as_ptr() as u64, 0) };
+        assert_eq!(pendente, CustCarga::Pendente);
+        assert_eq!(mescla.recurso_pronto(pendente), None);
+        assert!(mescla.carga_pendente);
+        assert_eq!(mescla.recurso_pronto(CustCarga::Pronta([11, 22])), Some([11, 22]));
+        assert!(mescla.carga_pendente, "um recurso pronto não cancela a tentativa do pendente");
+    }
+
+    #[test]
+    fn restaura_indices_e_escolhas_homonimas_em_listas_distintas() {
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        struct Escolha {
+            nome: u64,
+            indice: i32,
+            _pad: u32,
+        }
+        extern "C" fn construir(_: *mut c_void, destino: *mut Escolha) {
+            unsafe { destino.write(Escolha { nome: 0, indice: 0, _pad: 0 }) };
+        }
+        extern "C" fn destruir(_: *mut c_void, _: *mut Escolha) {}
+        extern "C" fn atribuir(_: *mut c_void, destino: *mut Escolha, fonte: *const Escolha) {
+            unsafe { destino.write(fonte.read()) };
+        }
+        let _serie = SERIE.lock().unwrap_or_else(|e| e.into_inner());
+        zerar_nomes();
+        let mut vt = [0usize; 12];
+        vt[0x40 / 8] = construir as *const () as usize;
+        vt[0x48 / 8] = destruir as *const () as usize;
+        vt[0x58 / 8] = atribuir as *const () as usize;
+        let tipo = [vt.as_ptr() as usize, 0];
+        let mut c = campos_de_teste();
+        c.listas[0] = CustLista { tipo: tipo.as_ptr() as usize, passo: 16, campo: 0, tipo_array: 0, indice: 8, chave: 0 };
+        let escolha = |indice| Escolha { nome: 7, indice, _pad: 0 };
+        let mut primeira = [escolha(11)];
+        let mut segunda = [escolha(23)];
+        let fonte = [escolha(70)];
+        let montar = |base: u64| [base, 1 | 1 << 32, 0, 0, 0, 0, 0];
+        let mut op_a = montar(primeira.as_mut_ptr() as u64);
+        let mut op_b = montar(segunda.as_mut_ptr() as u64);
+        let mut op_fonte = montar(fonte.as_ptr() as u64);
+        let recursos = [0xc057_a10, 0xc057_b10];
+        let recurso_do_mod = 0xc057_f10;
+        let override_anterior = 0xc057_b11;
+        registrar_app_override(recursos[1], override_anterior, 7);
+        op_a[c.recurso / 8] = recursos[0];
+        op_b[c.recurso / 8] = recursos[1];
+        op_fonte[c.recurso / 8] = recurso_do_mod;
+        let alvos = [op_a.as_mut_ptr() as usize, op_b.as_mut_ptr() as usize];
+        let mut mescla = CustMescla::default();
+        for (i, alvo) in alvos.into_iter().enumerate() {
+            unsafe { cust_mesclar_escolhas(&c, &mut mescla, alvo, op_fonte.as_ptr() as usize, CustTipo::App) };
+            let (base, _, _) = unsafe { cust_arr(alvo) };
+            assert_eq!(unsafe { (*(base as *const Escolha)).indice }, [11, 23][i]);
+        }
+        for recurso in recursos {
+            let mut descritor = [recurso, 7];
+            assert_eq!(unsafe { crate::aparencia::aplicar_app_overrides(descritor.as_mut_ptr(), 1) }, 1);
+            assert_eq!(descritor, [recurso_do_mod, 7]);
+        }
+        // A opção mais recente usa explicitamente o .app original.
+        op_fonte[c.recurso / 8] = recursos[0];
+        unsafe { cust_mesclar_escolhas(&c, &mut mescla, alvos[0], op_fonte.as_ptr() as usize, CustTipo::App) };
+        let mut descritor = [recursos[0], 7];
+        assert_eq!(unsafe { aplicar_app_overrides(descritor.as_mut_ptr(), 1) }, 0);
+        assert_eq!(descritor, [recursos[0], 7]);
+        op_fonte[c.recurso / 8] = recursos[1];
+        unsafe { cust_mesclar_escolhas(&c, &mut mescla, alvos[1], op_fonte.as_ptr() as usize, CustTipo::App) };
+        let mut descritor = [recursos[1], 7];
+        assert_eq!(unsafe { aplicar_app_overrides(descritor.as_mut_ptr(), 1) }, 0);
+
+        unsafe { cust_desfazer_escolhas(&c, &mut mescla) };
+        mescla.restaurar_overrides();
+        let mut descritor = [recursos[1], 7];
+        assert_eq!(unsafe { aplicar_app_overrides(descritor.as_mut_ptr(), 1) }, 1);
+        assert_eq!(descritor, [override_anterior, 7]);
+        assert!(remover_app_override(recursos[1], 7));
+        assert!(!remover_app_override(recursos[0], 7));
+        zerar_nomes();
+        assert_eq!((primeira[0].indice, segunda[0].indice), (11, 23));
+
+        // 50 escolhas existentes e 300 novas passam pela mesma mescla usada no jogo.
+        let originais: Vec<_> = (0..50).map(|i| Escolha { nome: i + 1, indice: i as i32 + 1, _pad: 0 }).collect();
+        let extras: Vec<_> = (50..350).map(|i| Escolha { nome: i + 1, indice: 0, _pad: 0 }).collect();
+        let mut espaco = vec![escolha(-1); 350];
+        espaco[..50].copy_from_slice(&originais);
+        let mut destino = montar(espaco.as_mut_ptr() as u64);
+        destino[1] = 350 | 50 << 32;
+        let mut fonte = montar(extras.as_ptr() as u64);
+        fonte[1] = 300 | 300 << 32;
+        let alvo = destino.as_mut_ptr() as usize;
+        let mut mescla = CustMescla::default();
+        unsafe { cust_mesclar_escolhas(&c, &mut mescla, alvo, fonte.as_ptr() as usize, CustTipo::App) };
+        assert_eq!(unsafe { cust_arr(alvo) }.1, 350);
+        assert_eq!(&espaco[..50], &originais);
+        for (i, (nova, fonte)) in espaco[50..].iter().zip(&extras).enumerate() {
+            assert_eq!((nova.nome, nova.indice), (fonte.nome, i as i32 + 51));
+        }
+        unsafe { cust_desfazer_escolhas(&c, &mut mescla) };
+        assert_eq!(unsafe { cust_arr(alvo) }.1, 50);
+        assert_eq!(&espaco[..50], &originais);
+        zerar_nomes();
+
+        // Os olhos vanilla são numerados de 1 a 71. Adicionar 300 escolhas não
+        // altera a numeração original e jamais substitui um nome já presente.
+        let originais: Vec<_> = (1..=71).map(|i| Escolha { nome: i as u64, indice: i, _pad: 0 }).collect();
+        let mut espaco = vec![escolha(-1); 371];
+        espaco[..71].copy_from_slice(&originais);
+        let mut olhos = montar(espaco.as_mut_ptr() as u64);
+        olhos[1] = 371 | 71 << 32;
+        olhos[c.recurso / 8] = 0x51_10;
+        let alvo = olhos.as_mut_ptr() as usize;
+        let mut extras = vec![OlhoExtra { recurso: 0x52, aparencia: 1, icone: None }];
+        extras.extend((72..=371).map(|nome| OlhoExtra { recurso: 0x52, aparencia: nome, icone: None }));
+        extras.push(OlhoExtra { recurso: 0x53, aparencia: 72, icone: None });
+        let mut mescla = CustMescla::default();
+        unsafe { cust_anexar_olhos(&c, &mut mescla, alvo, &extras) };
+        assert_eq!(unsafe { cust_arr(alvo) }.1, 371);
+        assert_eq!(&espaco[..71], &originais);
+        assert!(espaco[71..].iter().enumerate().all(|(i, e)| e.indice == i as i32 + 72 && e.nome == i as u64 + 72));
+        let mut descritor = [0x51_10, 72];
+        assert_eq!(unsafe { aplicar_app_overrides(descritor.as_mut_ptr(), 1) }, 1);
+        assert_eq!(descritor, [0x52, 72]);
+        let mut original = [0x51_10, 1];
+        assert_eq!(unsafe { aplicar_app_overrides(original.as_mut_ptr(), 1) }, 0);
+        unsafe { cust_desfazer_escolhas(&c, &mut mescla) };
+        mescla.restaurar_overrides();
+        assert_eq!(unsafe { cust_arr(alvo) }.1, 71);
+        assert_eq!(&espaco[..71], &originais);
+        zerar_nomes();
+
+        // A mesma fonte pode ficar em cache entre duas recargas.
+        let mut escolhas_modelo = [escolha(4), escolha(8)];
+        let mut modelo = montar(escolhas_modelo.as_mut_ptr() as u64);
+        modelo[1] = 2 | 2 << 32;
+        modelo[c.recurso / 8] = 0xab;
+        let mut herdadas = [escolha(-1); 2];
+        let mut proprias = [escolha(-1); 2];
+        let mut sem_recurso = montar(herdadas.as_mut_ptr() as u64);
+        let mut com_recurso = montar(proprias.as_mut_ptr() as u64);
+        sem_recurso[1] = 2;
+        com_recurso[1] = 2;
+        com_recurso[c.recurso / 8] = 0xbc;
+        let a = sem_recurso.as_mut_ptr() as usize;
+        let b = com_recurso.as_mut_ptr() as usize;
+        let origem = modelo.as_ptr() as usize;
+        let mut mescla = CustMescla::default();
+        unsafe {
+            cust_herdar_definicoes(&c, &mut mescla, a, origem);
+            cust_herdar_definicoes(&c, &mut mescla, b, origem);
+        }
+        assert_eq!((herdadas, proprias), (escolhas_modelo, escolhas_modelo));
+        assert_eq!((sem_recurso[c.recurso / 8], com_recurso[c.recurso / 8]), (0xab, 0xbc));
+        assert_eq!(mescla.contagem.expandidas, 2);
+        unsafe { cust_desfazer_escolhas(&c, &mut mescla) };
+        assert_eq!((unsafe { cust_arr(a) }.1, unsafe { cust_arr(b) }.1), (0, 0));
+        assert_eq!((sem_recurso[c.recurso / 8], com_recurso[c.recurso / 8]), (0, 0xbc));
+
+        escolhas_modelo[0] = escolha(12);
+        modelo[c.recurso / 8] = 0xcd;
+        let mut recarga = CustMescla::default();
+        unsafe { cust_herdar_definicoes(&c, &mut recarga, a, modelo.as_ptr() as usize) };
+        assert_eq!(herdadas, escolhas_modelo);
+        assert_eq!(sem_recurso[c.recurso / 8], 0xcd);
+
+        unsafe { cust_desfazer_escolhas(&c, &mut recarga) };
+        let mut sem_assign = vt;
+        sem_assign[0x58 / 8] = 0;
+        let tipo_sem_assign = [sem_assign.as_ptr() as usize, 0];
+        let mut campos = c;
+        campos.listas[0].tipo = tipo_sem_assign.as_ptr() as usize;
+        let mut escolhas = [escolha(11), escolha(-1)];
+        let mut alvo = montar(escolhas.as_mut_ptr() as u64);
+        alvo[1] = 2 | 1 << 32;
+        alvo[campos.recurso / 8] = 0x51_30;
+        let adicoes = [escolha(70), Escolha { nome: 9, ..escolha(71) }];
+        let mut fonte = montar(adicoes.as_ptr() as u64);
+        fonte[1] = 2 | 2 << 32;
+        fonte[campos.recurso / 8] = 0x51_40;
+        let mut mescla = CustMescla::default();
+        unsafe {
+            cust_mesclar_escolhas(&campos, &mut mescla, alvo.as_mut_ptr() as usize, fonte.as_ptr() as usize, CustTipo::App);
+            cust_herdar_definicoes(&campos, &mut mescla, a, modelo.as_ptr() as usize);
+        }
+        let mut descritor = [0x51_30, 7];
+        let substituicoes = unsafe { aplicar_app_overrides(descritor.as_mut_ptr(), 1) };
+        mescla.restaurar_overrides();
+        zerar_nomes();
+        assert_eq!(mescla.contagem.trocas, 0, "atribuição recusada não é substituição");
+        assert_eq!(mescla.contagem.escolhas[0], 0);
+        assert_eq!(mescla.contagem.expandidas, 0);
+        assert_eq!(alvo[1] >> 32, 1);
+        assert_eq!(escolhas[0], escolha(11));
+        assert_eq!(sem_recurso[1] >> 32, 0);
+        assert_eq!(sem_recurso[campos.recurso / 8], 0);
+        assert_eq!(substituicoes, 0);
     }
 
     /// Sem nome de mod registrado (a mescla não rodou), o gancho do `Initialize*Option` não lê a opção.

@@ -63,24 +63,36 @@ pub(crate) fn escolher(n: u32) {
     let texto = if n == 0 { "auto".to_string() } else { n.to_string() };
     let erro = gravar_texto(CHAVE, &texto, COMENTARIO)
         .err()
-        .map(|err| format!("Não consegui gravar a escala no bwms.toml ({err}). Confira se a pasta red4ext do jogo aceita escrita."));
+        .map(|err| err.to_string());
     if let Ok(mut e) = ERRO.lock() {
         *e = erro;
     }
 }
 
-/// Erro da última gravação no `bwms.toml`, em PT-BR com a ação sugerida.
-pub(crate) fn erro() -> Option<String> {
-    ERRO.lock().ok().and_then(|e| e.clone())
+/// Erro da última gravação no `bwms.toml`, no idioma da interface com o detalhe do sistema.
+pub(crate) fn erro(idioma: crate::localizacao::IdiomaDaInterface) -> Option<String> {
+    let erro = ERRO.lock().ok().and_then(|e| e.clone())?;
+    let inicio = idioma.texto("Não consegui gravar a escala no bwms.toml", "Could not save the scale in bwms.toml", "无法将缩放设置保存到 bwms.toml");
+    let acao = idioma.texto("Confira se a pasta red4ext do jogo aceita escrita.", "Check that the game's red4ext folder is writable.", "请检查游戏的 red4ext 文件夹是否可写。");
+    Some(format!("{inicio} ({erro}). {acao}"))
 }
 
 /// O que a aba Mods mostra depois dos botões: a escala que a automática deu, ou que a escolhida não cabe nesta tela.
-pub(crate) fn nota() -> Option<String> {
+pub(crate) fn nota(idioma: crate::localizacao::IdiomaDaInterface) -> Option<String> {
+    use crate::localizacao::IdiomaDaInterface::*;
     let (e, n) = (escolha(), ATUAL.load(Ordering::Relaxed));
     if e == 0 {
-        Some(format!("({n}× nesta tela)"))
+        Some(match idioma {
+            Portugues => format!("({n}× nesta tela)"),
+            Ingles => format!("({n}× on this display)"),
+            ChinesSimplificado => format!("（当前屏幕 {n}×）"),
+        })
     } else if n != e {
-        Some(format!("({e}× não cabe: {n}×)"))
+        Some(match idioma {
+            Portugues => format!("({e}× não cabe: {n}×)"),
+            Ingles => format!("({e}× does not fit: {n}×)"),
+            ChinesSimplificado => format!("（{e}× 超出屏幕，使用 {n}×）"),
+        })
     } else {
         None
     }

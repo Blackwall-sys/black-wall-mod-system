@@ -797,6 +797,42 @@ mod tests {
         unsafe { std::mem::transmute(f) }
     }
 
+    #[test]
+    fn substituir_duas_chamadas_retoma_o_codigo_depois_do_segundo_bl() {
+        #[unsafe(naked)]
+        unsafe extern "C" fn original(_: u64) -> u64 {
+            core::arch::naked_asm!("add x0, x0, #5", "ret");
+        }
+        #[unsafe(naked)]
+        unsafe extern "C" fn vazio(_: u64) -> u64 {
+            core::arch::naked_asm!("ret");
+        }
+        #[unsafe(naked)]
+        unsafe extern "C" fn executar(_: u64) -> u64 {
+            core::arch::naked_asm!(
+                "stp x29, x30, [sp, #-16]!", "mov x29, sp",
+                "bl {original}", "bl {vazio}",
+                "add x0, x0, #3", "ldp x29, x30, [sp], #16", "ret",
+                original = sym original, vazio = sym vazio,
+            );
+        }
+        extern "C" fn substituto(x: u64) -> u64 { x * 2 }
+        let executar = std::hint::black_box(seguro(executar));
+        assert_eq!(executar(10), 18);
+        unsafe {
+            let alvo = (executar as usize + 8) as *mut c_void;
+            let instrucoes = alvo.cast::<[u32; 4]>().read_unaligned();
+            let mut erradas = instrucoes;
+            erradas[2] ^= 1;
+            assert!(!substituir_duas_chamadas(alvo, erradas, substituto as *const c_void));
+            assert!(substituir_duas_chamadas(alvo, instrucoes, substituto as *const c_void));
+            let resultado = executar(10);
+            assert!(remover_com_threads_paradas(alvo).0);
+            assert_eq!(resultado, 23);
+        }
+        assert_eq!(executar(10), 18);
+    }
+
     extern "C" fn substituto_do_revert(x: u64) -> u64 {
         x.wrapping_add(1_000_000)
     }
@@ -1951,6 +1987,38 @@ pub unsafe fn trocar_instrucao(alvo: *mut c_void, esperada: u32, nova: u32) -> b
         },
     )
     .0
+}
+
+/// Substitui dois BL consecutivos por uma chamada, com retorno à instrução seguinte.
+pub(crate) unsafe fn substituir_duas_chamadas(alvo: *mut c_void, esperado: [u32; 4], destino: *const c_void) -> bool {
+    let t = alvo as u64;
+    if esperado[..2].iter().any(|i| i & 0xfc00_0000 != 0x9400_0000)
+        || !is_readable(alvo, 16)
+        || alvo.cast::<[u32; 4]>().read_unaligned() != esperado
+    {
+        return false;
+    }
+    const PAGINA: usize = 16 * 1024;
+    let pad = mmap(std::ptr::null_mut(), PAGINA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if pad.is_null() || pad as isize == -1 {
+        return false;
+    }
+    let posto = (|| {
+        let mut salto = emit_adrp_br(t, pad as u64, 17)?;
+        salto[6] |= 0x20; // BR X17 → BLR X17, para devolver a alvo + 8.
+        let stub = abs_jump(destino as u64);
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), pad.cast(), stub.len());
+        if mach_vm_protect(mach_task_self_, pad as u64, PAGINA as u64, 0, VM_PROT_READ | VM_PROT_EXECUTE) != KERN_SUCCESS {
+            return None;
+        }
+        sys_icache_invalidate(pad, stub.len());
+        let orig = std::mem::transmute::<[u32; 4], [u8; 16]>(esperado);
+        escrever_salto(t, &salto, orig, 0, destino as u64, None).then_some(())
+    })().is_some();
+    if !posto {
+        let _ = munmap(pad, PAGINA);
+    }
+    posto
 }
 
 /// Substitui `target` por `replacement` (uma `extern "C" fn`) com as threads paradas ([`instalar_com_threads_paradas`] sem `destino`) e devolve o

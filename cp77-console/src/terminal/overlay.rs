@@ -1,6 +1,6 @@
 //! overlay.rs — janela in-game desenhada por cima do frame do jogo.
 //!
-//! Swizzla `-[<AGXFamilyCommandBuffer> presentDrawable:]` pra desenhar o terminal no `drawable.texture` (render pass
+//! Intercepta as três variantes Metal de `presentDrawable:` para desenhar o terminal no `drawable.texture` (render pass
 //! loadAction=Load preserva o jogo) e `-[NSApplication sendEvent:]` pro teclado e o mouse (toggle por `). O terminal é montado
 //! pelos widgets do projeto (`terminal::imediato`) numa malha só, sobre o atlas do projeto (`terminal::malha_de_desenho`).
 //! Botão clicado → enfileira o comando na fila em memória que o tick do jogo drena (`crate::enfileirar_comando`).
@@ -18,7 +18,8 @@ use crate::terminal::edicao::{tecla, AreaDeTransferencia, Evento, Mods};
 use crate::terminal::imediato::{Entrada, Frame, Persistente, Tela, TECLA_BAIXO, TECLA_CIMA};
 #[cfg(any(test, feature = "devtools"))]
 use crate::terminal::imediato::{Alvo, ItemAchado, TipoDeItem};
-use crate::terminal::malha_de_desenho::{montar_atlas, Vertice, ATLAS_A, ATLAS_L};
+use crate::terminal::malha_de_desenho::{mascara_do_atlas, mascara_latina, Malha, Vertice, ATLAS_A, ATLAS_L};
+use crate::localizacao::{idioma_da_interface, IdiomaDaInterface};
 
 use crate::macos::{
     classe, class_getInstanceMethod, class_getName, method_getImplementation, method_setImplementation, msg, msg0, msg_usize, objc_getClass,
@@ -27,13 +28,25 @@ use crate::macos::{
 
 extern "C" {
     fn MTLCreateSystemDefaultDevice() -> Id;
+    fn CACurrentMediaTime() -> f64;
+    static _dispatch_main_q: [u8; 0];
+    fn pthread_main_np() -> i32;
+    fn dispatch_time(agora: u64, atraso_ns: i64) -> u64;
+    fn dispatch_async_f(fila: *const c_void, contexto: *mut c_void, trabalho: extern "C" fn(*mut c_void));
+    fn dispatch_after_f(prazo: u64, fila: *const c_void, contexto: *mut c_void, trabalho: extern "C" fn(*mut c_void));
+}
+#[link(name = "AppKit", kind = "framework")]
+extern "C" {
+    static NSApplicationWillResignActiveNotification: Id;
+    static NSApplicationDidBecomeActiveNotification: Id;
 }
 // CGAssociate = controle de cursor do overlay (re-acopla o mouse ao cursor; o jogo desacopla p/ a
 // câmera em gameplay). Bloco PRÓPRIO com o link do CoreGraphics — mantém o framework linkado mesmo
 // quando a automação de teclado (cg_press, feature "autoproceed") sai do build público.
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
+    fn CGCursorIsVisible() -> i32;
 }
 
 // Decodificação da arte do splash pelo ImageIO do sistema, no lugar do crate `png` (que levava o
@@ -365,7 +378,10 @@ const TECLAS_DO_TERMINAL: [u16; 12] = [
 const LETRAS_DE_ATALHO: [u16; 4] = [tecla::A, tecla::X, tecla::C, tecla::V];
 
 static ORIG_PRESENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_PRESENT_AT_TIME: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static ORIG_PRESENT_AFTER_DURATION: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIG_SENDEVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
 
 // CoreGraphics: injeção de tecla em nível HID (o CP2077 lê input via IOKit HID, NÃO via NSApp
 // sendEvent — por isso postEvent NSEvent não avança a engagement, mas CGEvent HID sim, igual ao
@@ -550,9 +566,229 @@ pub unsafe fn cg_click() {
 
 static LOGGED: AtomicBool = AtomicBool::new(false);
 static SHOW: AtomicBool = AtomicBool::new(false); // começa ESCONDIDO (` abre)
-static PREV_SHOW: AtomicBool = AtomicBool::new(false); // p/ detectar a borda fechar→devolver o mouse
-/// Eventos de ciclo de vida: bordas abrir/fechar do overlay, sinalizadas AQUI (thread do render, via
-/// presentDrawable) mas consumidas+disparadas (`fire_event`) de dentro do `cp77_tick` (thread do
+const DRAWABLE_RECEBIDO: u32 = 1 << 0;
+const ATALHO_RECEBIDO: u32 = 1 << 1;
+const RENDERER_FALHOU: u32 = 1 << 2;
+const QUADRO_CODIFICADO: u32 = 1 << 3;
+const QUADRO_APRESENTADO: u32 = 1 << 4;
+const OBSERVADOR_DE_FOCO_FALHOU: u32 = 1 << 5;
+const CURSOR_RECUSADO: u32 = 1 << 6;
+const APRESENTACAO_INDISPONIVEL: u32 = 1 << 7;
+const CAPTURA_EXPIROU: u32 = 1 << 8;
+const RESTAURACAO_DO_CURSOR_RECUSADA: u32 = 1 << 9;
+const ABERTURA_SEM_DRAWABLE: u32 = 1 << 10;
+const ABERTURA_SEM_DESENHO: u32 = 1 << 11;
+const ABERTURA_SEM_APRESENTACAO: u32 = 1 << 12;
+const JANELA_DO_CONSOLE_INDISPONIVEL: u32 = 1 << 13;
+static DIAGNOSTICO_OVERLAY: AtomicU32 = AtomicU32::new(0);
+static DIAGNOSTICO_PUBLICADO: AtomicU32 = AtomicU32::new(0);
+
+fn registrar_etapa_overlay(etapa: u32) {
+    if DIAGNOSTICO_OVERLAY.load(Ordering::Relaxed) & etapa == 0 {
+        DIAGNOSTICO_OVERLAY.fetch_or(etapa, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn publicar_diagnostico_tick() {
+    let atual = DIAGNOSTICO_OVERLAY.load(Ordering::Relaxed);
+    let novas = atual & !DIAGNOSTICO_PUBLICADO.load(Ordering::Relaxed);
+    if novas == 0 {
+        return;
+    }
+    // O tick serializa a escrita. As threads de input e render só marcam as etapas.
+    for (etapa, mensagem) in [
+        (DRAWABLE_RECEBIDO, "overlay: Metal drawable texture received"),
+        (ATALHO_RECEBIDO, "overlay: console shortcut received"),
+        (RENDERER_FALHOU, "overlay: terminal renderer initialization failed (shader, pipeline or atlas)"),
+        (QUADRO_CODIFICADO, "overlay: terminal frame encoded"),
+        (QUADRO_APRESENTADO, "overlay: terminal frame presented"),
+        (OBSERVADOR_DE_FOCO_FALHOU, "overlay: AppKit focus observer unavailable, terminal input capture disabled"),
+        (CURSOR_RECUSADO, "overlay: macOS refused cursor association, terminal input capture released"),
+        (APRESENTACAO_INDISPONIVEL, "overlay: Metal drawable does not support presentation callbacks"),
+        (CAPTURA_EXPIROU, "overlay: terminal input capture released after presentation stopped"),
+        (RESTAURACAO_DO_CURSOR_RECUSADA, "overlay: macOS refused to restore cursor association after input capture was released"),
+        (ABERTURA_SEM_DRAWABLE, "overlay: console requested, no Metal drawable reached the overlay"),
+        (ABERTURA_SEM_DESENHO, "overlay: console requested, drawable received but terminal frame was not encoded"),
+        (ABERTURA_SEM_APRESENTACAO, "overlay: terminal frame encoded but Metal did not confirm presentation"),
+        (JANELA_DO_CONSOLE_INDISPONIVEL, "overlay: terminal input suspended while the main game window is unavailable"),
+    ] {
+        if novas & etapa != 0 {
+            crate::marcar_ultimo_boot(mensagem, true);
+        }
+    }
+    DIAGNOSTICO_PUBLICADO.store(atual, Ordering::Relaxed);
+}
+
+struct CapturaDoTerminal {
+    janela: usize,
+    associar_ao_fechar: Option<bool>,
+}
+
+impl CapturaDoTerminal {
+    fn associar_o_cursor(&mut self, visivel: impl FnOnce() -> bool, associar: impl FnOnce() -> bool) -> bool {
+        // Quartz expõe visibilidade, mas não a associação. No menu o cursor fica visível;
+        // na câmera do jogo ele fica oculto. Guarda a pista antes da primeira captura bem-sucedida.
+        let modo_do_jogo = self.associar_ao_fechar.unwrap_or_else(visivel);
+        if associar() {
+            self.associar_ao_fechar = Some(modo_do_jogo);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct QuadroApresentado {
+    tempo_metal: f64,
+    quer_teclado: bool,
+}
+
+struct RestauracaoDoCursor {
+    janela: usize,
+    conectado: bool,
+    tentativas_agendadas: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EtapaDaAbertura {
+    Drawable,
+    Desenho,
+    Apresentacao,
+}
+
+impl EtapaDaAbertura {
+    fn diagnostico(self) -> u32 {
+        match self {
+            Self::Drawable => ABERTURA_SEM_DRAWABLE,
+            Self::Desenho => ABERTURA_SEM_DESENHO,
+            Self::Apresentacao => ABERTURA_SEM_APRESENTACAO,
+        }
+    }
+}
+
+struct EsperaDaAbertura {
+    etapa: EtapaDaAbertura,
+    limite: f64,
+}
+
+#[derive(Default)]
+struct EstadoDaCaptura {
+    em_foco: bool,
+    janela: usize,
+    abertura: u64,
+    ultimo: Option<QuadroApresentado>,
+    captura: Option<CapturaDoTerminal>,
+    restauracao_pendente: Option<RestauracaoDoCursor>,
+    verificacao_agendada: bool,
+    espera_da_abertura: Option<EsperaDaAbertura>,
+}
+
+impl EstadoDaCaptura {
+    fn restaurar_cursor_pendente(&mut self, associar: impl FnOnce(bool) -> bool) -> bool {
+        if let Some(pendente) = &self.restauracao_pendente {
+            if pendente.janela == self.janela && !associar(pendente.conectado) {
+                return false;
+            }
+            self.restauracao_pendente = None;
+        }
+        true
+    }
+
+    fn atraso_da_proxima_restauracao(&mut self) -> Option<f64> {
+        if !self.em_foco || self.verificacao_agendada {
+            return None;
+        }
+        let pendente = self.restauracao_pendente.as_mut()?;
+        let atraso = [0.016, 0.032, 0.064, 0.128, 0.256].get(pendente.tentativas_agendadas)?;
+        pendente.tentativas_agendadas += 1;
+        Some(*atraso)
+    }
+
+    fn preparar_cursor(&mut self, reaplicar: bool, associar: impl FnOnce(&mut CapturaDoTerminal) -> bool) -> bool {
+        if let Some(captura) = self.captura.as_mut() {
+            return !reaplicar || associar(captura);
+        }
+        let mut captura = CapturaDoTerminal { janela: self.janela, associar_ao_fechar: None };
+        if !associar(&mut captura) {
+            return false;
+        }
+        self.captura = Some(captura);
+        true
+    }
+
+    fn invalidar_quadros(&mut self) {
+        self.abertura = self.abertura.wrapping_add(1);
+        self.ultimo = None;
+        self.espera_da_abertura = None;
+    }
+
+    fn marcar_etapa(&mut self, abertura: u64, etapa: EtapaDaAbertura) {
+        if abertura == self.abertura {
+            if let Some(espera) = self.espera_da_abertura.as_mut() {
+                espera.etapa = espera.etapa.max(etapa);
+            }
+        }
+    }
+
+    fn verificar_abertura(&mut self, agora: f64, registrar: impl FnOnce(u32)) -> Option<f64> {
+        let espera = self.espera_da_abertura.as_ref()?;
+        let restante = espera.limite - agora;
+        if restante > 0.0 {
+            return Some(restante.min(PRAZO_DA_CAPTURA_SEGUNDOS));
+        }
+        registrar(espera.etapa.diagnostico());
+        self.espera_da_abertura = None;
+        None
+    }
+
+    fn atualizar_foco(&mut self, em_foco: bool) -> bool {
+        let perdeu_foco = self.em_foco && !em_foco;
+        if !self.em_foco && em_foco {
+            if let Some(pendente) = self.restauracao_pendente.as_mut() {
+                pendente.tentativas_agendadas = 0;
+            }
+        }
+        self.em_foco = em_foco;
+        if perdeu_foco {
+            self.invalidar_quadros();
+        }
+        perdeu_foco
+    }
+
+    fn atualizar_janela(&mut self, janela: usize) -> (bool, bool) {
+        let mudou = self.janela != janela;
+        let trocou = mudou && self.janela != 0 && janela != 0;
+        self.janela = janela;
+        let perdeu = self.atualizar_foco(janela != 0);
+        if trocou {
+            self.invalidar_quadros();
+        }
+        (perdeu || trocou, mudou && janela != 0)
+    }
+
+    fn confirmar(&mut self, abertura: u64, tempo_metal: f64, agora: f64, quer_teclado: bool) -> bool {
+        if !self.em_foco || abertura != self.abertura || !quadro_recente(tempo_metal, agora)
+            || self.ultimo.as_ref().is_some_and(|ultimo| ultimo.tempo_metal >= tempo_metal)
+        {
+            return false;
+        }
+        self.ultimo = Some(QuadroApresentado { tempo_metal, quer_teclado });
+        self.espera_da_abertura = None;
+        true
+    }
+
+    fn quadro_atual(&self, agora: f64) -> Option<&QuadroApresentado> {
+        self.ultimo.as_ref().filter(|q| self.em_foco && quadro_recente(q.tempo_metal, agora))
+    }
+}
+
+static QUADRO_DA_CAPTURA: std::sync::Mutex<EstadoDaCaptura> =
+    std::sync::Mutex::new(EstadoDaCaptura { em_foco: false, janela: 0, abertura: 0, ultimo: None, captura: None, restauracao_pendente: None, verificacao_agendada: false, espera_da_abertura: None });
+static OBSERVA_FOCO: AtomicBool = AtomicBool::new(false);
+static ATUALIZACAO_DE_CAPTURA_AGENDADA: AtomicBool = AtomicBool::new(false);
+const PRAZO_DA_CAPTURA_SEGUNDOS: f64 = 0.750;
+const PRAZO_DO_PRIMEIRO_QUADRO_SEGUNDOS: f64 = 1.500;
+/// Eventos de ciclo de vida: bordas abrir/fechar do overlay, sinalizadas aqui e consumidas por `cp77_tick` (thread do
 /// jogo) — chamar a VM/redscript fora da thread do jogo é arriscado (lição desta sessão: 3ptest/
 /// fbtest/etc. só chamam call_func do cp77_tick). Ver o consumo em `lib.rs`.
 pub(crate) static OVERLAY_OPEN_EDGE: AtomicBool = AtomicBool::new(false);
@@ -563,8 +799,7 @@ static MOUSE_Y: AtomicU32 = AtomicU32::new(0);
 static MOUSE_DOWN: AtomicBool = AtomicBool::new(false);
 static FRAME_W: AtomicU32 = AtomicU32::new(0);
 static FRAME_H: AtomicU32 = AtomicU32::new(0);
-static SCALE: AtomicU32 = AtomicU32::new(0x4000_0000); // 2.0f32 (retina) por padrão
-static ESCALA_DA_JANELA: AtomicBool = AtomicBool::new(false);
+static ESCALA_DA_JANELA: AtomicU32 = AtomicU32::new(0); // zero até o primeiro evento com janela
 static WANT_KEYBOARD: AtomicBool = AtomicBool::new(false); // edição em curso num campo? (`Frame::quer_teclado`)
 
 /// Captura de teclas vai pra um buffer SEPARADO (aba "K-LOG"), não pro console principal —
@@ -664,15 +899,602 @@ unsafe fn log_input_event(event: Id, t: usize) {
     input_file_log(&ev);
 }
 
-/// Força o estado aberto/fechado do overlay (teste dos eventos de ciclo de vida via canal, sem HID —
-/// dispara a MESMA borda que o toggle real do backtick dispara em desenhar_terminal).
+/// O cursor só entra na captura depois que o Metal confirma a apresentação.
 pub fn set_shown(v: bool) {
-    SHOW.store(v, Ordering::Relaxed);
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if SHOW.swap(v, Ordering::Relaxed) != v {
+        estado.invalidar_quadros();
+        encerrar_captura(&mut estado);
+        if v && estado.em_foco {
+            aguardar_primeiro_quadro(&mut estado);
+        }
+    }
 }
 
 /// O overlay (console) está aberto? (cp77_tick usa p/ disparar onOverlayOpen/Close.)
 pub fn is_shown() -> bool {
     SHOW.load(Ordering::Relaxed)
+}
+
+fn quadro_recente(tempo_metal: f64, agora: f64) -> bool {
+    // Metal dá o instante exibido no relógio do host. Uma entrega atrasada do callback não renova o prazo.
+    tempo_metal > 0.0 && (0.0..PRAZO_DA_CAPTURA_SEGUNDOS).contains(&(agora - tempo_metal))
+}
+
+#[test]
+fn captura_exige_quadro_recente_do_terminal() {
+    assert!(!quadro_recente(0.0, 10.0));
+    assert!(!quadro_recente(f64::NAN, 10.0));
+    assert!(!quadro_recente(10.001, 10.0));
+    assert!(quadro_recente(10.0, 10.749));
+    assert!(!quadro_recente(10.0, 10.750));
+    assert!(quadro_recente(11.0, 11.0));
+}
+
+fn tentar_restaurar_cursor(estado: &mut EstadoDaCaptura) -> bool {
+    let restaurado = estado.restaurar_cursor_pendente(|conectado| unsafe {
+        CGAssociateMouseAndMouseCursorPosition(i32::from(conectado)) == 0
+    });
+    if !restaurado {
+        registrar_etapa_overlay(RESTAURACAO_DO_CURSOR_RECUSADA);
+    }
+    restaurado
+}
+
+fn agendar_restauracao_do_cursor(estado: &mut EstadoDaCaptura) {
+    if let Some(atraso) = estado.atraso_da_proxima_restauracao() {
+        agendar_verificacao_da_captura(estado, atraso);
+    }
+}
+
+fn tentar_restaurar_em_foco(estado: &mut EstadoDaCaptura) {
+    if estado.em_foco
+        && !estado.verificacao_agendada
+        && estado.restauracao_pendente.is_some()
+        && !tentar_restaurar_cursor(estado)
+    {
+        agendar_restauracao_do_cursor(estado);
+    }
+}
+
+fn encerrar_captura(estado: &mut EstadoDaCaptura) {
+    let Some(captura) = estado.captura.take() else { return };
+    WANT_KEYBOARD.store(false, Ordering::Relaxed);
+    MOUSE_DOWN.store(false, Ordering::Relaxed);
+    crate::terminal::atalho::cancelar_gravacao();
+    if let Ok(mut fila) = INPUT_Q.lock() {
+        fila.clear();
+    }
+    OVERLAY_CLOSE_EDGE.store(true, Ordering::Relaxed);
+    estado.restauracao_pendente = captura.associar_ao_fechar.map(|conectado| RestauracaoDoCursor {
+        janela: captura.janela,
+        conectado,
+        tentativas_agendadas: 0,
+    });
+    if estado.em_foco {
+        if unsafe { pthread_main_np() } == 0 {
+            agendar_atualizacao_da_captura();
+        } else if !tentar_restaurar_cursor(estado) {
+            agendar_restauracao_do_cursor(estado);
+        }
+    }
+}
+
+fn agendar_atualizacao_da_captura() {
+    if !ATUALIZACAO_DE_CAPTURA_AGENDADA.swap(true, Ordering::AcqRel) {
+        unsafe {
+            dispatch_async_f((&raw const _dispatch_main_q).cast(), std::ptr::null_mut(), atualizar_captura_agendada);
+        }
+    }
+}
+
+extern "C" fn atualizar_captura_agendada(_: *mut c_void) {
+    ATUALIZACAO_DE_CAPTURA_AGENDADA.store(false, Ordering::Release);
+    let app = unsafe { nsapp_do_jogo() };
+    if !app.is_null() {
+        unsafe { atualizar_foco_pelo_appkit(app) };
+        {
+            let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if estado.em_foco && estado.restauracao_pendente.is_some() && !tentar_restaurar_cursor(&mut estado) {
+                agendar_restauracao_do_cursor(&mut estado);
+            }
+        }
+        captura_do_terminal(true);
+    }
+}
+
+fn agendar_verificacao_da_captura(estado: &mut EstadoDaCaptura, atraso: f64) {
+    if estado.verificacao_agendada {
+        return;
+    }
+    estado.verificacao_agendada = true;
+    let ns = ((atraso * 1_000_000_000.0).ceil() as i64).max(1);
+    unsafe {
+        dispatch_after_f(dispatch_time(0, ns), (&raw const _dispatch_main_q).cast(), std::ptr::null_mut(), verificar_captura_agendada);
+    }
+}
+
+fn aguardar_primeiro_quadro(estado: &mut EstadoDaCaptura) {
+    estado.espera_da_abertura = Some(EsperaDaAbertura {
+        etapa: EtapaDaAbertura::Drawable,
+        limite: unsafe { CACurrentMediaTime() } + PRAZO_DO_PRIMEIRO_QUADRO_SEGUNDOS,
+    });
+    // Se a captura começar antes do primeiro timer, a verificação já estará agendada.
+    agendar_verificacao_da_captura(estado, PRAZO_DA_CAPTURA_SEGUNDOS);
+}
+
+// Uma verificação pendente por vez, mesmo quando o Metal para de chamar os hooks.
+extern "C" fn verificar_captura_agendada(_: *mut c_void) {
+    let app = unsafe { nsapp_do_jogo() };
+    if !app.is_null() {
+        unsafe { atualizar_foco_pelo_appkit(app) };
+    }
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    estado.verificacao_agendada = false;
+    if estado.captura.is_none() {
+        tentar_restaurar_em_foco(&mut estado);
+        if let Some(restante) = estado.verificar_abertura(unsafe { CACurrentMediaTime() }, registrar_etapa_overlay) {
+            agendar_verificacao_da_captura(&mut estado, restante);
+        }
+        return;
+    }
+    let agora = unsafe { CACurrentMediaTime() };
+    if let Some(q) = estado.quadro_atual(agora).filter(|_| is_shown()) {
+        let restante = PRAZO_DA_CAPTURA_SEGUNDOS - (agora - q.tempo_metal);
+        agendar_verificacao_da_captura(&mut estado, restante);
+    } else {
+        encerrar_captura_expirada(&mut estado);
+    }
+}
+
+fn encerrar_captura_expirada(estado: &mut EstadoDaCaptura) {
+    if estado.captura.is_some() && estado.em_foco && is_shown() {
+        registrar_etapa_overlay(CAPTURA_EXPIROU);
+    }
+    encerrar_captura(estado);
+}
+
+fn captura_do_terminal(reaplicar_cursor: bool) -> bool {
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    tentar_restaurar_em_foco(&mut estado);
+    if !is_shown() {
+        return false;
+    }
+    let Some(quer_teclado) = estado.quadro_atual(unsafe { CACurrentMediaTime() }).map(|q| q.quer_teclado) else {
+        encerrar_captura_expirada(&mut estado);
+        return false;
+    };
+    if estado.restauracao_pendente.is_some() {
+        return false;
+    }
+    let iniciou = estado.captura.is_none();
+    if !estado.preparar_cursor(reaplicar_cursor, |captura| {
+        captura.associar_o_cursor(|| unsafe { CGCursorIsVisible() != 0 }, || unsafe { CGAssociateMouseAndMouseCursorPosition(1) == 0 })
+    }) {
+        registrar_etapa_overlay(CURSOR_RECUSADO);
+        encerrar_captura(&mut estado);
+        return false;
+    }
+    if iniciou {
+        agendar_verificacao_da_captura(&mut estado, PRAZO_DA_CAPTURA_SEGUNDOS);
+        OVERLAY_OPEN_EDGE.store(true, Ordering::Relaxed);
+    }
+    WANT_KEYBOARD.store(quer_teclado, Ordering::Relaxed);
+    true
+}
+
+// Bloco Apple com capturas escalares. addPresentedHandler: copia o bloco da pilha antes de retornar.
+#[repr(C)]
+struct DescritorDoBloco {
+    reservado: usize,
+    tamanho: usize,
+}
+
+#[repr(C)]
+struct BlocoDoQuadro {
+    isa: *const c_void,
+    flags: i32,
+    reservado: i32,
+    chamar: unsafe extern "C" fn(*const BlocoDoQuadro, Id),
+    descritor: *const DescritorDoBloco,
+    abertura: u64,
+    quer_teclado: bool,
+}
+
+extern "C" {
+    static _NSConcreteStackBlock: c_void;
+}
+
+#[repr(C)]
+struct BlocoDeFoco {
+    isa: *const c_void,
+    flags: i32,
+    reservado: i32,
+    chamar: extern "C" fn(*const BlocoDeFoco, Id),
+    descritor: *const DescritorDoBloco,
+    em_foco: bool,
+}
+
+static DESCRITOR_DO_FOCO: DescritorDoBloco = DescritorDoBloco { reservado: 0, tamanho: size_of::<BlocoDeFoco>() };
+
+fn foco_do_terminal(janela: Id) {
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (suspender, recuperou_foco) = estado.atualizar_janela(janela as usize);
+    if suspender {
+        MOUSE_DOWN.store(false, Ordering::Relaxed);
+        crate::terminal::atalho::perdeu_foco();
+        ENTREGAS_APPKIT.with(|entregas| {
+            entregas.borrow_mut().soltar_teclas_dos_mods(|codigo, _caractere| {
+                crate::entrada::push_raw_key_up(codigo, false, false, false);
+                #[cfg(feature = "lua")]
+                crate::mods_lua::tecla(codigo, _caractere, crate::mods_lua::EventoDeTecla::Solta);
+            });
+        });
+        encerrar_captura(&mut estado);
+    }
+    if recuperou_foco {
+        tentar_restaurar_em_foco(&mut estado);
+        if is_shown() {
+            aguardar_primeiro_quadro(&mut estado);
+        }
+    }
+}
+
+extern "C" fn appkit_mudou_foco(bloco: *const BlocoDeFoco, _: Id) {
+    if unsafe { (*bloco).em_foco } {
+        unsafe { atualizar_foco_pelo_appkit(nsapp_do_jogo()) };
+    } else {
+        foco_do_terminal(std::ptr::null_mut());
+    }
+}
+
+fn janela_permite_captura(chave: Id, principal: Id, visivel: bool, oclusao: usize, tem_folha_modal: bool) -> bool {
+    // NSWindowOcclusionStateVisible (NSWindow.h).
+    const PARTE_VISIVEL: usize = 1 << 1;
+    !chave.is_null() && (principal.is_null() || principal == chave)
+        && visivel && oclusao & PARTE_VISIVEL != 0 && !tem_folha_modal
+}
+
+/// Durante diálogos e quando a janela do jogo fica oculta, o AppKit continua com os eventos.
+unsafe fn atualizar_foco_pelo_appkit(app: Id) -> Id {
+    let mut janela = std::ptr::null_mut();
+    if OBSERVA_FOCO.load(Ordering::Acquire) && !app.is_null()
+        && msg!(app, "isActive" => bool) && msg0(app, sel!("modalWindow")).is_null()
+    {
+        let chave = msg0(app, sel!("keyWindow"));
+        let principal = msg0(app, sel!("mainWindow"));
+        if !chave.is_null() && janela_permite_captura(
+            chave, principal, msg!(chave, "isVisible" => bool),
+            msg_usize(chave, sel!("occlusionState")),
+            !msg0(chave, sel!("attachedSheet")).is_null(),
+        ) {
+            janela = chave;
+        }
+    }
+    if janela.is_null() && is_shown() {
+        registrar_etapa_overlay(JANELA_DO_CONSOLE_INDISPONIVEL);
+    }
+    foco_do_terminal(janela);
+    janela
+}
+
+unsafe fn acompanhar_foco_no_evento(app: Id) {
+    static INSTALAR: std::sync::Once = std::sync::Once::new();
+    INSTALAR.call_once(|| {
+        let central = msg0(classe!("NSNotificationCenter"), sel!("defaultCenter"));
+        let tokens = [(NSApplicationWillResignActiveNotification, false), (NSApplicationDidBecomeActiveNotification, true)]
+            .map(|(nome, em_foco)| {
+                // A central copia o bloco da pilha. AppKit publica as duas notificações na main.
+                let bloco = BlocoDeFoco {
+                    isa: &raw const _NSConcreteStackBlock,
+                    flags: 0,
+                    reservado: 0,
+                    chamar: appkit_mudou_foco,
+                    descritor: &DESCRITOR_DO_FOCO,
+                    em_foco,
+                };
+                msg!(central, "addObserverForName:object:queue:usingBlock:",
+                    Id = nome, Id = app, Id = std::ptr::null_mut(), *const BlocoDeFoco = &bloco => Id)
+            });
+        if tokens.iter().any(|token| token.is_null()) {
+            for token in tokens.into_iter().filter(|token| !token.is_null()) {
+                msg!(central, "removeObserver:", Id = token);
+            }
+            registrar_etapa_overlay(OBSERVADOR_DE_FOCO_FALHOU);
+            return;
+        }
+        OBSERVA_FOCO.store(true, Ordering::Release);
+    });
+}
+
+static DESCRITOR_DO_QUADRO: DescritorDoBloco = DescritorDoBloco { reservado: 0, tamanho: size_of::<BlocoDoQuadro>() };
+
+unsafe extern "C" fn quadro_apresentado(bloco: *const BlocoDoQuadro, drawable: Id) {
+    let tempo = msg_f64(drawable, sel!("presentedTime"));
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if is_shown() && estado.confirmar((*bloco).abertura, tempo, CACurrentMediaTime(), (*bloco).quer_teclado) {
+        registrar_etapa_overlay(QUADRO_APRESENTADO);
+        agendar_atualizacao_da_captura();
+    }
+}
+
+unsafe fn aguardar_apresentacao_do_terminal(drawable: Id, abertura: u64, quer_teclado: bool) {
+    if !msg!(drawable, "respondsToSelector:", Sel = sel!("addPresentedHandler:") => bool)
+        || !msg!(drawable, "respondsToSelector:", Sel = sel!("presentedTime") => bool)
+    {
+        registrar_etapa_overlay(APRESENTACAO_INDISPONIVEL);
+        return;
+    }
+    let bloco = BlocoDoQuadro {
+        isa: &raw const _NSConcreteStackBlock,
+        flags: 0,
+        reservado: 0,
+        chamar: quadro_apresentado,
+        descritor: &DESCRITOR_DO_QUADRO,
+        abertura,
+        quer_teclado,
+    };
+    msg!(drawable, "addPresentedHandler:", *const BlocoDoQuadro = &bloco);
+}
+
+#[test]
+fn abertura_invisivel_distingue_drawable_desenho_e_apresentacao() {
+    for (etapa, diagnostico) in [
+        (EtapaDaAbertura::Drawable, ABERTURA_SEM_DRAWABLE),
+        (EtapaDaAbertura::Desenho, ABERTURA_SEM_DESENHO),
+        (EtapaDaAbertura::Apresentacao, ABERTURA_SEM_APRESENTACAO),
+    ] {
+        let mut estado = EstadoDaCaptura {
+            em_foco: true,
+            abertura: 3,
+            espera_da_abertura: Some(EsperaDaAbertura { etapa: EtapaDaAbertura::Drawable, limite: 10.0 }),
+            ..Default::default()
+        };
+        estado.marcar_etapa(2, EtapaDaAbertura::Apresentacao);
+        estado.marcar_etapa(3, etapa);
+        estado.marcar_etapa(3, EtapaDaAbertura::Drawable);
+        assert_eq!(estado.verificar_abertura(8.6, |_| panic!("diagnóstico prematuro")), Some(PRAZO_DA_CAPTURA_SEGUNDOS));
+        assert_eq!(estado.verificar_abertura(9.75, |_| panic!("diagnóstico prematuro")), Some(0.25));
+        assert_eq!(estado.verificar_abertura(10.0, |recebido| assert_eq!(recebido, diagnostico)), None);
+        assert_eq!(estado.verificar_abertura(11.0, |_| panic!("diagnóstico duplicado")), None);
+        assert!(estado.captura.is_none());
+    }
+}
+
+#[test]
+fn captura_ignora_apresentacao_descartada_antiga_ou_de_outra_abertura() {
+    let mut estado = EstadoDaCaptura { em_foco: true, abertura: 3, ..Default::default() };
+    let agora = 10.0;
+    assert!(!estado.confirmar(2, 9.5, agora, true));
+    assert!(!estado.confirmar(3, 0.0, agora, true));
+    assert!(!estado.confirmar(3, 9.0, agora, true));
+    assert!(estado.ultimo.is_none());
+    estado.espera_da_abertura = Some(EsperaDaAbertura { etapa: EtapaDaAbertura::Apresentacao, limite: 10.0 });
+    assert!(estado.confirmar(3, 9.5, agora, false));
+    assert!(estado.espera_da_abertura.is_none());
+    assert!(!estado.confirmar(3, 9.4, agora, true));
+    assert!(!estado.confirmar(3, 9.5, agora, true));
+    assert!(!estado.confirmar(3, 9.6, 10.5, true));
+    assert!(!estado.ultimo.as_ref().unwrap().quer_teclado);
+    assert!(estado.confirmar(3, 9.7, agora, true));
+    assert!(estado.ultimo.as_ref().unwrap().quer_teclado);
+}
+
+#[test]
+fn perder_foco_invalida_quadro_em_voo_e_exige_nova_apresentacao() {
+    let mut estado = EstadoDaCaptura { em_foco: true, abertura: 7, ..Default::default() };
+    let agora = 10.0;
+    assert!(estado.confirmar(7, 9.5, agora, true));
+    assert!(estado.atualizar_foco(false));
+    assert!(estado.ultimo.is_none());
+    assert!(!estado.confirmar(8, 9.6, agora, true));
+    assert!(!estado.atualizar_foco(false));
+    assert!(!estado.atualizar_foco(true));
+    assert!(!estado.confirmar(7, 9.7, agora, true));
+    assert!(estado.confirmar(8, 9.8, agora, false));
+    assert!(estado.quadro_atual(10.5).is_some());
+    assert!(estado.quadro_atual(10.6).is_none());
+}
+
+#[test]
+fn trocar_a_janela_principal_exige_apresentacao_nova_para_a_captura() {
+    let mut estado = EstadoDaCaptura::default();
+    assert_eq!(estado.atualizar_janela(10), (false, true));
+    let primeira = estado.abertura;
+    assert!(estado.confirmar(primeira, 9.5, 10.0, true));
+    assert_eq!(estado.atualizar_janela(10), (false, false));
+    assert!(estado.quadro_atual(10.0).is_some());
+
+    assert_eq!(estado.atualizar_janela(20), (true, true));
+    assert!(estado.quadro_atual(10.0).is_none());
+    assert!(!estado.confirmar(primeira, 9.8, 10.0, true));
+    let segunda = estado.abertura;
+    assert!(estado.confirmar(segunda, 9.9, 10.0, false));
+    assert_eq!(estado.atualizar_janela(0), (true, false));
+    assert!(estado.quadro_atual(10.0).is_none());
+    assert!(!estado.confirmar(segunda, 10.0, 10.0, false));
+
+    assert_eq!(estado.atualizar_janela(20), (false, true));
+    assert!(estado.quadro_atual(10.0).is_none());
+    assert!(estado.confirmar(estado.abertura, 10.0, 10.0, false));
+}
+
+#[test]
+fn captura_exige_janela_principal_visivel_e_sem_folha_modal() {
+    let jogo = 1usize as Id;
+    let dialogo = 2usize as Id;
+    let ausente = std::ptr::null_mut();
+    assert!(janela_permite_captura(jogo, jogo, true, 2, false));
+    assert!(janela_permite_captura(jogo, ausente, true, 2, false));
+    assert!(!janela_permite_captura(ausente, jogo, true, 2, false));
+    assert!(!janela_permite_captura(dialogo, jogo, true, 2, false));
+    assert!(!janela_permite_captura(jogo, jogo, false, 2, false));
+    assert!(!janela_permite_captura(jogo, jogo, true, 0, false));
+    assert!(!janela_permite_captura(jogo, jogo, true, 2, true));
+}
+
+#[test]
+#[ignore = "manipula o estado global do console; rodar sozinho"]
+fn temporizador_libera_captura_quando_o_metal_para() {
+    set_shown(true);
+    {
+        let mut estado = QUADRO_DA_CAPTURA.lock().unwrap();
+        estado.em_foco = true;
+        estado.verificacao_agendada = true;
+        estado.ultimo = Some(QuadroApresentado { tempo_metal: unsafe { CACurrentMediaTime() } - 2.0, quer_teclado: true });
+        estado.captura = Some(CapturaDoTerminal { janela: 0, associar_ao_fechar: None });
+        WANT_KEYBOARD.store(true, Ordering::Relaxed);
+        MOUSE_DOWN.store(true, Ordering::Relaxed);
+    }
+
+    verificar_captura_agendada(std::ptr::null_mut());
+    let mut estado = QUADRO_DA_CAPTURA.lock().unwrap();
+    assert!(estado.captura.is_none());
+    assert!(!estado.verificacao_agendada);
+    assert!(!WANT_KEYBOARD.load(Ordering::Relaxed));
+    assert!(!MOUSE_DOWN.load(Ordering::Relaxed));
+    assert!(OVERLAY_CLOSE_EDGE.load(Ordering::Relaxed));
+    assert_ne!(DIAGNOSTICO_OVERLAY.load(Ordering::Relaxed) & CAPTURA_EXPIROU, 0);
+    estado.atualizar_foco(false);
+    drop(estado);
+    set_shown(false);
+}
+
+#[test]
+fn central_do_macos_copia_o_bloco_de_foco_e_filtra_o_emissor() {
+    static ESTADO_RECEBIDO: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn recebeu(bloco: *const BlocoDeFoco, _: Id) {
+        ESTADO_RECEBIDO.store(if unsafe { (*bloco).em_foco } { 2 } else { 1 }, Ordering::Relaxed);
+    }
+    unsafe {
+        let central = Retido(msg0(classe!("NSNotificationCenter"), sel!("new")));
+        let app = Retido(msg0(classe!("NSObject"), sel!("new")));
+        let outro_app = Retido(msg0(classe!("NSObject"), sel!("new")));
+        let nome = NSApplicationDidBecomeActiveNotification;
+        let token = {
+            let bloco = BlocoDeFoco {
+                isa: &raw const _NSConcreteStackBlock, flags: 0, reservado: 0,
+                chamar: recebeu, descritor: &DESCRITOR_DO_FOCO, em_foco: true,
+            };
+            msg!(central.0, "addObserverForName:object:queue:usingBlock:",
+                Id = nome, Id = app.0, Id = std::ptr::null_mut(), *const BlocoDeFoco = &bloco => Id)
+        };
+        assert!(!token.is_null());
+        msg!(central.0, "postNotificationName:object:", Id = nome, Id = outro_app.0);
+        assert_eq!(ESTADO_RECEBIDO.load(Ordering::Relaxed), 0);
+        msg!(central.0, "postNotificationName:object:", Id = nome, Id = app.0);
+        msg!(central.0, "removeObserver:", Id = token);
+        assert_eq!(ESTADO_RECEBIDO.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn runtime_do_macos_copia_o_bloco_de_apresentacao() {
+    extern "C" {
+        fn _Block_copy(bloco: *const BlocoDoQuadro) -> *const BlocoDoQuadro;
+        fn _Block_release(bloco: *const BlocoDoQuadro);
+    }
+    unsafe extern "C" fn inspecionar(bloco: *const BlocoDoQuadro, _: Id) {
+        assert_eq!((*bloco).abertura, 42);
+        assert!((*bloco).quer_teclado);
+    }
+    let bloco = BlocoDoQuadro {
+        isa: &raw const _NSConcreteStackBlock,
+        flags: 0,
+        reservado: 0,
+        chamar: inspecionar,
+        descritor: &DESCRITOR_DO_QUADRO,
+        abertura: 42,
+        quer_teclado: true,
+    };
+    unsafe {
+        let copiado = _Block_copy(&bloco);
+        assert!(!copiado.is_null());
+        assert_ne!(copiado, &bloco as *const BlocoDoQuadro);
+        ((*copiado).chamar)(copiado, std::ptr::null_mut());
+        _Block_release(copiado);
+    }
+}
+
+#[test]
+fn captura_preserva_a_pista_do_cursor_no_menu_e_na_camera() {
+    for visivel_antes in [true, false] {
+        let mut captura = CapturaDoTerminal { janela: 0, associar_ao_fechar: None };
+        captura.associar_o_cursor(|| !visivel_antes, || false);
+        assert_eq!(captura.associar_ao_fechar, None);
+        captura.associar_o_cursor(|| visivel_antes, || true);
+        captura.associar_o_cursor(|| panic!("não deve reler depois de capturar"), || true);
+        assert_eq!(captura.associar_ao_fechar, Some(visivel_antes));
+    }
+}
+
+#[test]
+fn recusa_do_macos_nao_inicia_captura_do_cursor() {
+    let mut estado = EstadoDaCaptura { em_foco: true, abertura: 1, ..Default::default() };
+    assert!(!estado.preparar_cursor(false, |c| c.associar_o_cursor(|| false, || false)));
+    assert!(estado.captura.is_none());
+    assert!(estado.preparar_cursor(false, |c| c.associar_o_cursor(|| true, || true)));
+    assert!(estado.preparar_cursor(false, |_| unreachable!()));
+    assert!(!estado.preparar_cursor(true, |c| c.associar_o_cursor(|| unreachable!(), || false)));
+    assert_eq!(estado.captura.and_then(|c| c.associar_ao_fechar), Some(true));
+}
+
+#[test]
+fn restauracao_recusada_conserva_o_modo_do_cursor_ate_o_macos_aceitar() {
+    for conectado in [false, true] {
+        let mut estado = EstadoDaCaptura {
+            abertura: 1,
+            restauracao_pendente: Some(RestauracaoDoCursor { janela: 0, conectado, tentativas_agendadas: 0 }),
+            ..Default::default()
+        };
+        assert!(!estado.restaurar_cursor_pendente(|modo| {
+            assert_eq!(modo, conectado);
+            false
+        }));
+        assert_eq!(estado.atraso_da_proxima_restauracao(), None);
+        assert!(!estado.atualizar_foco(true));
+        assert!(estado.restaurar_cursor_pendente(|modo| modo == conectado));
+        assert!(estado.restauracao_pendente.is_none());
+        assert!(estado.restaurar_cursor_pendente(|_| unreachable!()));
+    }
+}
+
+#[test]
+fn restauracao_do_cursor_nao_entra_em_outra_janela() {
+    let mut estado = EstadoDaCaptura {
+        em_foco: true,
+        janela: 20,
+        restauracao_pendente: Some(RestauracaoDoCursor { janela: 10, conectado: false, tentativas_agendadas: 0 }),
+        ..Default::default()
+    };
+    assert!(estado.restaurar_cursor_pendente(|_| panic!("a janela anterior perdeu o foco")));
+    assert!(estado.restauracao_pendente.is_none());
+}
+
+#[test]
+fn restauracao_reagenda_recusas_e_recomeca_ao_voltar_ao_jogo() {
+    let mut estado = EstadoDaCaptura {
+        em_foco: true, abertura: 1,
+        restauracao_pendente: Some(RestauracaoDoCursor { janela: 0, conectado: false, tentativas_agendadas: 0 }),
+        ..Default::default()
+    };
+    for atraso in [0.016, 0.032, 0.064, 0.128, 0.256] {
+        assert!(!estado.restaurar_cursor_pendente(|conectado| {
+            assert!(!conectado);
+            false
+        }));
+        assert_eq!(estado.atraso_da_proxima_restauracao(), Some(atraso));
+        estado.verificacao_agendada = true;
+        assert_eq!(estado.atraso_da_proxima_restauracao(), None);
+        estado.verificacao_agendada = false;
+    }
+    assert_eq!(estado.atraso_da_proxima_restauracao(), None);
+    assert!(estado.atualizar_foco(false));
+    assert_eq!(estado.atraso_da_proxima_restauracao(), None);
+    assert!(!estado.atualizar_foco(true));
+    assert_eq!(estado.atraso_da_proxima_restauracao(), Some(0.016));
+    assert!(estado.restaurar_cursor_pendente(|conectado| !conectado));
+    assert_eq!(estado.atraso_da_proxima_restauracao(), None);
 }
 
 /// Entrega um comando ao tick do jogo, pela fila em memória.
@@ -684,174 +1506,258 @@ fn write_cmd(c: &str) {
 
 // ---------------------------------------------------------------- input (toggle)
 
+fn posicao_do_mouse_em_pixels(ponto: [f64; 2], altura: f64, escala_da_janela: &AtomicU32, observada: Option<f32>) -> [f32; 2] {
+    let anterior = escala_da_janela.load(Ordering::Relaxed);
+    let escala = if let Some(valor) = observada.filter(|v| v.is_finite() && *v > 0.0) {
+        if valor.to_bits() != anterior {
+            escala_da_janela.store(valor.to_bits(), Ordering::Relaxed);
+            crate::log_dev!("[overlay] backingScaleFactor={valor} (janela do evento de mouse)");
+        }
+        f64::from(valor)
+    } else if anterior == 0 {
+        2.0
+    } else {
+        f64::from(f32::from_bits(anterior))
+    };
+    [(ponto[0] * escala) as f32, (altura - ponto[1] * escala) as f32]
+}
+
+#[test]
+fn mouse_usa_a_escala_atual_da_janela() {
+    let armazenada = AtomicU32::new(0);
+    let ponto = |escala| posicao_do_mouse_em_pixels([240.0, 60.0], 800.0, &armazenada, escala);
+    assert_eq!(ponto(None), [480.0, 680.0]);
+    assert_eq!(ponto(Some(2.0)), [480.0, 680.0]);
+    assert_eq!(ponto(Some(1.0)), [240.0, 740.0]);
+    assert_eq!(ponto(None), [240.0, 740.0]);
+    assert_eq!(ponto(Some(0.0)), [240.0, 740.0]);
+    assert_eq!(ponto(Some(f32::INFINITY)), [240.0, 740.0]);
+    assert_eq!(ponto(Some(2.0)), [480.0, 680.0]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EntregaDaTecla {
+    Atalho,
+    Terminal,
+    Jogo,
+    JogoERawInput { codigo: i32, caractere: Option<char> },
+    SoltaAoPerderFoco,
+}
+
+struct EntregasAppKit {
+    teclas: Vec<(u16, EntregaDaTecla)>,
+    mouse_no_jogo: Option<bool>,
+}
+
+impl EntregasAppKit {
+    fn soltar_teclas_dos_mods(&mut self, mut soltar: impl FnMut(i32, Option<char>)) {
+        for (_, entrega) in &mut self.teclas {
+            if let EntregaDaTecla::JogoERawInput { codigo, caractere } = *entrega {
+                soltar(codigo, caractere);
+                // A soltura física pode chegar quando o jogo recuperar o foco.
+                *entrega = EntregaDaTecla::SoltaAoPerderFoco;
+            }
+        }
+    }
+}
+
+#[test]
+fn perder_foco_solta_apenas_as_teclas_entregues_aos_mods() {
+    let mut entregas = EntregasAppKit {
+        teclas: vec![
+            (100, EntregaDaTecla::JogoERawInput { codigo: 119, caractere: None }),
+            (3, EntregaDaTecla::JogoERawInput { codigo: 70, caractere: Some('f') }),
+            (50, EntregaDaTecla::Atalho),
+            (53, EntregaDaTecla::Terminal),
+        ],
+        mouse_no_jogo: None,
+    };
+    let mut soltas = Vec::new();
+    entregas.soltar_teclas_dos_mods(|codigo, caractere| soltas.push((codigo, caractere)));
+    assert_eq!(soltas, [(119, None), (70, Some('f'))]);
+    entregas.soltar_teclas_dos_mods(|_, _| panic!("soltura duplicada"));
+    assert!(entregas.teclas[0].1 == EntregaDaTecla::SoltaAoPerderFoco);
+    assert!(entregas.teclas[1].1 == EntregaDaTecla::SoltaAoPerderFoco);
+    assert!(entregas.teclas[2].1 == EntregaDaTecla::Atalho);
+    assert!(entregas.teclas[3].1 == EntregaDaTecla::Terminal);
+}
+
+// Eventos do AppKit são despachados na main. A rota de cada pressão vive até a soltura,
+// mesmo que o terminal abra, feche ou ganhe um campo de texto entre as duas.
+thread_local! {
+    static ENTREGAS_APPKIT: std::cell::RefCell<EntregasAppKit> = const {
+        std::cell::RefCell::new(EntregasAppKit { teclas: Vec::new(), mouse_no_jogo: None })
+    };
+}
+
 extern "C" fn my_sendevent(this: Id, cmd: Sel, event: Id) {
     unsafe {
         let mut consume = false;
         if !event.is_null() {
+            acompanhar_foco_no_evento(this);
+            let janela = atualizar_foco_pelo_appkit(this);
+            let janela_do_evento = msg0(event, sel!("window"));
+            let evento_no_jogo = !janela.is_null() && (janela_do_evento.is_null() || janela_do_evento == janela);
+            let captura = evento_no_jogo && captura_do_terminal(false);
             let t = msg_usize(event, sel!("type"));
-            // dataset ML: grava o input cru (não consome, não altera o fluxo do jogo).
             if INPUT_LOG_ON.load(Ordering::Relaxed) {
                 log_input_event(event, t);
             }
             match t {
                 10 => {
+                    use crate::terminal::atalho::{self, Efeito};
+                    let repetida = msg_usize(event, sel!("isARepeat")) != 0;
                     let kc = msg_u16(event, sel!("keyCode"));
-                    // char base da tecla (independe de layout) — acha a crase no ABNT2. Emprestado, sem cópia: o UTF8String vive no
-                    // pool do AppKit até este sendEvent: voltar, e o `ch` não sai da função (o K-LOG leva a String do format!).
-                    let mut ch: &str = "";
-                    let s0 = msg0(event, sel!("charactersIgnoringModifiers"));
-                    if !s0.is_null() {
-                        let p = msg_cstr(s0, sel!("UTF8String"));
-                        if !p.is_null() {
-                            if let Ok(st) = CStr::from_ptr(p).to_str() {
-                                ch = st;
+                    let flags = msg_usize(event, sel!("modifierFlags")) as u64;
+                    let ch = caracteres_do_appkit(&event, sel!("charactersIgnoringModifiers"));
+                    let efeito = if evento_no_jogo { atalho::evento(t, kc, flags) } else { Efeito::Segue };
+                    let padrao = evento_no_jogo && atalho::corresponde_ao_padrao(kc, flags, ch) && !atalho::tem_atalho();
+                    let alterna = efeito == Efeito::Alterna || (efeito == Efeito::Segue && padrao);
+                    let mods = Mods {
+                        cmd: atalho::modificador_seguro(flags, atalho::CMD),
+                        shift: atalho::modificador_seguro(flags, atalho::SHIFT),
+                        option: atalho::modificador_seguro(flags, atalho::OPTION),
+                    };
+                    let edicao_cmd = mods.cmd && LETRAS_DE_ATALHO.contains(&kc);
+                    let destinatario_atual = if alterna || efeito != Efeito::Segue {
+                        EntregaDaTecla::Atalho
+                    } else if !evento_no_jogo {
+                        EntregaDaTecla::Jogo
+                    } else if !captura {
+                        let caractere = ch.chars().next();
+                        let codigo = crate::entrada::map_macos_keycode_to_einputkey(kc as i32, caractere);
+                        EntregaDaTecla::JogoERawInput { codigo, caractere }
+                    } else if edicao_cmd || WANT_KEYBOARD.load(Ordering::Relaxed) {
+                        EntregaDaTecla::Terminal
+                    } else {
+                        EntregaDaTecla::Jogo
+                    };
+                    let entrega = ENTREGAS_APPKIT.with(|estado| {
+                        let mut estado = estado.borrow_mut();
+                        if let Some((_, anterior)) = estado.teclas.iter_mut().find(|(tecla, _)| *tecla == kc) {
+                            if !repetida {
+                                *anterior = destinatario_atual;
+                            }
+                            *anterior
+                        } else {
+                            estado.teclas.push((kc, destinatario_atual));
+                            destinatario_atual
+                        }
+                    });
+                    match entrega {
+                        EntregaDaTecla::Atalho => {
+                            if alterna && !repetida {
+                                registrar_etapa_overlay(ATALHO_RECEBIDO);
+                                set_shown(!is_shown());
+                            }
+                            consume = true;
+                        }
+                        EntregaDaTecla::JogoERawInput { codigo, caractere: _caractere } => {
+                            crate::entrada::push_raw_key(
+                                codigo,
+                                mods.shift,
+                                atalho::modificador_seguro(flags, atalho::CTRL),
+                                mods.option,
+                            );
+                            #[cfg(feature = "lua")]
+                            {
+                                use crate::mods_lua::EventoDeTecla;
+                                let evento = if repetida { EventoDeTecla::Repetida } else { EventoDeTecla::Pressionada };
+                                crate::mods_lua::tecla(codigo, _caractere, evento);
+                            }
+                            if KEY_CAPTURE.load(Ordering::Relaxed) {
+                                key_log_push(format!("[key] keyCode={kc} char={ch:?}"));
                             }
                         }
-                    }
-                    // Atalho do terminal: o gravado pela aba Mods (`terminal::atalho`) ou, sem ele, crase/til (US 50, ISO 10, o caractere)
-                    // ou F1 (122). Durante a gravação toda tecla vai para o atalho novo e não segue.
-                    use crate::terminal::atalho::{self, Efeito};
-                    let efeito = atalho::evento(10, kc, msg_usize(event, sel!("modifierFlags")) as u64);
-                    let padrao = !atalho::tem_atalho() && (kc == 50 || kc == 10 || kc == 122 || ch == "`" || ch == "~");
-                    if efeito == Efeito::Alterna || (efeito == Efeito::Segue && padrao) {
-                        SHOW.store(!SHOW.load(Ordering::Relaxed), Ordering::Relaxed);
-                        consume = true;
-                    } else if efeito != Efeito::Segue {
-                        consume = true;
-                    } else if !SHOW.load(Ordering::Relaxed) {
-                        // CallbackSystem RawInput (2026-07-18, input cru com nome real): mapeia o
-                        // keycode+char pro valor REAL de EInputKey + lê os modificadores AppKit,
-                        // enfileira TODOS pro evento "Input/Key" (drenado no cp77_tick, que
-                        // constrói+despacha um `ref<KeyInputEvent>` REAL na thread do jogo).
-                        let flags_raw = msg_usize(event, sel!("modifierFlags")) as u64;
-                        let raw_shift = atalho::modificador_seguro(flags_raw, atalho::SHIFT);
-                        let raw_control = atalho::modificador_seguro(flags_raw, atalho::CTRL);
-                        let raw_alt = atalho::modificador_seguro(flags_raw, atalho::OPTION);
-                        let mapped_key = crate::entrada::map_macos_keycode_to_einputkey(kc as i32, ch.chars().next());
-                        crate::entrada::push_raw_key(mapped_key, raw_shift, raw_control, raw_alt);
-                        #[cfg(feature = "lua")]
-                        if let Some(c) = ch.chars().next() {
-                            crate::mods_lua::tecla(c, true);
-                        }
-                        // escondido: captura a tecla SÓ pro buffer K-LOG (não pro console),
-                        // e só se a captura estiver ligada (aba K-LOG). Mantém o console limpo.
-                        if KEY_CAPTURE.load(Ordering::Relaxed) {
-                            key_log_push(format!("[key] keyCode={kc} char={ch:?}"));
-                        }
-                    } else if SHOW.load(Ordering::Relaxed) {
-                        // Terminal aberto: a tecla vai para a `Entrada` do próximo quadro, e só é ENGOLIDA do jogo com edição em
-                        // curso num campo (senão WASD/Enter passam).
-                        let flags = msg_usize(event, sel!("modifierFlags")) as u64;
-                        let mods = Mods {
-                            cmd: atalho::modificador_seguro(flags, atalho::CMD),
-                            shift: atalho::modificador_seguro(flags, atalho::SHIFT),
-                            option: atalho::modificador_seguro(flags, atalho::OPTION),
-                        };
-                        if mods.cmd && LETRAS_DE_ATALHO.contains(&kc) {
-                            // Cmd+A/X/C/V → atalho de edição (selecionar/recortar/copiar/colar).
-                            // NÃO empurra o char (senão inseria 'v' junto com o paste).
-                            push_input(Evento::Tecla(kc, mods));
-                            consume = true;
-                        } else if TECLAS_DO_TERMINAL.contains(&kc) {
-                            push_input(Evento::Tecla(kc, mods));
-                        } else if !mods.cmd {
-                            let s = msg0(event, sel!("characters"));
-                            if !s.is_null() {
-                                let p = msg_cstr(s, sel!("UTF8String"));
-                                if !p.is_null() {
-                                    if let Ok(st) = CStr::from_ptr(p).to_str() {
-                                        for c in st.chars() {
-                                            if c >= ' ' {
-                                                push_input(Evento::Caractere(c));
-                                            }
+                        EntregaDaTecla::SoltaAoPerderFoco => {}
+                        EntregaDaTecla::Jogo | EntregaDaTecla::Terminal => {
+                            consume = entrega == EntregaDaTecla::Terminal;
+                            if captura && entrega == destinatario_atual {
+                                if edicao_cmd || TECLAS_DO_TERMINAL.contains(&kc) {
+                                    push_input(Evento::Tecla(kc, mods));
+                                } else if !mods.cmd {
+                                    for c in caracteres_do_appkit(&event, sel!("characters")).chars() {
+                                        if c >= ' ' {
+                                            push_input(Evento::Caractere(c));
                                         }
                                     }
                                 }
                             }
                         }
-                        if WANT_KEYBOARD.load(Ordering::Relaxed) {
-                            consume = true;
-                        }
                     }
                 }
                 11 => {
-                    // KeyUp. Durante a gravação do atalho a tecla solta pode terminar a gravação, e não segue.
-                    let kc_solta = msg_u16(event, sel!("keyCode"));
-                    let mods = msg_usize(event, sel!("modifierFlags")) as u64;
-                    if crate::terminal::atalho::evento(11, kc_solta, mods) != crate::terminal::atalho::Efeito::Segue {
-                        consume = true;
-                    } else if SHOW.load(Ordering::Relaxed) {
-                        // A soltura não muda a edição; com edição em curso ela também não vai ao jogo, que não viu a descida.
-                        if WANT_KEYBOARD.load(Ordering::Relaxed) {
+                    use crate::terminal::atalho::{self, Efeito};
+                    let kc = msg_u16(event, sel!("keyCode"));
+                    let flags = msg_usize(event, sel!("modifierFlags")) as u64;
+                    let efeito = if evento_no_jogo { atalho::evento(t, kc, flags) } else { Efeito::Segue };
+                    let entrega = ENTREGAS_APPKIT.with(|estado| {
+                        let mut estado = estado.borrow_mut();
+                        let indice = estado.teclas.iter().position(|(tecla, _)| *tecla == kc)?;
+                        Some(estado.teclas.swap_remove(indice).1)
+                    });
+                    let raw = match entrega {
+                        Some(EntregaDaTecla::Atalho | EntregaDaTecla::Terminal) => {
                             consume = true;
+                            None
                         }
-                    } else {
-                        // overlay fechado: key-up de registerInput (cb recebe isDown=false).
-                        // Só o 1º char: é tudo o que o mapeamento para EInputKey lê.
-                        let s0 = msg0(event, sel!("charactersIgnoringModifiers"));
-                        let mut ch_up: Option<char> = None;
-                        if !s0.is_null() {
-                            let p = msg_cstr(s0, sel!("UTF8String"));
-                            if !p.is_null() {
-                                if let Ok(st) = CStr::from_ptr(p).to_str() {
-                                    ch_up = st.chars().next();
-                                }
-                            }
+                        Some(EntregaDaTecla::Jogo | EntregaDaTecla::SoltaAoPerderFoco) => None,
+                        Some(EntregaDaTecla::JogoERawInput { codigo, caractere }) => Some((codigo, caractere)),
+                        None if !evento_no_jogo => None,
+                        None if efeito != Efeito::Segue || captura => {
+                            consume = efeito != Efeito::Segue || WANT_KEYBOARD.load(Ordering::Relaxed);
+                            None
                         }
-                        // Tecla solta (2026-08-11): metade que faltava do CallbackSystem
-                        // RawInput — captura da tecla SOLTA, mesma técnica de mapeamento/
-                        // enfileiramento do keydown (linha ~647 acima), só o destino é a fila
-                        // IRMÃ (`push_raw_key_up`, drenada como "Input/KeyUp" no `cp77_tick`).
-                        let kc_up = msg_u16(event, sel!("keyCode"));
-                        use crate::terminal::atalho;
-                        let flags_up = msg_usize(event, sel!("modifierFlags")) as u64;
-                        let up_shift = atalho::modificador_seguro(flags_up, atalho::SHIFT);
-                        let up_control = atalho::modificador_seguro(flags_up, atalho::CTRL);
-                        let up_alt = atalho::modificador_seguro(flags_up, atalho::OPTION);
-                        let mapped_key_up =
-                            crate::entrada::map_macos_keycode_to_einputkey(kc_up as i32, ch_up);
-                        crate::entrada::push_raw_key_up(mapped_key_up, up_shift, up_control, up_alt);
+                        None => {
+                            let caractere = caracteres_do_appkit(&event, sel!("charactersIgnoringModifiers")).chars().next();
+                            let codigo = crate::entrada::map_macos_keycode_to_einputkey(kc as i32, caractere);
+                            Some((codigo, caractere))
+                        }
+                    };
+                    if let Some((codigo, _caractere)) = raw {
+                        crate::entrada::push_raw_key_up(
+                            codigo,
+                            atalho::modificador_seguro(flags, atalho::SHIFT),
+                            atalho::modificador_seguro(flags, atalho::CTRL),
+                            atalho::modificador_seguro(flags, atalho::OPTION),
+                        );
                         #[cfg(feature = "lua")]
-                        if let Some(c) = ch_up {
-                            crate::mods_lua::tecla(c, false);
-                        }
+                        crate::mods_lua::tecla(codigo, _caractere, crate::mods_lua::EventoDeTecla::Solta);
                     }
                 }
                 12 => {
-                    // Modificadores mudaram (FlagsChanged): só contam para o atalho (gravação ou atalho com Ctrl/Option/Shift/Cmd).
                     let mods = msg_usize(event, sel!("modifierFlags")) as u64;
-                    if crate::terminal::atalho::evento(12, 0, mods) != crate::terminal::atalho::Efeito::Segue {
+                    if evento_no_jogo && crate::terminal::atalho::evento(t, 0, mods) != crate::terminal::atalho::Efeito::Segue {
                         consume = true;
                     }
                 }
-                1 => MOUSE_DOWN.store(true, Ordering::Relaxed), // LeftMouseDown
-                2 => MOUSE_DOWN.store(false, Ordering::Relaxed), // LeftMouseUp
                 _ => {}
             }
-            // posição do mouse (down/up/moved/dragged) → pixels top-left.
             if matches!(t, 1 | 2 | 5 | 6) {
-                // Escala da tela (retina) p/ converter pontos→pixels do mouse: da janela do 1º evento que tiver uma (aqui é a main
-                // thread). Evento sem janela deixa o 2.0 padrão e tenta de novo no próximo.
-                if !ESCALA_DA_JANELA.load(Ordering::Relaxed) {
-                    let janela = msg0(event, sel!("window"));
-                    if !janela.is_null() {
-                        let s = msg_f64(janela, sel!("backingScaleFactor")) as f32;
-                        if s > 0.0 {
-                            SCALE.store(s.to_bits(), Ordering::Relaxed);
-                            ESCALA_DA_JANELA.store(true, Ordering::Relaxed);
-                            crate::log_dev!("[overlay] backingScaleFactor={s} (janela do 1º evento de mouse)");
+                consume = ENTREGAS_APPKIT.with(|estado| {
+                    let mut estado = estado.borrow_mut();
+                    match t {
+                        1 => {
+                            estado.mouse_no_jogo = Some(!captura);
+                            MOUSE_DOWN.store(captura, Ordering::Relaxed);
+                            captura
                         }
+                        2 => {
+                            MOUSE_DOWN.store(false, Ordering::Relaxed);
+                            !estado.mouse_no_jogo.take().unwrap_or(!captura)
+                        }
+                        6 => !estado.mouse_no_jogo.unwrap_or(!captura),
+                        _ => captura,
                     }
-                }
-                let p = msg_point(event, sel!("locationInWindow"));
-                let scale = f32::from_bits(SCALE.load(Ordering::Relaxed)) as f64;
-                let fh = f32::from_bits(FRAME_H.load(Ordering::Relaxed)) as f64;
-                MOUSE_X.store(((p.x * scale) as f32).to_bits(), Ordering::Relaxed);
-                MOUSE_Y.store(((fh - p.y * scale) as f32).to_bits(), Ordering::Relaxed);
-                // overlay aberto: o jogo NÃO vê o mouse (sem câmera/clique no jogo).
-                // O terminal desenha o próprio ponteiro, então congelar o do jogo é ok.
-                if SHOW.load(Ordering::Relaxed) {
-                    consume = true;
+                });
+                if evento_no_jogo {
+                    // A janela pode mudar de monitor e de escala sem recriar o overlay.
+                    let escala = (!janela_do_evento.is_null()).then(|| msg_f64(janela_do_evento, sel!("backingScaleFactor")) as f32);
+                    let p = msg_point(event, sel!("locationInWindow"));
+                    let altura = f64::from(f32::from_bits(FRAME_H.load(Ordering::Relaxed)));
+                    let [x, y] = posicao_do_mouse_em_pixels([p.x, p.y], altura, &ESCALA_DA_JANELA, escala);
+                    MOUSE_X.store(x.to_bits(), Ordering::Relaxed);
+                    MOUSE_Y.store(y.to_bits(), Ordering::Relaxed);
                 }
             }
         }
@@ -866,6 +1772,19 @@ extern "C" fn my_sendevent(this: Id, cmd: Sel, event: Id) {
     }
 }
 
+/// O UTF8String vive no pool do AppKit até o retorno do evento.
+unsafe fn caracteres_do_appkit<'a>(evento: &'a Id, seletor: Sel) -> &'a str {
+    let texto = msg0(*evento, seletor);
+    if texto.is_null() {
+        return "";
+    }
+    let utf8 = msg_cstr(texto, sel!("UTF8String"));
+    if utf8.is_null() {
+        return "";
+    }
+    CStr::from_ptr(utf8).to_str().unwrap_or_default()
+}
+
 /// Só o swizzle, sem mensagem ao AppKit: esta função roda na thread de fundo do `start()`, e o `NSApp` fica não nulo logo depois
 /// do `[super init]`, antes de o `-[NSApplication init]` abrir o contexto do app e o sistema de eventos (desmonte do AppKit).
 /// A classe sai do objeto (`object_getClass`, runtime ObjC puro); a escala da tela, do 1º evento com janela no `my_sendevent`.
@@ -878,10 +1797,12 @@ unsafe fn install_input_hook() {
     let m = class_getInstanceMethod(app_class, sel!("sendEvent:"));
     if m.is_null() {
         crate::log_dev!("[overlay] sem sendEvent:");
+        crate::marcar_ultimo_boot("overlay: AppKit sendEvent: unavailable", true);
         return;
     }
     ORIG_SENDEVENT.store(method_getImplementation(m) as *mut c_void, Ordering::Relaxed);
     method_setImplementation(m, my_sendevent as Imp);
+    crate::marcar_ultimo_boot("overlay: AppKit sendEvent: hooked", true);
     crate::log_dev!("[overlay] sendEvent: swizzlado (` alterna o overlay)");
     // dataset ML: liga o input-logger DESDE O BOOT se o marcador existir — cobre menus, criação
     // de ficha e intro (onde o canal do console ainda não drena). `inputlog on/off` toggla em runtime.
@@ -909,6 +1830,83 @@ struct UiState {
     /// `None` = não navegando (campo livre pra digitar); `Some(i)` = mostrando `history[i]`.
     cmd_history: Vec<String>,
     cmd_history_idx: Option<usize>,
+    lista_de_mods: VisaoDosMods,
+}
+
+#[derive(Default)]
+struct VisaoDosMods {
+    so_problemas: bool,
+    recentes: bool,
+    paginas: [usize; crate::mods_do_usuario::lista_dos_mods::ORIGENS.len()],
+    aberto: Option<std::path::PathBuf>,
+    editor_cabelo: Option<EditorDeCabelo>,
+}
+
+struct EditorDeCabelo {
+    mod_aberto: std::path::PathBuf,
+    numero: String,
+    agendado: Option<usize>,
+    restauravel: bool,
+    alterou: bool,
+    erro: Option<String>,
+}
+
+fn desenhar_troca_de_cabelo(
+    t: &mut crate::terminal::imediato::Tela,
+    caminho: &std::path::Path,
+    opcao: &crate::mods_do_usuario::trocas_de_cabelo::OpcaoDeTroca,
+    editor: &mut Option<EditorDeCabelo>,
+    idioma: IdiomaDaInterface,
+) {
+    if editor.as_ref().is_none_or(|e| e.mod_aberto != caminho) {
+        let (agendado, restauravel, erro) = match opcao.agendamento() {
+            Ok((agendado, restauravel)) => (agendado, restauravel, None),
+            Err(e) => (None, false, Some(e)),
+        };
+        *editor = Some(EditorDeCabelo {
+            mod_aberto: caminho.to_path_buf(),
+            numero: agendado.map(|n| n.to_string()).unwrap_or_default(),
+            agendado,
+            restauravel,
+            alterou: false,
+            erro,
+        });
+    }
+    let Some(editor) = editor.as_mut() else { return; };
+    t.texto(&format!("{} {}", idioma.texto("Slot original", "Original slot", "原发型槽位"), opcao.origem));
+    if let Some(agendado) = editor.agendado {
+        t.texto_quebrado(&format!("{} {}", idioma.texto("Slot escolhido para a próxima abertura", "Slot selected for the next launch", "下次启动使用的槽位"), agendado));
+    }
+    t.campo_de_texto_do_mod(caminho, &mut editor.numero, 120.0, idioma.texto("Novo slot", "New slot", "新槽位"));
+    let numero = editor.numero.trim().parse::<i32>().ok().filter(|n| opcao.destino_valido(*n));
+    let salvar = if numero.is_some() {
+        t.botao(idioma.texto("Salvar troca##mods-cabelo-salvar", "Save change##mods-cabelo-salvar", "保存更改##mods-cabelo-salvar"))
+    } else {
+        if !editor.numero.trim().is_empty() {
+            t.texto_quebrado(idioma.texto("Slot indisponível para este penteado.", "Slot unavailable for this hairstyle.", "此发型无法使用该槽位。"));
+        }
+        false
+    };
+    let restaurar = editor.restauravel && t.botao(idioma.texto("Voltar ao original##mods-cabelo-restaurar", "Restore original##mods-cabelo-restaurar", "恢复原槽位##mods-cabelo-restaurar"));
+    if salvar || restaurar {
+        let escolhido = if restaurar { None } else { numero };
+        match opcao.salvar(escolhido) {
+            Ok(()) => {
+                editor.agendado = escolhido.map(|n| n as usize);
+                editor.restauravel = editor.agendado.is_some();
+                editor.numero = editor.agendado.map(|n| n.to_string()).unwrap_or_default();
+                editor.alterou = true;
+                editor.erro = None;
+            }
+            Err(e) => editor.erro = Some(e),
+        }
+    }
+    if let Some(erro) = &editor.erro {
+        t.texto_quebrado(idioma.texto("Não foi possível salvar a troca.", "Could not save the hairstyle change.", "无法保存发型更改。"));
+        t.texto_quebrado(erro);
+    } else if editor.alterou {
+        t.texto_quebrado(idioma.texto("Alteração salva. Vale na próxima abertura.", "Change saved. Applies on the next launch.", "更改已保存，将在下次启动时生效。"));
+    }
 }
 
 impl UiState {
@@ -999,14 +1997,19 @@ impl UiState {
         self.cmd_buf = saved_buf;
     }
 }
-struct Renderer {
+struct RecursosMetalDoTerminal {
+    alvo: (Id, u64),
     /// Amostragem NEAREST (`f_nearest`): a fonte de pixel do terminal sai nítida em 1× e em toda escala inteira (`terminal::escala`).
     pso: Retido,
     lut_pso: Option<Retido>,
+    /// O atlas do projeto: texto, formas e ponteiro do terminal saem dele, num lote só.
+    atlas: Atlas,
+}
+
+struct Renderer {
+    metal: RecursosMetalDoTerminal,
     /// Nº do quadro que o grão do filtro de cor usa: anda a cada passe do filtro, com o terminal aberto ou fechado.
     quadro_do_filtro: u32,
-    /// O atlas do projeto: texto, formas e ponteiro do terminal saem dele, num lote só.
-    atlas: Retido,
     ui: UiState,
     /// Janelas (a do terminal e as dos plugins), foco, edição, arraste e rolagem: o que sobrevive ao quadro.
     persistente: Persistente,
@@ -1095,7 +2098,7 @@ fn teclas_dos_eventos(eventos: &[Evento]) -> Vec<u16> {
 fn montar_quadro<'a>(ui: &mut UiState, p: &'a mut Persistente, e: Entrada, area: &'a mut dyn AreaDeTransferencia) -> Frame {
     let mut t = Tela::nova(e, p, ui.theme);
     t.com_area_de_transferencia(area);
-    montar_terminal(&mut t, ui);
+    montar_terminal(&mut t, ui, idioma_da_interface());
     crate::mods_do_usuario::api::desenhar_plugins(&mut t);
     #[cfg(feature = "lua")]
     crate::mods_lua::interface::desenhar(&mut t);
@@ -1112,10 +2115,11 @@ const ABAS_DO_TERMINAL: [&str; 7] = ["Console", "Items", "Favoritos", "Mods", "K
 #[cfg(any(test, feature = "devtools"))]
 fn centro_da_aba_do_terminal(janela: [f32; 4], i: usize) -> [f32; 2] {
     let mut x = janela[0] + 8.0;
-    for r in &ABAS_DO_TERMINAL[..i] {
-        x += r.len() as f32 * 7.0 + 9.0 + 4.0;
+    let rotulos = rotulos_das_abas(idioma_da_interface(), true);
+    for r in &rotulos[..i] {
+        x += crate::terminal::malha_de_desenho::colunas_do_texto(r) as f32 * 7.0 + 9.0 + 4.0;
     }
-    let largura = ABAS_DO_TERMINAL[i].len() as f32 * 7.0 + 9.0;
+    let largura = crate::terminal::malha_de_desenho::colunas_do_texto(rotulos[i]) as f32 * 7.0 + 9.0;
     let y = janela[1] + 19.0 + 8.0 + 19.0 + 4.0 + 4.0;
     [x + largura * 0.5, y + 9.5]
 }
@@ -1517,7 +2521,7 @@ fragment float4 f(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
 // Splash, selo e terminal: NEAREST. A fonte e escalada por inteiro e o filtro linear borraria o traco de 1 px.
 fragment float4 f_nearest(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
     constexpr sampler s(mag_filter::nearest, min_filter::nearest);
-    return in.col * tex.sample(s, in.uv);
+    return float4(in.col.rgb, in.col.a * tex.sample(s, in.uv).r);
 }
 // ReShade-Metal: grading no frame final via FRAMEBUFFER FETCH ([[color(0)]] = o pixel atual).
 // Funciona em drawable framebufferOnly (Apple Silicon) — sem cópia/blit. Triângulo de tela cheia.
@@ -1697,6 +2701,64 @@ pub(crate) unsafe fn novo_buffer(dev: Id, dados: *const c_void, tamanho: u64) ->
     ))
 }
 
+#[repr(C)]
+struct DescritorDoBlocoDosRecursos {
+    cabecalho: DescritorDoBloco,
+    copiar: unsafe extern "C" fn(*mut BlocoDosRecursos, *const BlocoDosRecursos),
+    descartar: unsafe extern "C" fn(*const BlocoDosRecursos),
+}
+
+#[repr(C)]
+struct BlocoDosRecursos {
+    isa: *const c_void,
+    flags: i32,
+    reservado: i32,
+    concluir: extern "C" fn(*const BlocoDosRecursos, Id),
+    descritor: *const DescritorDoBlocoDosRecursos,
+    recursos: Id,
+}
+
+static DESCRITOR_DOS_RECURSOS: DescritorDoBlocoDosRecursos = DescritorDoBlocoDosRecursos {
+    cabecalho: DescritorDoBloco { reservado: 0, tamanho: size_of::<BlocoDosRecursos>() },
+    copiar: copiar_recursos_do_bloco,
+    descartar: descartar_recursos_do_bloco,
+};
+
+unsafe extern "C" fn copiar_recursos_do_bloco(destino: *mut BlocoDosRecursos, origem: *const BlocoDosRecursos) {
+    (*destino).recursos = msg0((*origem).recursos, sel!("retain"));
+}
+
+unsafe extern "C" fn descartar_recursos_do_bloco(bloco: *const BlocoDosRecursos) {
+    msg!((*bloco).recursos, "release");
+}
+
+extern "C" fn recursos_do_quadro_concluidos(_: *const BlocoDosRecursos, _: Id) {}
+
+/// `commandBufferWithUnretainedReferences` não guarda os buffers do passe. A cópia do bloco guarda os
+/// objetos até o Metal descartar o handler, mesmo se o command buffer morrer sem ser enviado.
+pub(crate) unsafe fn manter_recursos_do_quadro(cb: Id, recursos: &[Id]) -> bool {
+    if msg!(cb, "retainedReferences" => bool) {
+        return true;
+    }
+    let retidos = Retido(msg0(classe!("NSMutableArray"), sel!("new")));
+    if retidos.0.is_null() {
+        return false;
+    }
+    for &recurso in recursos.iter().filter(|id| !id.is_null()) {
+        msg!(retidos.0, "addObject:", Id = recurso);
+    }
+    let bloco = BlocoDosRecursos {
+        isa: &raw const _NSConcreteStackBlock,
+        flags: 1 << 25, // BLOCK_HAS_COPY_DISPOSE
+        reservado: 0,
+        concluir: recursos_do_quadro_concluidos,
+        descritor: &DESCRITOR_DOS_RECURSOS,
+        recursos: retidos.0,
+    };
+    msg!(cb, "addCompletedHandler:", *const BlocoDosRecursos = &bloco);
+    true
+}
+
 /// `-[MTLLibrary newFunctionWithName:]`; `None` se o shader não tem a função.
 unsafe fn funcao(lib: Id, nome: &str) -> Option<Retido> {
     let f = msg1(lib, sel!("newFunctionWithName:"), nsstring(nome));
@@ -1752,32 +2814,58 @@ pub(crate) unsafe fn pipeline_da_malha(dev: Id, lib: Id, pixfmt: u64, fragmento:
     novo_pipeline(dev, desc.0).map_err(|e| crate::log_dev!("[overlay] pipeline {fragmento}: {e}")).ok()
 }
 
-/// O atlas do projeto (`malha_de_desenho::montar_atlas`) numa textura RGBA8 da GPU.
-pub(crate) unsafe fn textura_do_atlas(dev: Id) -> Retido {
-    let px = montar_atlas();
+pub(crate) struct Atlas {
+    pub(crate) textura: Retido,
+    tem_chines: bool,
+}
+
+impl Atlas {
+    pub(crate) unsafe fn completar_se_precisar(&mut self, dev: Id, malha: &Malha) -> bool {
+        if malha.usa_glifos_chineses && !self.tem_chines {
+            // Quadros já enviados podem estar lendo o atlas antigo na GPU.
+            let Some(textura) = subir_atlas(dev, mascara_do_atlas()) else { return false };
+            self.textura = textura;
+            self.tem_chines = true;
+        }
+        true
+    }
+}
+
+/// A textura reserva as posições de todos os glifos. O upload inicial só preenche a fileira latina.
+pub(crate) unsafe fn textura_do_atlas(dev: Id) -> Option<Atlas> {
+    let textura = subir_atlas(dev, mascara_latina())?;
+    Some(Atlas { textura, tem_chines: false })
+}
+
+unsafe fn subir_atlas(dev: Id, px: &[u8]) -> Option<Retido> {
+    const MTL_PIXEL_FORMAT_R8_UNORM: u64 = 10;
     let tdesc = Retido(msg0(classe!("MTLTextureDescriptor"), sel!("new")));
-    msg!(tdesc.0, "setPixelFormat:", u64 = MTL_PIXEL_FORMAT_RGBA8_UNORM);
+    msg!(tdesc.0, "setPixelFormat:", u64 = MTL_PIXEL_FORMAT_R8_UNORM);
     msg!(tdesc.0, "setWidth:", u64 = ATLAS_L as u64);
     msg!(tdesc.0, "setHeight:", u64 = ATLAS_A as u64);
     msg!(tdesc.0, "setUsage:", u64 = MTL_TEXTURE_USAGE_SHADER_READ);
-    let atlas = Retido(msg!(dev, "newTextureWithDescriptor:", Id = tdesc.0 => Id));
+    let textura = Retido(msg!(dev, "newTextureWithDescriptor:", Id = tdesc.0 => Id));
+    if textura.0.is_null() {
+        return None;
+    }
     msg!(
-        atlas.0,
+        textura.0,
         "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
         MTLRegion = MTLRegion {
             origem: MTLOrigin { x: 0, y: 0, z: 0 },
-            tamanho: MTLSize { largura: ATLAS_L as u64, altura: ATLAS_A as u64, profundidade: 1 },
+            tamanho: MTLSize { largura: ATLAS_L as u64, altura: (px.len() / ATLAS_L) as u64, profundidade: 1 },
         },
         u64 = 0,
         *const c_void = px.as_ptr() as *const c_void,
-        u64 = (ATLAS_L * 4) as u64
+        u64 = ATLAS_L as u64
     );
-    atlas
+    Some(textura)
 }
 
-unsafe fn init_renderer(dev: Id, pixfmt: u64) -> Option<Renderer> {
+unsafe fn montar_recursos_do_terminal(dev: Id, pixfmt: u64) -> Option<RecursosMetalDoTerminal> {
     let lib = nova_biblioteca(dev, SHADER).map_err(|e| crate::log_dev!("[overlay] shader err: {e}")).ok()?;
     let pso = pipeline_da_malha(dev, lib.0, pixfmt, "f_nearest")?;
+    let atlas = textura_do_atlas(dev)?;
 
     // pipeline do LUT (ReShade-Metal): triângulo gerado por vertex_id (sem vertex descriptor),
     // SEM blending (o fragment le o pixel atual via framebuffer-fetch e devolve o final).
@@ -1798,11 +2886,21 @@ unsafe fn init_renderer(dev: Id, pixfmt: u64) -> Option<Renderer> {
         }
     };
     crate::log_dev!("[overlay] terminal pronto (atlas {ATLAS_L}x{ATLAS_A} + pipeline + lut)");
-    Some(Renderer {
-        pso,
-        lut_pso,
+    Some(RecursosMetalDoTerminal { alvo: (dev, pixfmt), pso, lut_pso, atlas })
+}
+
+/// Um PSO precisa do formato da textura atual. Se a saída muda, troca só os recursos da GPU e conserva a sessão do terminal.
+unsafe fn renderer_para(guard: &mut Option<SendRenderer>, dev: Id, pixfmt: u64) -> Option<&mut Renderer> {
+    if let Some(SendRenderer(rd)) = guard {
+        if rd.metal.alvo != (dev, pixfmt) {
+            rd.metal = montar_recursos_do_terminal(dev, pixfmt)?;
+        }
+        return Some(rd);
+    }
+    let metal = montar_recursos_do_terminal(dev, pixfmt)?;
+    let SendRenderer(rd) = guard.insert(SendRenderer(Renderer {
+        metal,
         quadro_do_filtro: 0,
-        atlas: textura_do_atlas(dev),
         ui: UiState {
             cmd_buf: String::with_capacity(128),
             search_buf: String::with_capacity(64),
@@ -1815,6 +2913,7 @@ unsafe fn init_renderer(dev: Id, pixfmt: u64) -> Option<Renderer> {
             theme_dirty: false,
             cmd_history: Vec::new(),
             cmd_history_idx: None,
+            lista_de_mods: VisaoDosMods::default(),
         },
         persistente: Persistente::default(),
         anterior: EntradaDoQuadroAnterior::default(),
@@ -1822,7 +2921,8 @@ unsafe fn init_renderer(dev: Id, pixfmt: u64) -> Option<Renderer> {
         autoteste: None,
         #[cfg(feature = "devtools")]
         pedido: None,
-    })
+    }));
+    Some(rd)
 }
 
 /// Texto do comando `help` — só os comandos PRÁTICOS de cheat (o que o hint do campo já anuncia),
@@ -1838,6 +2938,34 @@ const HELP_LINES: [&str; 9] = [
     "  give Items.wsp_smg 1   → dá 1 unidade do item",
     "  godmode                → liga o modo deus (godmode off desliga)",
 ];
+
+fn ajuda_do_console(idioma: IdiomaDaInterface) -> &'static [&'static str; 9] {
+    match idioma {
+        IdiomaDaInterface::Portugues => &HELP_LINES,
+        IdiomaDaInterface::Ingles => &[
+            "Commands: money N | give Items.X [N] | remove Items.X [N] | godmode [off] | heal | level N",
+            "          summon (call vehicle) | attrs/perks/relic N (points) | hasgod (check)",
+            "Use Up and Down to browse command history for this session.",
+            "'Items.X' is the item's TweakDBID (e.g. Items.money).",
+            "",
+            "Examples:",
+            "  money 5000            - gives 5000 eddies",
+            "  give Items.wsp_smg 1   - gives one item",
+            "  godmode               - enables god mode (godmode off disables it)",
+        ],
+        IdiomaDaInterface::ChinesSimplificado => &[
+            "命令：money N | give Items.X [N] | remove Items.X [N] | godmode [off] | heal | level N",
+            "      summon（召唤载具）| attrs/perks/relic N（点数）| hasgod（查询）",
+            "按上键或下键浏览本次会话的命令历史。",
+            "'Items.X' 是物品的 TweakDBID（例如 Items.money）。",
+            "",
+            "示例：",
+            "  money 5000            - 获得 5000 欧元",
+            "  give Items.wsp_smg 1   - 获得一件物品",
+            "  godmode               - 开启无敌模式（godmode off 关闭）",
+        ],
+    }
+}
 
 /// Os 4 estilos estéticos do Cyberpunk 2077 como temas: nome + tagline.
 const THEMES: [(&str, &str); 4] = [
@@ -1950,59 +3078,148 @@ fn catalog() -> &'static Vec<[&'static str; 4]> {
     })
 }
 
-/// A lista da aba Mods (`mods_do_usuario::lista_dos_mods`): no topo a contagem com as partes coloridas do selo, e numa área rolável os mods
-/// agrupados por caminho, cada um com a luz (`*` na cor do selo), o nome e, quando não é verde, o motivo na mesma cor; no fim, os conflitos com
-/// quem vence. Sem caixa de marcar: não há liga/desliga manual (o mod quebrado sai sozinho, e o do mod.io se liga no menu do jogo). Todo texto
-/// vem pronto da lista: o quadro não formata nada de mod.
 fn desenhar_lista_dos_mods(
     t: &mut crate::terminal::imediato::Tela,
     l: &mut crate::mods_do_usuario::lista_dos_mods::ListaDosMods,
-    plugins: [usize; 4],
+    visao: &mut VisaoDosMods,
+    idioma: IdiomaDaInterface,
 ) {
     use crate::inicio::splash::CORES_DAS_LUZES;
-    l.preparar_cabecalho(plugins);
+    use crate::mods_do_usuario::{lista_dos_mods::MODS_POR_PAGINA, ModStatus};
+
+    l.preparar_cabecalho(idioma);
     t.texto(&l.cabecalho);
     for (luz, parte) in &l.partes {
         t.mesma_linha();
         t.texto_colorido(CORES_DAS_LUZES[*luz as usize], parte);
     }
+    let filtro_mudou = t.caixa_de_marcar(idioma.texto("Só com problemas", "Problems only", "只显示有问题的模组"), &mut visao.so_problemas);
+    t.mesma_linha();
+    let ordem_mudou = t.caixa_de_marcar(idioma.texto("Mais novos", "Newest", "最新添加"), &mut visao.recentes);
+    if filtro_mudou || ordem_mudou {
+        visao.paginas.fill(0);
+        t.reiniciar_rolagem_da_proxima_area();
+    }
+
     t.abrir_rolavel(0.0, 0.0);
-    for g in &l.grupos {
-        t.texto(&g.titulo);
-        if g.indices.is_empty() {
-            t.texto_apagado(g.vazio);
-        }
-        for &i in &g.indices {
-            let cor = CORES_DAS_LUZES[l.luzes[i] as usize];
-            t.texto_colorido(cor, "*");
-            t.mesma_linha();
-            t.texto_quebrado(&l.nomes[i]);
-            for motivo in l.motivos[i].split('\n').filter(|m| !m.is_empty()) {
-                // Recuo de 2 colunas: o motivo fica debaixo do nome, não da luz.
-                t.texto("  ");
-                t.mesma_linha();
-                t.texto_quebrado_colorido(cor, motivo);
-            }
-        }
-        if !g.resto.is_empty() {
-            t.texto_apagado(&g.resto);
+    if !l.avisos_de_dependencia.is_empty() {
+        t.texto_colorido(CORES_DAS_LUZES[ModStatus::Warning as usize], idioma.texto(
+            "Dependências sem mod identificado", "Dependencies with unknown mod", "来源未识别的依赖项",
+        ));
+        for aviso in &l.avisos_de_dependencia {
+            t.texto_quebrado(l.motivo_no_idioma(aviso, idioma));
         }
     }
-    if !l.conflitos.is_empty() {
-        t.texto("Conflitos (quem vence no .archive):");
-        for c in &l.conflitos {
-            t.texto_quebrado(c);
+    let controles = [
+        ("<##mods-pasta-anterior", ">##mods-pasta-proxima"),
+        ("<##mods-modio-anterior", ">##mods-modio-proxima"),
+        ("<##mods-manuais-anterior", ">##mods-manuais-proxima"),
+        ("<##mods-plugins-anterior", ">##mods-plugins-proxima"),
+    ];
+    let por_origem = l.grupos.each_ref().map(|grupo| {
+        let vazio = if visao.so_problemas {
+            idioma.texto("Nenhum problema neste grupo.", "No problems in this group.", "此组中没有问题。")
+        } else {
+            grupo.vazio
+        };
+        let visivel = !grupo.indices.is_empty() || !grupo.vazio.is_empty();
+        (grupo.titulo.as_str(), grupo.indices_da_visao(visao.so_problemas), vazio, visivel)
+    });
+    let por_instalacao = [(
+        idioma.texto("Por ordem de instalação", "By installation order", "按安装顺序"),
+        l.indices_mais_novos(visao.so_problemas),
+        if visao.so_problemas {
+            idioma.texto("Nenhum mod com problemas.", "No mods with problems.", "没有出现问题的模组。")
+        } else {
+            idioma.texto("Nenhum mod na lista.", "No mods in the list.", "列表中没有模组。")
+        },
+        true,
+    )];
+    let secoes = if visao.recentes { &por_instalacao[..] } else { &por_origem[..] };
+    for ((&(titulo, indices, vazio, visivel), pagina), (anterior, proxima)) in secoes.iter().zip(&mut visao.paginas).zip(controles) {
+        if !visivel {
+            continue;
+        }
+        t.texto(titulo);
+        if indices.is_empty() {
+            t.texto_apagado(vazio);
+            continue;
+        }
+        let paginas = indices.len().div_ceil(MODS_POR_PAGINA);
+        *pagina = (*pagina).min(paginas - 1);
+        if paginas > 1 {
+            t.mesma_linha();
+            if *pagina > 0 && t.botao(anterior) {
+                *pagina -= 1;
+            }
+            t.mesma_linha();
+            t.texto(&format!("{}/{paginas}", *pagina + 1));
+            if *pagina + 1 < paginas {
+                t.mesma_linha();
+                if t.botao(proxima) {
+                    *pagina += 1;
+                }
+            }
+        }
+        let inicio = *pagina * MODS_POR_PAGINA;
+        for &i in indices[inicio..].iter().take(MODS_POR_PAGINA) {
+            let luz = l.luzes[i];
+            let cor = CORES_DAS_LUZES[luz as usize];
+            let aberto = visao.aberto.as_ref() == Some(&l.pastas[i]);
+            let motivo = &l.motivos[i];
+            if !motivo.is_empty() {
+                if t.botao_do_mod(&l.setas[i][usize::from(aberto)], &l.pastas[i]) {
+                    visao.aberto = if aberto { None } else { Some(l.pastas[i].clone()) };
+                    visao.editor_cabelo = None;
+                }
+                t.mesma_linha();
+            }
+            t.texto_colorido(cor, match luz {
+                ModStatus::Ok => idioma.texto("OK", "OK", "正常"),
+                ModStatus::Warning => idioma.texto("Aviso", "Warning", "警告"),
+                ModStatus::Error => idioma.texto("Erro", "Error", "错误"),
+                ModStatus::Inactive => idioma.texto("Inativo", "Inactive", "未启用"),
+            });
+            t.mesma_linha();
+            if visao.recentes && l.caminhos[i] == crate::mods_do_usuario::pasta_mods::Caminho::Mods {
+                t.texto_apagado("Mods/");
+                t.mesma_linha();
+            }
+            t.texto_quebrado(&l.nomes[i]);
+            if visao.aberto.as_ref() == Some(&l.pastas[i]) {
+                for linha in motivo.lines().filter(|linha| !linha.is_empty()) {
+                    t.texto("  ");
+                    t.mesma_linha();
+                    t.texto_quebrado(l.motivo_no_idioma(linha, idioma));
+                }
+                if let Some(opcao) = l.opcoes_cabelo.get(&l.pastas[i]) {
+                    desenhar_troca_de_cabelo(t, &l.pastas[i], opcao, &mut visao.editor_cabelo, idioma);
+                }
+            }
         }
     }
     t.fechar_area();
+}
+
+fn rotulos_das_abas(idioma: IdiomaDaInterface, vr: bool) -> [&'static str; 7] {
+    [
+        idioma.texto("Console", "Console", "控制台"),
+        idioma.texto("Items", "Items", "物品"),
+        idioma.texto("Favoritos", "Favorites", "收藏"),
+        idioma.texto("Mods", "Mods", "模组"),
+        "K-LOG",
+        if vr { "CPVR" } else { "CPVR##apagada" },
+        "LUT",
+    ]
 }
 
 /// Constrói o terminal com os widgets do projeto (`terminal::imediato`): abas Console (terminal) / Items (busca+pin) / Favoritos /
 /// Mods / K-LOG / CPVR / LUT. Vai no build PÚBLICO: o terminal é o que a pessoa usa pra pedir uma arma, e isso é o produto. O que sai
 /// do público é o instrumental de DESCOBERTA (sondas, dumps de RTTI, censo, selftest), não função nem comando. O desenho é o aprovado
 /// pelo dono, travado pela prova visual (`prova_visual::terminal_igual_ao_aprovado`).
-fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
+fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState, idioma: IdiomaDaInterface) {
     use crate::terminal::imediato::para_bytes;
+    let tr = |pt: &'static str, en: &'static str, zh: &'static str| idioma.texto(pt, en, zh);
     if !t.abrir_janela("BWMS  //  CP2077 console") {
         return;
     }
@@ -2021,7 +3238,7 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
     // A aba do VR sem headset continua no lugar, apagada e com um aviso: uma aba de controles que não fazem nada faz a pessoa concluir
     // que o mod está quebrado.
     let vr = crate::vr::painel::conectado();
-    let rotulos = ["Console", "Items", "Favoritos", "Mods", "K-LOG", if vr { "CPVR" } else { "CPVR##apagada" }, "LUT"];
+    let rotulos = rotulos_das_abas(idioma, vr);
     match t.abas(&rotulos) {
         // ---- CONSOLE: terminal puro (saída em cima, comando embaixo) ----
         0 => {
@@ -2031,7 +3248,9 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
             }
             t.rolar_para_o_fim();
             t.fechar_area();
-            let hint = "Enter: money N | give Items.X N | godmode | level N | help";
+            let hint = tr("Enter: money N | give Items.X N | godmode | level N | help",
+                "Enter: money N | give Items.X N | godmode | level N | help",
+                "回车：money N | give Items.X N | godmode | level N | help");
             let (entered, foco) = t.campo_de_texto(&mut st.cmd_buf, -1.0, hint);
             // Histórico ↑/↓ só com o campo de comando em foco.
             if foco && !st.cmd_history.is_empty() {
@@ -2049,7 +3268,7 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                     if c.eq_ignore_ascii_case("help") {
                         // A ajuda vai também ao canal de resposta, como a saída de qualquer comando: a vista do Console é refeita dele
                         // a cada 30 quadros, e a linha posta só na vista sumia em meio segundo.
-                        for line in HELP_LINES {
+                        for &line in ajuda_do_console(idioma) {
                             crate::resposta_ao_usuario::responder(line);
                             st.log_lines.push((*line).to_string());
                         }
@@ -2066,9 +3285,9 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
         }
         // ---- ITEMS: busca + Give + pin favorito ----
         1 => {
-            t.campo_de_texto(&mut st.search_buf, 330.0, "filtrar (ex: erebus, katana, money)");
+            t.campo_de_texto(&mut st.search_buf, 330.0, tr("filtrar (ex: erebus, katana, money)", "filter (e.g. erebus, katana, money)", "筛选（如 erebus、katana、money）"));
             t.mesma_linha();
-            t.campo_numerico("qty", &mut st.qty, 80.0);
+            t.campo_numerico(tr("qty", "qty", "数量"), &mut st.qty, 80.0);
             if st.qty < 1 {
                 st.qty = 1;
             }
@@ -2080,7 +3299,7 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
             let mut shown = 0u32;
             for row in catalog().iter() {
                 if shown >= 250 {
-                    t.texto_apagado("... refine a busca");
+                    t.texto_apagado(tr("... refine a busca", "... narrow your search", "请缩小搜索范围"));
                     break;
                 }
                 let [id, label, ty, _sheet] = *row;
@@ -2092,12 +3311,12 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                     continue;
                 }
                 shown += 1;
-                if t.botao(&format!("Give##{id}")) {
+                if t.botao(&format!("{}##{id}", tr("Give", "Give", "获取"))) {
                     write_cmd(&format!("give {id} {q}"));
                 }
                 t.mesma_linha();
                 let is_fav = st.favorites.iter().any(|(fid, _)| fid == id);
-                let star = if is_fav { "fav" } else { "+pin" };
+                let star = if is_fav { tr("fav", "fav", "已收藏") } else { tr("+pin", "+pin", "+收藏") };
                 if t.botao(&format!("{star}##pin{id}")) {
                     if is_fav {
                         st.favorites.retain(|(fid, _)| fid != id);
@@ -2117,10 +3336,10 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
         // ---- FAVORITOS: itens pinados na aba Items (os cheats vivem em Settings > Cheats) ----
         2 => {
             if !st.favorites.is_empty() {
-                t.texto("Favoritos (pinados na aba Items):");
+                t.texto(tr("Favoritos (pinados na aba Items):", "Favorites (pinned from Items):", "收藏（在物品标签中添加）："));
                 let mut remove = None;
                 for (i, (id, label)) in st.favorites.iter().enumerate() {
-                    if t.botao(&format!("Give##f{i}")) {
+                    if t.botao(&format!("{}##f{i}", tr("Give", "Give", "获取"))) {
                         write_cmd(&format!("give {id} 1"));
                     }
                     t.mesma_linha();
@@ -2135,66 +3354,72 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                     st.fav_dirty = true;
                 }
             } else {
-                t.texto_apagado("Sem favoritos. Pinhe itens na aba Items (botao +) pra aparecerem aqui.");
+                t.texto_apagado(tr("Sem favoritos. Pinhe itens na aba Items (botao +) pra aparecerem aqui.",
+                    "No favorites. Pin items in the Items tab with the + button.", "暂无收藏。在物品标签中按 + 添加。"));
             }
             t.separador();
-            t.texto_apagado("Cheats (Godmode/Money/Perks/Level...) ficam em Settings > Cheats, sem duplicar.");
+            t.texto_apagado(tr("Cheats (Godmode/Money/Perks/Level...) ficam em Settings > Cheats, sem duplicar.",
+                "Cheats (god mode, money, perks, level...) are under Settings > Cheats.", "无敌、金钱、专长点数和等级等作弊功能位于设置中的作弊页面。"));
         }
         // ---- MODS: badge, atalho, escala do terminal e onde pôr mods ----
         3 => {
             let mut badge_on = BADGE_ENABLED.load(Ordering::Relaxed);
-            if t.caixa_de_marcar("Exibir badge (canto superior direito)", &mut badge_on) {
+            if t.caixa_de_marcar(tr("Exibir badge (canto superior direito)", "Show badge (top right)", "显示徽标（右上角）"), &mut badge_on) {
                 BADGE_ENABLED.store(badge_on, Ordering::Relaxed);
             }
             // Atalho que abre e fecha o terminal, gravado no `bwms.toml` (`terminal::atalho`).
             if crate::terminal::atalho::gravando() {
-                t.texto("Aperte as teclas do novo atalho e solte (Esc cancela).");
+                t.texto(tr("Aperte as teclas do novo atalho e solte (Esc cancela).",
+                    "Press and release the new shortcut (Esc cancels).", "按下并松开新的快捷键（Esc 取消）。"));
             } else {
-                t.texto(&format!("Atalho do terminal: {}", crate::terminal::atalho::rotulo()));
+                let rotulo = tr("Atalho do terminal:", "Console shortcut:", "控制台快捷键：");
+                t.texto(&format!("{rotulo} {}", crate::terminal::atalho::rotulo(idioma)));
                 t.mesma_linha();
-                if t.botao("Trocar") {
+                if t.botao(tr("Trocar", "Change", "更改")) {
                     crate::terminal::atalho::iniciar_gravacao();
                 }
             }
-            if let Some(e) = crate::terminal::atalho::erro() {
+            if let Some(e) = crate::terminal::atalho::erro(idioma) {
                 t.texto_colorido(para_bytes([1.0, 0.65, 0.0, 1.0]), &e);
             }
             // Escala pela resolução ou a escolhida aqui (`terminal::escala`, gravada no `bwms.toml`).
-            t.texto("Escala do terminal:");
+            t.texto(tr("Escala do terminal:", "Console scale:", "控制台缩放："));
             let escolhida = crate::terminal::escala::escolha();
             for (i, nome) in crate::terminal::escala::ESCOLHAS.iter().enumerate() {
                 t.mesma_linha();
-                if t.botao_marcado(nome, i as u32 == escolhida) {
+                if t.botao_marcado(if i == 0 { tr("Auto", "Auto", "自动") } else { nome }, i as u32 == escolhida) {
                     crate::terminal::escala::escolher(i as u32);
                 }
             }
-            if let Some(n) = crate::terminal::escala::nota() {
+            if let Some(n) = crate::terminal::escala::nota(idioma) {
                 t.mesma_linha();
                 t.texto_apagado(&n);
             }
-            if let Some(e) = crate::terminal::escala::erro() {
+            if let Some(e) = crate::terminal::escala::erro(idioma) {
                 t.texto_colorido(para_bytes([1.0, 0.65, 0.0, 1.0]), &e);
             }
             t.separador();
             // Mod entra no jogo por dois caminhos só, e nenhum passa por esta aba: ela mostra o que entrou por eles.
-            t.texto_quebrado(TEXTO_DA_ABA_MODS);
+            t.texto_quebrado(tr(TEXTO_DA_ABA_MODS,
+                "To install a mod, extract its folder into Mods/ next to Cyberpunk2077.app, or use the in-game Mods menu (mod.io). BWMS scans Mods/ on startup and writes the results to Mods/BWMS-RELATORIO.txt.",
+                "将模组文件夹解压到 Cyberpunk2077.app 旁的 Mods/ 文件夹，也可通过游戏内的模组菜单（mod.io）安装。BWMS 会在启动时扫描 Mods/，并将结果写入 Mods/BWMS-RELATORIO.txt。"));
             t.separador();
-            let plugins = crate::mods_do_usuario::contagem_dos_plugins();
-            crate::mods_do_usuario::lista_dos_mods::com_a_lista(|l| desenhar_lista_dos_mods(t, l, plugins));
+            crate::mods_do_usuario::lista_dos_mods::com_a_lista(|l| desenhar_lista_dos_mods(t, l, &mut st.lista_de_mods, idioma));
         }
         // ---- K-LOG: captura de teclas (input/atalhos), fora do console ----
         4 => {
             let mut cap = KEY_CAPTURE.load(Ordering::Relaxed);
-            if t.caixa_de_marcar("capturar teclas (keyCode/char)", &mut cap) {
+            if t.caixa_de_marcar(tr("capturar teclas (keyCode/char)", "Capture keys (keyCode/char)", "记录按键（keyCode/char）"), &mut cap) {
                 KEY_CAPTURE.store(cap, Ordering::Relaxed);
             }
             t.mesma_linha();
-            if t.botao("limpar") {
+            if t.botao(tr("limpar", "Clear", "清空")) {
                 if let Ok(mut k) = KEY_LOG.lock() {
                     k.clear();
                 }
             }
-            t.texto_apagado("teclas capturadas com o overlay FECHADO (debug de input/atalho)");
+            t.texto_apagado(tr("teclas capturadas com o overlay FECHADO (debug de input/atalho)",
+                "Captures keys while the overlay is closed (for input and shortcut debugging).", "在界面关闭时记录按键，用于调试输入和快捷键。"));
             t.separador();
             t.abrir_rolavel(0.0, 0.0);
             if let Ok(k) = KEY_LOG.lock() {
@@ -2208,14 +3433,15 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
         // ---- CPVR: só abre controles com headset; sem ele, o aviso ----
         5 => {
             if vr {
-                for linha in crate::vr::painel::resumo() {
+                for linha in crate::vr::painel::resumo(idioma) {
                     t.texto(&linha);
                 }
                 t.separador();
                 let mut mudou = false;
-                t.texto("Qualidade:");
+                t.texto(tr("Qualidade:", "Quality:", "画质："));
                 let atual = crate::vr::painel::QUALIDADE.load(Ordering::Relaxed);
-                for (i, nome) in ["Fluido", "Equilibrado", "Nítido"].iter().enumerate() {
+                let modos = [tr("Fluido", "Performance", "流畅"), tr("Equilibrado", "Balanced", "均衡"), tr("Nítido", "Sharp", "清晰")];
+                for (i, nome) in modos.iter().enumerate() {
                     if i > 0 {
                         t.mesma_linha();
                     }
@@ -2227,18 +3453,18 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                 }
                 t.espaco();
                 let mut escala = crate::vr::painel::ESCALA_DE_RENDER.load(Ordering::Relaxed) as i32;
-                if t.deslizante("Escala de render (%)", &mut escala, 50, 150, 0.0) {
+                if t.deslizante(tr("Escala de render (%)", "Render scale (%)", "渲染比例（%）"), &mut escala, 50, 150, 0.0) {
                     crate::vr::painel::ESCALA_DE_RENDER.store(escala as u32, Ordering::Relaxed);
                     mudou = true;
                 }
                 let mut olhos = crate::vr::painel::DISTANCIA_DOS_OLHOS.load(Ordering::Relaxed) as i32;
-                if t.deslizante("Distância dos olhos (mm)", &mut olhos, 55, 75, 0.0) {
+                if t.deslizante(tr("Distância dos olhos (mm)", "Interpupillary distance (mm)", "瞳距（毫米）"), &mut olhos, 55, 75, 0.0) {
                     crate::vr::painel::DISTANCIA_DOS_OLHOS.store(olhos as u32, Ordering::Relaxed);
                     mudou = true;
                 }
                 t.espaco();
                 let mut maos = crate::vr::painel::MAOS_LIGADAS.load(Ordering::Relaxed) == 1;
-                if t.caixa_de_marcar("Mãos pelos controles", &mut maos) {
+                if t.caixa_de_marcar(tr("Mãos pelos controles", "Hands via controllers", "用手柄控制双手"), &mut maos) {
                     crate::vr::painel::MAOS_LIGADAS.store(u32::from(maos), Ordering::Relaxed);
                     mudou = true;
                 }
@@ -2246,15 +3472,22 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                     crate::vr::painel::gravar_ajustes();
                 }
             } else {
-                t.texto_apagado(crate::vr::painel::SEM_HEADSET);
+                t.texto_apagado(tr(crate::vr::painel::SEM_HEADSET,
+                    "CPVR - no headset. Open the transport address in your headset's browser to enter VR.", "CPVR 未连接头显。请在头显浏览器中打开传输地址，然后进入 VR。"));
             }
         }
         // ---- LUT: filtro de cor e efeitos sobre o frame ----
         _ => {
             let cur = LUT_PRESET.load(Ordering::Relaxed);
-            t.texto(&format!("Filtro ativo: {}", LUT_NAMES[cur as usize]));
+            let nomes = match idioma {
+                IdiomaDaInterface::Portugues => LUT_NAMES,
+                IdiomaDaInterface::Ingles => ["off", "Warm", "Cool", "B&W", "Contrast", "Sepia", "Bodycam"],
+                IdiomaDaInterface::ChinesSimplificado => ["关闭", "暖色", "冷色", "黑白", "对比", "复古", "随身摄像机"],
+            };
+            let rotulo = tr("Filtro ativo:", "Active filter:", "当前滤镜：");
+            t.texto(&format!("{rotulo} {}", nomes[cur as usize]));
             t.espaco();
-            for (i, name) in LUT_NAMES.iter().enumerate() {
+            for (i, name) in nomes.iter().enumerate() {
                 if i > 0 {
                     t.mesma_linha();
                 }
@@ -2263,9 +3496,14 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                 }
             }
             t.separador();
-            t.texto("Efeitos (liga/desliga sobre a grade):");
+            t.texto(tr("Efeitos (liga/desliga sobre a grade):", "Effects (toggle over color grading):", "效果（在调色基础上开关）："));
             let mut fx = EFFECTS.load(Ordering::Relaxed);
-            for (b, name) in FX_NAMES.iter().enumerate() {
+            let efeitos = match idioma {
+                IdiomaDaInterface::Portugues => FX_NAMES,
+                IdiomaDaInterface::Ingles => ["Grain", "Vignette"],
+                IdiomaDaInterface::ChinesSimplificado => ["颗粒", "暗角"],
+            };
+            for (b, name) in efeitos.iter().enumerate() {
                 let bit = 1u32 << b;
                 let mut on = (fx & bit) != 0;
                 if b > 0 {
@@ -2281,8 +3519,10 @@ fn montar_terminal(t: &mut crate::terminal::imediato::Tela, st: &mut UiState) {
                 }
             }
             t.separador();
-            t.texto_apagado("Grade (cor) + efeitos AO VIVO no frame; cada um liga/desliga.");
-            t.texto_apagado("Em breve (precisa do upgrade do passe): Bloom, Aberracao cromatica, Barril.");
+            t.texto_apagado(tr("Grade (cor) + efeitos AO VIVO no frame; cada um liga/desliga.",
+                "Color grading and effects update the frame live. Each can be toggled independently.", "调色和效果会实时更新画面，各效果可单独启用或关闭。"));
+            t.texto_apagado(tr("Em breve (precisa do upgrade do passe): Bloom, Aberracao cromatica, Barril.",
+                "Planned: bloom, chromatic aberration and barrel distortion.", "计划加入：泛光、色差和桶形畸变。"));
         }
     }
 }
@@ -2305,18 +3545,14 @@ unsafe fn aplicar_filtro_de_cor(cb_raw: Id, drawable: Id) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    // O preset pode chegar pelo comando `lut <n>` antes de o terminal abrir: o pipeline do filtro sai do mesmo `init_renderer`.
-    if guard.is_none() {
-        *guard = init_renderer(dev_raw, pixfmt).map(SendRenderer);
-    }
-    let Some(rd) = guard.as_mut().map(|x| &mut x.0) else { return };
-    let Some(lp) = rd.lut_pso.as_ref() else { return };
+    let Some(rd) = renderer_para(&mut guard, dev_raw, pixfmt) else { return };
+    let Some(lp) = rd.metal.lut_pso.as_ref() else { return };
     rd.quadro_do_filtro = rd.quadro_do_filtro.wrapping_add(1);
     // Render pass no próprio drawable (Load preserva o quadro para o framebuffer-fetch), sem blending: o fragmento troca cada pixel
     // pela versão graduada.
     let lrpd = msg0(classe!("MTLRenderPassDescriptor"), sel!("renderPassDescriptor"));
     let la = msg!(msg0(lrpd, sel!("colorAttachments")), "objectAtIndexedSubscript:", u64 = 0 => Id);
-    if la.is_null() {
+    if la.is_null() || !manter_recursos_do_quadro(cb_raw, &[tex_raw, lp.0]) {
         return;
     }
     msg!(la, "setTexture:", Id = tex_raw);
@@ -2337,20 +3573,22 @@ unsafe fn aplicar_filtro_de_cor(cb_raw: Id, drawable: Id) {
 
 /// O terminal no quadro do jogo, com o terminal aberto, nesta ordem: entrada → `Tela` e `montar_terminal` → janelas dos plugins →
 /// ponteiro e fim do quadro (`terminar`) → tema e favoritos no disco → um lote no encoder.
-unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
+/// Retorna se o terminal foi codificado neste command buffer, antes de sua apresentação.
+unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) -> bool {
+    let show = is_shown();
     if drawable.is_null() {
-        return;
+        return false;
     }
     let tex_raw = msg0(drawable, sel!("texture"));
     if tex_raw.is_null() {
-        return;
+        return false;
     }
     if !LOGGED.swap(true, Ordering::Relaxed) {
+        registrar_etapa_overlay(DRAWABLE_RECEBIDO);
         let w = msg_usize(tex_raw, sel!("width"));
         let h = msg_usize(tex_raw, sel!("height"));
         crate::log_dev!("[overlay] render ON — frame {w}x{h}");
     }
-    let show = SHOW.load(Ordering::Relaxed);
     // enquanto o painel está FECHADO, a view do console é zerada de tempos em tempos, inclusive no
     // boot → quando o usuario abre, começa VAZIA (sem o spam de boot). Ao abrir, congela e passa a
     // acumular só o que vier novo.
@@ -2363,46 +3601,34 @@ unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
         clear_console_view();
     }
     // Splash e selo têm renderizador próprio (`inicio::splash`, Metal direto), com o gate em `my_present`; aqui fica só o terminal.
-    // Sem painel aberto, este render não tem o que fazer.
-    // Gestão do cursor: ABERTO = acopla (clicar no overlay). Ao FECHAR (borda de descida),
-    // DESACOPLA p/ devolver a câmera ao jogo — sem isto o mouse-look trava depois do `,
-    // porque o jogo só desacopla 1× ao entrar em gameplay e não "re-desacopla" sozinho.
-    //
-    // ISTO VEM ANTES DE QUALQUER SAÍDA ANTECIPADA. Estava depois do `if !show { return }`, e por isso
-    // o ramo que devolve o mouse NUNCA rodava: ao fechar o overlay a função saía antes de chegar nele,
-    // e o `PREV_SHOW` ficava preso em `true`. O sintoma é o que o parágrafo acima descreve — abrir o
-    // terminal uma vez e o mouse-look do jogo travar.
-    let prev_show = PREV_SHOW.swap(show, Ordering::Relaxed);
-    if show {
-        CGAssociateMouseAndMouseCursorPosition(true);
-        if !prev_show {
-            OVERLAY_OPEN_EDGE.store(true, Ordering::Relaxed); // Eventos de ciclo de vida: onOverlayOpen
-        }
-    } else if prev_show {
-        CGAssociateMouseAndMouseCursorPosition(false); // fechou agora → mouse volta pra câmera
-        OVERLAY_CLOSE_EDGE.store(true, Ordering::Relaxed); // Eventos de ciclo de vida: onOverlayClose
-    }
     if !show {
-        return;
+        return false;
     }
+    // Marca a abertura antes de codificar. Uma apresentação atrasada pode chegar depois de fechar e reabrir.
+    let (abertura, aguardava) = {
+        let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_shown() {
+            return false;
+        }
+        let abertura = estado.abertura;
+        estado.marcar_etapa(abertura, EtapaDaAbertura::Desenho);
+        (abertura, estado.espera_da_abertura.is_some())
+    };
     let w = msg_usize(tex_raw, sel!("width")) as f32;
     let h = msg_usize(tex_raw, sel!("height")) as f32;
     let pixfmt = msg_usize(tex_raw, sel!("pixelFormat")) as u64;
     let dev_raw = msg0(cb_raw, sel!("device"));
-    if dev_raw.is_null() {
-        return;
+    if dev_raw.is_null() || !(w > 0.0 && h > 0.0) {
+        return false;
     }
 
     let mut guard = match RENDERER.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if guard.is_none() {
-        *guard = init_renderer(dev_raw, pixfmt).map(SendRenderer);
-    }
-    let rd = match guard.as_mut() {
-        Some(x) => &mut x.0,
-        None => return,
+    let Some(rd) = renderer_para(&mut guard, dev_raw, pixfmt) else {
+        registrar_etapa_overlay(RENDERER_FALHOU);
+        return false;
     };
     // O terminal é montado em pixels lógicos (quadro ÷ escala) e a projeção amplia por inteiro (`terminal::escala`).
     let n = crate::terminal::escala::deste_quadro([w, h]) as f32;
@@ -2462,7 +3688,6 @@ unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
         let mut area = AreaDoSistema;
         let f = montar_quadro(&mut rd.ui, &mut rd.persistente, e, &mut area);
         let montagem = inicio.elapsed();
-        WANT_KEYBOARD.store(f.quer_teclado, Ordering::Relaxed);
         #[cfg(feature = "devtools")]
         if let Some(a) = rd.autoteste.as_mut() {
             if let Some(veredito) = a.conferir(&rd.ui, &rd.persistente, &f) {
@@ -2502,18 +3727,31 @@ unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
         // (`aplicar_filtro_de_cor`, no `my_present`).
         let m = &f.malha;
         if m.indices.is_empty() {
-            return;
+            return false;
+        }
+        if !rd.metal.atlas.completar_se_precisar(dev_raw, m) {
+            return false;
         }
         let rpd = msg0(classe!("MTLRenderPassDescriptor"), sel!("renderPassDescriptor"));
         let att = msg!(msg0(rpd, sel!("colorAttachments")), "objectAtIndexedSubscript:", u64 = 0 => Id);
         if att.is_null() {
-            return;
+            return false;
         }
         msg!(att, "setTexture:", Id = tex_raw);
         msg!(att, "setLoadAction:", u64 = MTL_LOAD_ACTION_LOAD);
         msg!(att, "setStoreAction:", u64 = MTL_STORE_ACTION_STORE);
+        let vbuf = novo_buffer(dev_raw, m.vertices.as_ptr() as *const c_void, (m.vertices.len() * size_of::<Vertice>()) as u64);
+        let ibuf = novo_buffer(dev_raw, m.indices.as_ptr() as *const c_void, (m.indices.len() * 2) as u64);
+        if vbuf.0.is_null() || ibuf.0.is_null()
+            || !manter_recursos_do_quadro(cb_raw, &[tex_raw, rd.metal.pso.0, rd.metal.atlas.textura.0, vbuf.0, ibuf.0])
+        {
+            return false;
+        }
         let enc = msg!(cb_raw, "renderCommandEncoderWithDescriptor:", Id = rpd => Id);
-        msg!(enc, "setRenderPipelineState:", Id = rd.pso.0);
+        if enc.is_null() {
+            return false;
+        }
+        msg!(enc, "setRenderPipelineState:", Id = rd.metal.pso.0);
         // projeção ortográfica (pixels lógicos top-left → NDC): o quadro tem `n` pixels por pixel lógico.
         let proj: [[f32; 4]; 4] = [
             [2.0 * n / w, 0.0, 0.0, 0.0],
@@ -2522,9 +3760,7 @@ unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
             [-1.0, 1.0, 0.0, 1.0],
         ];
         msg!(enc, "setVertexBytes:length:atIndex:", *const c_void = proj.as_ptr() as *const c_void, u64 = 64, u64 = 1);
-        let vbuf = novo_buffer(dev_raw, m.vertices.as_ptr() as *const c_void, (m.vertices.len() * size_of::<Vertice>()) as u64);
-        let ibuf = novo_buffer(dev_raw, m.indices.as_ptr() as *const c_void, (m.indices.len() * 2) as u64);
-        msg!(enc, "setFragmentTexture:atIndex:", Id = rd.atlas.0, u64 = 0);
+        msg!(enc, "setFragmentTexture:atIndex:", Id = rd.metal.atlas.textura.0, u64 = 0);
         msg!(enc, "setVertexBuffer:offset:atIndex:", Id = vbuf.0, u64 = 0, u64 = 0);
         msg!(
             enc,
@@ -2536,11 +3772,19 @@ unsafe fn desenhar_terminal(cb_raw: Id, drawable: Id) {
             u64 = 0
         );
         msg!(enc, "endEncoding");
+        registrar_etapa_overlay(QUADRO_CODIFICADO);
+        if aguardava {
+            let mut estado = QUADRO_DA_CAPTURA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            estado.marcar_etapa(abertura, EtapaDaAbertura::Apresentacao);
+        }
+        aguardar_apresentacao_do_terminal(drawable, abertura, f.quer_teclado);
         #[cfg(any(feature = "devtools", test))]
         if sonda_de_pixels::quer("terminal") {
             sonda_de_pixels::anotar_malha("terminal", m, n);
         }
     }
+    drop(guard);
+    true
 }
 
 /// Prova de pixel do caminho Metal dentro do jogo, sem captura de tela: só no dev, com `~/.bwms-prova-metal`. Cada desenho (splash,
@@ -2769,7 +4013,7 @@ fragment float4 sonda_f(float4 cur [[color(0)]], float4 pos [[position]],
         let (_, pso) = e.pipeline.as_ref()?;
         let tamanho = (xy.len() * 16) as u64;
         let lidos = Retido(msg!(dev, "newBufferWithLength:options:", u64 = tamanho, u64 = MTL_RESOURCE_STORAGE_MODE_SHARED => Id));
-        if lidos.0.is_null() {
+        if lidos.0.is_null() || !manter_recursos_do_quadro(cb, &[tex, pso.0, lidos.0]) {
             return None;
         }
         let rpd = msg0(classe!("MTLRenderPassDescriptor"), sel!("renderPassDescriptor"));
@@ -2921,32 +4165,109 @@ pub fn set_engagement_active(on: bool) {
     crate::log_dev!("[skipintro] engagement ativa = {on} (via redscript)");
 }
 
-extern "C" fn my_present(this: Id, cmd: Sel, drawable: Id) {
+thread_local! {
+    // O Metal pode encaminhar uma variante de presentDrawable para outra na mesma thread.
+    static APRESENTACAO_ATUAL: std::cell::Cell<(Id, Id)> = const { std::cell::Cell::new((std::ptr::null_mut(), std::ptr::null_mut())) };
+}
+
+fn com_apresentacao(this: Id, drawable: Id, desenhar: impl FnOnce(), original: impl FnOnce()) {
+    APRESENTACAO_ATUAL.with(|atual| {
+        let quadro = (this, drawable);
+        let anterior = atual.replace(quadro);
+        if quadro != anterior {
+            desenhar();
+        }
+        original();
+        atual.set(anterior);
+    });
+}
+
+#[test]
+fn apresentacao_aninhada_desenha_uma_vez_e_encaminha_as_duas_chamadas() {
+    let (cb, drawable) = (1usize as Id, 2usize as Id);
+    let chamadas = std::cell::RefCell::new(Vec::new());
+    com_apresentacao(cb, drawable, || chamadas.borrow_mut().push("desenho"), || {
+        chamadas.borrow_mut().push("original agendado");
+        com_apresentacao(cb, drawable, || chamadas.borrow_mut().push("desenho duplicado"), || {
+            chamadas.borrow_mut().push("original simples");
+        });
+    });
+    com_apresentacao(cb, drawable, || chamadas.borrow_mut().push("novo quadro"), || {});
+    assert_eq!(*chamadas.borrow(), ["desenho", "original agendado", "original simples", "novo quadro"]);
+}
+
+unsafe fn desenhar_terminal_ou_selo(cb: Id, drawable: Id, selo_ativo: bool, terminal: impl FnOnce(Id, Id) -> bool) {
+    if !terminal(cb, drawable) && selo_ativo {
+        crate::inicio::splash::desenhar_selo(cb, drawable);
+    }
+}
+
+fn desenhar_apresentacao(this: Id, drawable: Id) {
     unsafe {
         #[cfg(feature = "devtools")]
         for linha in sonda_de_pixels::comecar_quadro(this, drawable) {
             crate::veredito_dev!("{linha}");
         }
         aplicar_filtro_de_cor(this, drawable);
-        // Splash de boot e selo: renderizador próprio, antes do terminal. O splash só arma com `pular_intro`, que também liga o lever,
+        // O splash precede o terminal. Ele só arma com `pular_intro`, que também liga o lever,
         // então cobre a engagement inteira: quem a dispensa é o lever, não o usuário (`inicio/boot.rs`, `BOOT_SPLASH_ON`).
-        if crate::inicio::boot::boot_splash_active() {
-            crate::inicio::splash::desenhar(this, drawable);
-        } else if crate::ticks() > 0 && BADGE_ENABLED.load(Ordering::Relaxed) && !SHOW.load(Ordering::Relaxed) {
-            crate::inicio::splash::desenhar_selo(this, drawable);
+        let splash_ativo = crate::inicio::boot::boot_splash_active();
+        if splash_ativo {
+            crate::inicio::splash::desenhar(this, drawable, idioma_da_interface());
         }
-        desenhar_terminal(this, drawable);
+        let selo_ativo = !splash_ativo && crate::ticks() > 0 && BADGE_ENABLED.load(Ordering::Relaxed);
+        desenhar_terminal_ou_selo(this, drawable, selo_ativo, |cb, drawable| desenhar_terminal(cb, drawable));
         #[cfg(feature = "devtools")]
         sonda_de_pixels::fim_do_quadro(this, drawable);
         // VR: captura a cor do drawable final (game + UI/ink + nosso overlay) pro Quest.
         // Mesmo hook = VR e terminal juntos, um dylib. Só compila com `--features capture`.
         #[cfg(feature = "capture")]
         crate::vr::captura::on_present(this, drawable);
-        let orig = ORIG_PRESENT.load(Ordering::Relaxed);
-        if !orig.is_null() {
-            let f: extern "C" fn(Id, Sel, Id) = std::mem::transmute(orig);
-            f(this, cmd, drawable);
+    }
+}
+
+extern "C" fn my_present(this: Id, cmd: Sel, drawable: Id) {
+    let orig = ORIG_PRESENT.load(Ordering::Acquire);
+    if !orig.is_null() {
+        let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(orig) };
+        com_apresentacao(this, drawable, || desenhar_apresentacao(this, drawable), || f(this, cmd, drawable));
+    }
+}
+
+fn apresentar_com_tempo(orig: &AtomicPtr<c_void>, this: Id, cmd: Sel, drawable: Id, tempo: f64) {
+    let orig = orig.load(Ordering::Acquire);
+    if !orig.is_null() {
+        // CFTimeInterval é double. Encaminha o valor original de tempo ou duração ao Metal.
+        let f: extern "C" fn(Id, Sel, Id, f64) = unsafe { std::mem::transmute(orig) };
+        com_apresentacao(this, drawable, || desenhar_apresentacao(this, drawable), || f(this, cmd, drawable, tempo));
+    }
+}
+
+extern "C" fn my_present_at_time(this: Id, cmd: Sel, drawable: Id, tempo: f64) {
+    apresentar_com_tempo(&ORIG_PRESENT_AT_TIME, this, cmd, drawable, tempo);
+}
+
+extern "C" fn my_present_after_duration(this: Id, cmd: Sel, drawable: Id, duracao: f64) {
+    apresentar_com_tempo(&ORIG_PRESENT_AFTER_DURATION, this, cmd, drawable, duracao);
+}
+
+unsafe fn instalar_apresentacoes(classe: Class, nome: &str) {
+    for (metodo, seletor, original, hook) in [
+        ("presentDrawable:", sel!("presentDrawable:"), &ORIG_PRESENT, my_present as Imp),
+        ("presentDrawable:atTime:", sel!("presentDrawable:atTime:"), &ORIG_PRESENT_AT_TIME, my_present_at_time as Imp),
+        ("presentDrawable:afterMinimumDuration:", sel!("presentDrawable:afterMinimumDuration:"), &ORIG_PRESENT_AFTER_DURATION, my_present_after_duration as Imp),
+    ] {
+        let metodo_objc = class_getInstanceMethod(classe, seletor);
+        let imp = if metodo_objc.is_null() { std::ptr::null() } else { method_getImplementation(metodo_objc) };
+        if imp.is_null() {
+            crate::marcar_ultimo_boot(&format!("overlay: Metal {metodo} unavailable on {nome}"), true);
+            continue;
         }
+        if imp != hook {
+            original.store(imp.cast_mut(), Ordering::Release);
+            method_setImplementation(metodo_objc, hook);
+        }
+        crate::marcar_ultimo_boot(&format!("overlay: Metal {metodo} hooked on {nome}"), true);
     }
 }
 
@@ -2954,30 +4275,21 @@ unsafe fn install_present_hook() {
     let dev = MTLCreateSystemDefaultDevice();
     if dev.is_null() {
         crate::log_dev!("[overlay] MTLCreateSystemDefaultDevice = null");
+        crate::marcar_ultimo_boot("overlay: Metal device unavailable", true);
         return;
     }
-    let q = msg0(dev, sel!("newCommandQueue"));
-    let cb = if q.is_null() {
-        std::ptr::null_mut()
-    } else {
-        msg0(q, sel!("commandBuffer"))
-    };
+    let fila = Retido(msg0(dev, sel!("newCommandQueue")));
+    let cb = msg0(fila.0, sel!("commandBuffer"));
     if cb.is_null() {
         crate::log_dev!("[overlay] sem command buffer p/ achar a classe");
+        crate::marcar_ultimo_boot("overlay: Metal command buffer unavailable", true);
         return;
     }
     let cb_class = object_getClass(cb);
     let name = CStr::from_ptr(class_getName(cb_class))
         .to_string_lossy()
         .into_owned();
-    let m = class_getInstanceMethod(cb_class, sel!("presentDrawable:"));
-    if m.is_null() {
-        crate::log_dev!("[overlay] sem presentDrawable: em {name}");
-        return;
-    }
-    ORIG_PRESENT.store(method_getImplementation(m) as *mut c_void, Ordering::Relaxed);
-    method_setImplementation(m, my_present as Imp);
-    crate::log_dev!("[overlay] presentDrawable: swizzlado em {name}");
+    instalar_apresentacoes(cb_class, &name);
 }
 
 pub fn start() {
@@ -3158,6 +4470,7 @@ pub(crate) mod prova_visual {
             theme_dirty: false,
             cmd_history: Vec::new(),
             cmd_history_idx: None,
+            lista_de_mods: VisaoDosMods::default(),
         }
     }
 
@@ -3174,7 +4487,7 @@ pub(crate) mod prova_visual {
         let mut malha = None;
         for _ in 0..3 {
             let mut t = Tela::nova(Entrada::default(), &mut p, tema);
-            montar_terminal(&mut t, &mut st);
+            montar_terminal(&mut t, &mut st, IdiomaDaInterface::Portugues);
             if plugin {
                 desenhar_plugin_de_exemplo(&mut t);
             }
@@ -3206,7 +4519,7 @@ pub(crate) mod prova_visual {
             };
             antes = apertado;
             let mut t = Tela::nova(e, &mut p, tema);
-            montar_terminal(&mut t, &mut st);
+            montar_terminal(&mut t, &mut st, IdiomaDaInterface::Portugues);
             if plugin {
                 desenhar_plugin_de_exemplo(&mut t);
             }
@@ -3226,6 +4539,74 @@ pub(crate) mod prova_visual {
     /// Centro da aba `i` com a janela na posição inicial (a conta é a do autoteste, `centro_da_aba_do_terminal`).
     fn centro_da_aba(i: usize) -> [f32; 2] {
         super::centro_da_aba_do_terminal(crate::terminal::imediato::JANELA_INICIAL, i)
+    }
+
+    #[test]
+    fn aba_mods_renderiza_nos_tres_idiomas() {
+        use crate::terminal::malha_de_desenho::{montar_atlas, ATLAS_A, ATLAS_L};
+        use IdiomaDaInterface::*;
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = estado_de_exemplo(1, &[]);
+        let mut p = Persistente::default();
+        p.aba_ativa[0] = 3;
+        crate::mods_do_usuario::lista_dos_mods::publicar(crate::mods_do_usuario::lista_dos_mods::exemplos::motivos_localizados());
+        let pasta = std::env::var_os("BWMS_PROVA_VISUAL").map(std::path::PathBuf::from);
+        for (idioma, nome, aba_de_favoritos) in [(Portugues, "pt-br", "Favoritos"), (Ingles, "en-us", "Favorites"), (ChinesSimplificado, "zh-cn", "收藏")] {
+            let mut t = Tela::nova(Entrada::default(), &mut p, 1);
+            montar_terminal(&mut t, &mut st, idioma);
+            let malha = t.terminar().malha;
+            assert_eq!(p.aba_ativa[0], 3);
+            assert_eq!(rotulos_das_abas(idioma, false)[2], aba_de_favoritos);
+            assert!(!malha.indices.is_empty());
+            assert_eq!(malha.usa_glifos_chineses, idioma == ChinesSimplificado);
+            if let Some(dir) = &pasta {
+                let tex = Textura { largura: ATLAS_L, altura: ATLAS_A, rgba: montar_atlas(), nitida: true };
+                let pontos: Vec<Ponto> = malha.vertices.iter().map(|v| Ponto { pos: v.pos, uv: v.uv, cor: v.cor }).collect();
+                let mut q = Quadro::novo(760, 660, FUNDO);
+                lista(&mut q, &pontos, &malha.indices, &tex, [0.0, 0.0, 760.0, 660.0]);
+                gravar_bmp(&dir.join(format!("aba-mods-{nome}.bmp")), &q).expect("prévia da aba Mods");
+            }
+        }
+        crate::mods_do_usuario::lista_dos_mods::publicar(crate::mods_do_usuario::lista_dos_mods::ListaDosMods::vazia());
+    }
+
+    #[test]
+    fn aba_mods_clica_para_salvar_e_restaurar_o_penteado() {
+        use crate::terminal::imediato::Alvo;
+        let jogo = std::env::temp_dir().join(format!("bwms-ui-penteado-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&jogo);
+        let troca = crate::mods_do_usuario::trocas_de_cabelo::opcao_de_teste(&jogo);
+        let caminho = jogo.join("Mods/Cabelo");
+        let mut editor = None;
+        let mut p = Persistente::default();
+        let mut quadro = |entrada: Entrada, editor: &mut Option<EditorDeCabelo>| {
+            let mut t = Tela::nova(entrada, &mut p, 1);
+            if t.abrir_janela("Mods") {
+                desenhar_troca_de_cabelo(&mut t, &caminho, &troca, editor, IdiomaDaInterface::Portugues);
+            }
+            t.terminar()
+        };
+        quadro(Entrada::default(), &mut editor);
+        let achar = |rotulo: &str| Entrada { procura: Some(Alvo::Rotulo(rotulo.into())), ..Default::default() };
+        let centro = |frame: crate::terminal::imediato::Frame| {
+            let r = frame.achados.iter().find(|item| item.visivel).expect("controle visível").ret;
+            [(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5]
+        };
+        editor.as_mut().unwrap().numero = "11".into();
+
+        let salvar = centro(quadro(achar("Salvar troca"), &mut editor));
+        quadro(Entrada { mouse: salvar, apertou: true, segurando: true, ..Default::default() }, &mut editor);
+        quadro(Entrada { mouse: salvar, soltou: true, ..Default::default() }, &mut editor);
+        assert_eq!(troca.agendamento().unwrap(), (Some(11), true));
+
+        editor = None;
+        quadro(Entrada::default(), &mut editor);
+        assert_eq!(editor.as_ref().unwrap().agendado, Some(11));
+        let restaurar = centro(quadro(achar("Voltar ao original"), &mut editor));
+        quadro(Entrada { mouse: restaurar, apertou: true, segurando: true, ..Default::default() }, &mut editor);
+        quadro(Entrada { mouse: restaurar, soltou: true, ..Default::default() }, &mut editor);
+        assert_eq!(troca.agendamento().unwrap(), (None, false));
+        std::fs::remove_dir_all(jogo).unwrap();
     }
 
     /// K-LOG com dados (linhas capturadas) ou vazio. A lista da aba Mods vem de cada caso (`Caso::lista`).
@@ -3363,26 +4744,20 @@ pub(crate) mod prova_visual {
     fn desenhar(c: &Caso) -> Quadro {
         abas_com_dados(c.com_dados);
         crate::mods_do_usuario::lista_dos_mods::publicar((c.lista)());
-        // A aba Mods escreve "plugins N" e as partes do selo com os contadores do processo; o teste do `register_mod` soma 7 neles. As
-        // imagens aprovadas são com 0 plugins.
-        crate::mods_do_usuario::trocar_contagem_dos_plugins([0; 4]);
         crate::vr::painel::headset_para_teste(c.headset);
         let n = crate::terminal::escala::deste_quadro([c.quadro[0] as f32, c.quadro[1] as f32]) as usize;
         terminal_proprio_cenario(c.quadro[0], c.quadro[1], c.tema, c.aba, &c.cenario, c.linhas, n, c.plugin)
     }
 
-    /// Devolve os estáticos ao estado de fora da prova: K-LOG vazio, os contadores dos plugins de antes do teste, sem headset, escala do
-    /// quadro de teste.
-    fn devolver_estaticos(plugins_de_fora: [usize; 4]) {
+    /// Repõe K-LOG, lista de mods, headset e escala após a prova.
+    fn devolver_estaticos() {
         abas_com_dados(false);
         crate::mods_do_usuario::lista_dos_mods::publicar(crate::mods_do_usuario::lista_dos_mods::ListaDosMods::vazia());
-        crate::mods_do_usuario::trocar_contagem_dos_plugins(plugins_de_fora);
         crate::vr::painel::headset_para_teste(false);
         crate::terminal::escala::deste_quadro([QUADRO[0] as f32, QUADRO[1] as f32]);
     }
 
-    /// Impressão (`rasterizador_de_prova::impressao`) de cada caso, na ordem de `casos()`: o desenho aprovado pelo dono
-    /// (estética mantida, 2026-10-05). Desenho novo entra com o sim dele, e a impressão nova entra aqui junto.
+    /// Impressão (`rasterizador_de_prova::impressao`) de cada caso, na ordem de `casos()`. Inclui a referência da aba Mods com diagnósticos sob demanda.
     const APROVADO: [(&str, u64); 58] = [
         ("dica-kitsch", 0x198160f7993055b6),
         ("janela-sem-foco", 0x43dbf851222e7bd2),
@@ -3397,7 +4772,7 @@ pub(crate) mod prova_visual {
         ("campo-selecao", 0xc9167d0b46cc918a),
         ("campo-rolado", 0xedb25a6657b7a79c),
         ("linhas-longas", 0xf10679245c215c82),
-        ("escala-2x-mods", 0x893dd7600520958e),
+        ("escala-2x-mods", 0xeec7cea2753e35ae),
         ("escala-2x-1920", 0xaacead9e56d9b584),
         // As 5 de plugin: o desenho é o aprovado; o título, a linha e a largura da janela, que segue o texto, são os de `PLUGIN`.
         ("plugin-e-terminal", 0x1fdc47dd331ffee5),
@@ -3408,7 +4783,7 @@ pub(crate) mod prova_visual {
         ("tema0-console", 0xb82782e6bdb035de),
         ("tema0-items", 0xc74e32a0d5dc8f35),
         ("tema0-favoritos", 0xb66b85d93b56f1ab),
-        ("tema0-mods", 0xca66ada83ccdec63),
+        ("tema0-mods", 0xa256fb268e527e77),
         ("tema0-klog", 0xeeef441f2cab4679),
         ("tema0-cpvr", 0xa15577a6ec0cf639),
         ("tema0-cpvr-headset", 0x98a5949e9e6303fa),
@@ -3416,7 +4791,7 @@ pub(crate) mod prova_visual {
         ("tema1-console", 0xbc68ae09b5862197),
         ("tema1-items", 0x8ab3ea2c54e4fa3a),
         ("tema1-favoritos", 0x9d9791f3b2854d31),
-        ("tema1-mods", 0x0220a9720c0fcac2),
+        ("tema1-mods", 0xa9187a7d0a58dfba),
         ("tema1-klog", 0x7f1d11dc4ed322da),
         ("tema1-cpvr", 0x7d1b1ceeac78a5a5),
         ("tema1-cpvr-headset", 0x4e88ec762dccaef8),
@@ -3424,7 +4799,7 @@ pub(crate) mod prova_visual {
         ("tema2-console", 0x4c7f485b32243255),
         ("tema2-items", 0xaa117f0aa11c85c9),
         ("tema2-favoritos", 0x96911a80b398b268),
-        ("tema2-mods", 0x046aea2d8bc8f235),
+        ("tema2-mods", 0x1a67ac1bb94a6365),
         ("tema2-klog", 0xf41e2904302a75bb),
         ("tema2-cpvr", 0x9773e30ee97c5f0c),
         ("tema2-cpvr-headset", 0x7d28048bb76124dc),
@@ -3432,19 +4807,18 @@ pub(crate) mod prova_visual {
         ("tema3-console", 0x3845f10425db3262),
         ("tema3-items", 0xebc02b0261ce0f64),
         ("tema3-favoritos", 0xe53fd0d30ebfc326),
-        ("tema3-mods", 0x528972324ce4d5d3),
+        ("tema3-mods", 0x3c6fdd5846066beb),
         ("tema3-klog", 0xffdb2075fd7cf9b1),
         ("tema3-cpvr", 0x652bfa4a02d56379),
         ("tema3-cpvr-headset", 0x95544ec541a86bd9),
         ("tema3-lut", 0xe97c45fc24b40f66),
-        // A lista da aba Mods (etapa 3), aprovada pelo dono em 2026-10-24 (imagens em `z031/relatorios/M-prova-visual/`). Estas 6 e
-        // as 5 `tema*-mods`/`escala-2x-mods` são com 0 plugins: `desenhar` zera os contadores dos plugins antes de cada caso.
-        ("mods-um", 0x3e1c52a11e3c8809),
-        ("mods-tres-cores", 0xcc7bfb5059e385c8),
-        ("mods-dois-caminhos", 0x63046f426cf8eef0),
-        ("mods-cem", 0x13d62eacfe344277),
-        ("mods-dez-mil", 0x47367e078fcc044a),
-        ("mods-nome-longo", 0x8f0e5d2a7220f74e),
+        // A lista é renderizada com 0 plugins para cada caso ter a mesma contagem ao rodar sozinho ou em paralelo.
+        ("mods-um", 0xf5c72779d8188bfd),
+        ("mods-tres-cores", 0xc05b218d10b105e2),
+        ("mods-dois-caminhos", 0xea8015ceb29820d4),
+        ("mods-cem", 0x7ff71b4fc66284f8),
+        ("mods-dez-mil", 0x5da7a3ccb26a01ec),
+        ("mods-nome-longo", 0xf8fd0b33521fcad1),
     ];
 
     /// Pasta das imagens de revisão (`BWMS_PROVA_VISUAL=<pasta>`); sem ela, a prova só mede.
@@ -3457,7 +4831,6 @@ pub(crate) mod prova_visual {
     #[test]
     fn terminal_igual_ao_aprovado() {
         let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
-        let plugins_de_fora = crate::mods_do_usuario::trocar_contagem_dos_plugins([0; 4]);
         let casos = casos();
         assert_eq!(casos.len(), APROVADO.len(), "um caso sem impressão aprovada, ou o contrário");
         let revisao = pasta_de_revisao();
@@ -3473,7 +4846,7 @@ pub(crate) mod prova_visual {
                 mudados.push(format!("{nome}: {agora:#018x} (aprovado {aprovada:#018x})"));
             }
         }
-        devolver_estaticos(plugins_de_fora);
+        devolver_estaticos();
         assert!(
             mudados.is_empty(),
             "o desenho do terminal mudou em {} caso(s). Grave as imagens com BWMS_PROVA_VISUAL=<pasta>, mostre ao dono e, com o sim dele, \
@@ -3523,7 +4896,6 @@ pub(crate) mod prova_visual {
             return;
         };
         let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
-        let plugins_de_fora = crate::mods_do_usuario::trocar_contagem_dos_plugins([0; 4]);
         let revisao = pasta_de_revisao();
         let janela = (crate::terminal::imediato::JANELA_INICIAL[2] * crate::terminal::imediato::JANELA_INICIAL[3]) as f64;
         let mut medidos = 0;
@@ -3550,7 +4922,7 @@ pub(crate) mod prova_visual {
             }
             medidos += 1;
         }
-        devolver_estaticos(plugins_de_fora);
+        devolver_estaticos();
         assert_eq!(medidos, 28, "a matriz tem 4 temas × 8 casos, sem a aba Mods");
         assert!(
             acima.is_empty(),
@@ -3560,14 +4932,12 @@ pub(crate) mod prova_visual {
         );
     }
 
-    /// A aba Mods com 0, 1, 100 e 10 mil mods e com nome longo: a janela não muda de lugar nem de tamanho, nada é desenhado fora da caixa que
-    /// a aba vazia ocupa, e o tamanho da malha não cresce com o número de mods acima do teto por caminho. Imprime vértices e tempo do quadro.
+    /// A janela e a malha da aba Mods continuam limitadas pela página, mesmo com 10 mil mods.
     #[test]
     fn aba_mods_aguenta_0_1_100_10mil_e_nome_longo() {
         use crate::mods_do_usuario::lista_dos_mods::{exemplos, publicar, ListaDosMods};
         use crate::terminal::imediato::{Entrada, Persistente, Tela, JANELA_INICIAL};
         let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
-        let plugins_de_fora = crate::mods_do_usuario::trocar_contagem_dos_plugins([0; 4]);
         let quadro = |lista: ListaDosMods| {
             publicar(lista);
             let mut st = estado_de_exemplo(0, &[]);
@@ -3578,7 +4948,7 @@ pub(crate) mod prova_visual {
             for _ in 0..3 {
                 let e = Entrada { mouse: [-100.0, -100.0], dt: 1.0 / 60.0, tamanho_da_tela: [QUADRO[0] as f32, QUADRO[1] as f32], ..Default::default() };
                 let mut t = Tela::nova(e, &mut p, 0);
-                montar_terminal(&mut t, &mut st);
+                montar_terminal(&mut t, &mut st, IdiomaDaInterface::Portugues);
                 malha = Some(t.terminar().malha);
             }
             let us = t0.elapsed().as_micros() / 3;
@@ -3603,8 +4973,8 @@ pub(crate) mod prova_visual {
             );
             vertices.push(n);
         }
-        devolver_estaticos(plugins_de_fora);
-        assert!(vertices[3] <= vertices[2] * 4, "10 mil mods montam no máximo o teto por caminho: {vertices:?}");
+        devolver_estaticos();
+        assert!(vertices[3] <= vertices[2] * 4, "10 mil mods montam só a página de cada caminho: {vertices:?}");
     }
 }
 
@@ -3810,6 +5180,175 @@ mod fiacao_tests {
         assert_eq!(v, "[terminal-onde] \"Reiniciar\" na aba Mods: nenhum item com esse rótulo | TERMINAL-ONDE NADA");
         BADGE_ENABLED.store(selo_antes, Ordering::Relaxed);
     }
+
+    #[test]
+    fn aba_mods_mostra_framework_ignorado_no_filtro_e_abre_o_motivo() {
+        use crate::mods_do_usuario::lista_dos_mods::{montar, publicar, ListaDosMods};
+        use crate::mods_do_usuario::{mod_io::ModsDoModIo, pasta_mods::EstadosDosMods, ModStatus};
+        use bwms_primitives::instalacao::classify::FrameworksIsolados;
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let jogo = std::env::temp_dir().join(format!("bwms-aba-frameworks-{}", std::process::id()));
+        let rel = "r6/scripts/Codeware.Global.reds";
+        let dll = "red4ext/plugins/ArchiveXL.dll";
+        let oficial = "red4ext/plugins/Codeware/Scripts/Codeware.Global.reds";
+        let copia = "Mods/Compatibilidade/ScriptRenomeado.reds";
+        let segunda_copia = "Mods/Compatibilidade/OutraCopia.reds";
+        std::fs::create_dir_all(jogo.join("r6/scripts")).unwrap();
+        std::fs::write(jogo.join(rel), "module Codeware").unwrap();
+        std::fs::create_dir_all(jogo.join("red4ext/plugins")).unwrap();
+        std::fs::write(jogo.join(dll), "MZ").unwrap();
+        std::fs::create_dir_all(jogo.join("red4ext/plugins/Codeware/Scripts")).unwrap();
+        std::fs::write(jogo.join(oficial), "module Codeware").unwrap();
+        std::fs::create_dir_all(jogo.join("Mods/Compatibilidade")).unwrap();
+        std::fs::copy(jogo.join(oficial), jogo.join(copia)).unwrap();
+        std::fs::copy(jogo.join(oficial), jogo.join(segunda_copia)).unwrap();
+
+        let frameworks = FrameworksIsolados::detectar(&jogo);
+        let mut estados = EstadosDosMods::default();
+        crate::scripts::compilacao_no_lancamento::marcar_frameworks_ignorados(&jogo, &frameworks, &mut estados);
+        let lista = montar(Some(&jogo.join("Mods")), &estados, &ModsDoModIo::vazio(), &[], &[]);
+        assert_eq!(lista.nomes, ["Compatibilidade", rel, dll]);
+        assert_eq!(lista.luzes, [ModStatus::Warning; 3]);
+        assert_eq!(lista.indices_mais_novos(true).len(), 3);
+        assert!(lista.motivos[0].contains(copia) && lista.motivos[0].contains(segunda_copia));
+        let motivos_da_pasta: Vec<_> = lista.motivos[0].lines()
+            .map(|motivo| lista.motivo_no_idioma(motivo, IdiomaDaInterface::Portugues).to_string())
+            .collect();
+        let motivo = lista.motivos[1].clone();
+        let localizado = |idioma| lista.motivo_no_idioma(&motivo, idioma);
+        let pt = localizado(IdiomaDaInterface::Portugues).to_string();
+        assert!(pt.contains("Cópia ignorada"));
+        assert!(localizado(IdiomaDaInterface::Ingles).contains("conflicts with the BWMS bridges"));
+        assert!(localizado(IdiomaDaInterface::ChinesSimplificado).contains("已跳过"));
+        let motivo_dll = lista.motivo_no_idioma(&lista.motivos[2], IdiomaDaInterface::Portugues).to_string();
+        publicar(lista);
+
+        let mut ui = prova_visual::estado_de_exemplo(1, &[]);
+        let mut p = Persistente::default();
+        p.aba_ativa[0] = 3;
+        let mut anterior = EntradaDoQuadroAnterior::default();
+        let mut q = 0;
+        let onde = |rotulo: &str| PedidoDeDev::Onde { rotulo: rotulo.to_string(), passo: PassoDoOnde::Espera };
+        let mut atender = |pedido| atender(pedido, &mut ui, &mut p, &mut anterior, &mut q);
+        let filtro = centro_do_veredito(&atender(onde("Só com problemas")));
+        atender(PedidoDeDev::Clique { ponto: filtro, passo: PassoDoClique::Leva });
+        assert!(atender(onde("Compatibilidade")).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        assert!(atender(onde(rel)).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        assert!(atender(onde(dll)).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        assert!(motivos_da_pasta.iter().all(|motivo| atender(onde(motivo)).ends_with("TERMINAL-ONDE NADA")));
+        let seta_pasta = centro_do_veredito(&atender(onde(">##detalhe-mod-0")));
+        atender(PedidoDeDev::Clique { ponto: seta_pasta, passo: PassoDoClique::Leva });
+        assert!(motivos_da_pasta.iter().all(|motivo| atender(onde(motivo)).ends_with(">>> TERMINAL-ONDE OK <<<")));
+        assert!(atender(onde(&pt)).ends_with("TERMINAL-ONDE NADA"));
+        let seta = centro_do_veredito(&atender(onde(">##detalhe-mod-1")));
+        atender(PedidoDeDev::Clique { ponto: seta, passo: PassoDoClique::Leva });
+        assert!(atender(onde(&pt)).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        assert!(atender(onde(&motivo_dll)).ends_with("TERMINAL-ONDE NADA"));
+        let seta_dll = centro_do_veredito(&atender(onde(">##detalhe-mod-2")));
+        atender(PedidoDeDev::Clique { ponto: seta_dll, passo: PassoDoClique::Leva });
+        assert!(atender(onde(&motivo_dll)).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        publicar(ListaDosMods::vazia());
+        std::fs::remove_dir_all(&jogo).unwrap();
+    }
+
+    #[test]
+    fn aba_mods_expande_motivo_e_filtra_a_lista() {
+        use crate::mods_do_usuario::lista_dos_mods::{exemplos, publicar, ListaDosMods};
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let lista = exemplos::tres_cores();
+        let motivo = lista.motivos[1].clone();
+        publicar(lista);
+        let mut ui = prova_visual::estado_de_exemplo(1, &[]);
+        let mut p = Persistente::default();
+        p.aba_ativa[0] = 3;
+        let mut anterior = EntradaDoQuadroAnterior::default();
+        let mut q = 0;
+        let onde = |r: &str| PedidoDeDev::Onde { rotulo: r.to_string(), passo: PassoDoOnde::Espera };
+        let clique = |ponto| PedidoDeDev::Clique { ponto, passo: PassoDoClique::Leva };
+        let mut atender = |pedido| atender(pedido, &mut ui, &mut p, &mut anterior, &mut q);
+
+        assert!(atender(onde(&motivo)).ends_with("TERMINAL-ONDE NADA"));
+        for (seta, veredito) in [(">##detalhe-mod-1", ">>> TERMINAL-ONDE OK <<<"), ("v##detalhe-mod-1", "TERMINAL-ONDE NADA")] {
+            let centro = centro_do_veredito(&atender(onde(seta)));
+            atender(clique(centro));
+            assert!(atender(onde(&motivo)).ends_with(veredito));
+        }
+        let filtro = centro_do_veredito(&atender(onde("Só com problemas")));
+        atender(clique(filtro));
+        assert!(atender(onde("Guarda-Roupa")).ends_with("TERMINAL-ONDE NADA"));
+        assert!(atender(onde("JB")).ends_with(">>> TERMINAL-ONDE OK <<<"));
+
+        publicar(exemplos::muitos(100));
+        atender(clique(filtro));
+        let proxima = centro_do_veredito(&atender(onde(">##mods-pasta-proxima")));
+        atender(clique(proxima));
+        assert!(atender(onde("2/3")).ends_with(">>> TERMINAL-ONDE OK <<<"));
+        for rotulo in ["Mais novos", "Só com problemas"] {
+            p.rolagem[0] = 200.0;
+            let controle = centro_do_veredito(&self::atender(onde(rotulo), &mut ui, &mut p, &mut anterior, &mut q));
+            assert_eq!(p.rolagem[0], 200.0, "essa lista pode rolar antes do clique");
+            self::atender(clique(controle), &mut ui, &mut p, &mut anterior, &mut q);
+            assert_eq!(p.rolagem[0], 0.0, "{rotulo} deve mostrar o início da lista");
+            assert_eq!(ui.lista_de_mods.paginas, [0; 4]);
+            if rotulo == "Mais novos" {
+                assert!(self::atender(onde("1/3"), &mut ui, &mut p, &mut anterior, &mut q).ends_with(">>> TERMINAL-ONDE OK <<<"));
+            }
+        }
+
+        publicar(ListaDosMods::vazia());
+    }
+
+    #[test]
+    fn aba_mods_nao_abre_outra_linha_quando_a_ordem_muda_durante_o_clique() {
+        use crate::mods_do_usuario::lista_dos_mods::{montar, publicar, ListaDosMods};
+        use crate::mods_do_usuario::{mod_io::ModsDoModIo, pasta_mods::{CorDoMod, EstadosDosMods}};
+        use std::path::Path;
+
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        let raiz = Path::new("/prova/Mods");
+        let primeiro = raiz.join("Primeiro");
+        let segundo = raiz.join("Segundo");
+        let lista = |cor_primeiro, cor_segundo| {
+            let mut estados = EstadosDosMods::default();
+            estados.marcar(&primeiro, cor_primeiro, "Falha no primeiro");
+            estados.marcar(&segundo, cor_segundo, "Falha no segundo");
+            montar(Some(raiz), &estados, &ModsDoModIo::vazio(), &[], &[])
+        };
+        let antes = lista(CorDoMod::Vermelho, CorDoMod::Amarelo);
+        let depois = lista(CorDoMod::Amarelo, CorDoMod::Vermelho);
+        assert_eq!(antes.pastas[antes.grupos[0].indices[0]], primeiro);
+        assert_eq!(depois.pastas[depois.grupos[0].indices[0]], segundo);
+        let rotulo = antes.setas[antes.grupos[0].indices[0]][0].clone();
+        publicar(antes);
+
+        let mut ui = prova_visual::estado_de_exemplo(1, &[]);
+        let mut p = Persistente::default();
+        p.aba_ativa[0] = 3;
+        let pedido = PedidoDeDev::Onde { rotulo, passo: PassoDoOnde::Espera };
+        let mut anterior = EntradaDoQuadroAnterior::default();
+        let mut quadro = 0;
+        let encontrado = atender(pedido, &mut ui, &mut p, &mut anterior, &mut quadro);
+        let mouse = centro_do_veredito(&encontrado);
+        let aperto = Entrada { mouse, apertou: true, segurando: true, ..Default::default() };
+        let soltura = Entrada { mouse, soltou: true, ..Default::default() };
+        montar_quadro(&mut ui, &mut p, aperto.clone(), &mut AreaFalsa(None));
+        publicar(depois);
+        montar_quadro(&mut ui, &mut p, soltura.clone(), &mut AreaFalsa(None));
+        assert_eq!(ui.lista_de_mods.aberto, None, "a soltura foi entregue a outro mod");
+
+        montar_quadro(&mut ui, &mut p, aperto.clone(), &mut AreaFalsa(None));
+        montar_quadro(&mut ui, &mut p, soltura.clone(), &mut AreaFalsa(None));
+        assert_eq!(ui.lista_de_mods.aberto.as_ref(), Some(&segundo));
+
+        montar_quadro(&mut ui, &mut p, aperto, &mut AreaFalsa(None));
+        let mut atualizada = lista(CorDoMod::Amarelo, CorDoMod::Vermelho);
+        let linha = atualizada.grupos[0].indices[0];
+        atualizada.motivos[linha] = "Motivo atualizado".into();
+        publicar(atualizada);
+        montar_quadro(&mut ui, &mut p, soltura, &mut AreaFalsa(None));
+        assert_eq!(ui.lista_de_mods.aberto, None, "a atualização não deve cancelar o clique na mesma linha");
+        publicar(ListaDosMods::vazia());
+    }
 }
 
 #[cfg(test)]
@@ -3864,6 +5403,62 @@ mod prova_metal {
     /// `MTLPixelFormatBGRA8Unorm`.
     const BGRA8: u64 = 80;
 
+    #[test]
+    #[ignore = "consulta as classes reais do Metal neste Mac"]
+    fn classes_dos_command_buffers_reais() {
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice();
+            assert!(!dev.is_null());
+            let fila = Retido(msg0(dev, sel!("newCommandQueue")));
+            let descriptor = Retido(msg0(classe!("MTLCommandBufferDescriptor"), sel!("new")));
+            assert!(!fila.0.is_null() && !descriptor.0.is_null());
+            let padrao = msg0(fila.0, sel!("commandBuffer"));
+            let sem_retencao = msg0(fila.0, sel!("commandBufferWithUnretainedReferences"));
+            let descrito = msg!(fila.0, "commandBufferWithDescriptor:", Id = descriptor.0 => Id);
+            msg!(descriptor.0, "setRetainedReferences:", bool = false);
+            let descrito_sem_retencao = msg!(fila.0, "commandBufferWithDescriptor:", Id = descriptor.0 => Id);
+            for (modo, cb) in [("padrão", padrao), ("sem retenção", sem_retencao), ("descritor", descrito), ("descritor sem retenção", descrito_sem_retencao)] {
+                assert!(!cb.is_null(), "{modo}");
+                let classe = object_getClass(cb);
+                let nome = CStr::from_ptr(class_getName(classe)).to_string_lossy();
+                let metodo = class_getInstanceMethod(classe, sel!("presentDrawable:"));
+                assert!(!metodo.is_null(), "{nome}");
+                println!("{modo}: classe {nome}, método presentDrawable: {metodo:p}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "troca as implementações Metal no processo de teste; rodar sozinho"]
+    fn instala_as_tres_apresentacoes_no_command_buffer_metal() {
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice();
+            assert!(!dev.is_null());
+            let fila = Retido(msg0(dev, sel!("newCommandQueue")));
+            let cb = msg0(fila.0, sel!("commandBuffer"));
+            assert!(!cb.is_null());
+            let classe = object_getClass(cb);
+            let variantes = [
+                (sel!("presentDrawable:"), &ORIG_PRESENT, my_present as Imp),
+                (sel!("presentDrawable:atTime:"), &ORIG_PRESENT_AT_TIME, my_present_at_time as Imp),
+                (sel!("presentDrawable:afterMinimumDuration:"), &ORIG_PRESENT_AFTER_DURATION, my_present_after_duration as Imp),
+            ];
+            let metodos = variantes.map(|(sel, _, _)| {
+                let m = class_getInstanceMethod(classe, sel);
+                assert!(!m.is_null());
+                m
+            });
+            let antes = metodos.map(|m| method_getImplementation(m));
+            instalar_apresentacoes(classe, "command buffer de teste");
+            for ((metodo, esperado), (_, original, hook)) in metodos.into_iter().zip(antes).zip(variantes) {
+                assert_eq!(original.load(Ordering::Acquire).cast_const(), esperado);
+                assert_eq!(method_getImplementation(metodo), hook);
+                method_setImplementation(metodo, esperado);
+                original.store(std::ptr::null_mut(), Ordering::Release);
+            }
+        }
+    }
+
     #[repr(C)]
     struct Regiao {
         origem: [u64; 3],
@@ -3875,10 +5470,10 @@ mod prova_metal {
         f(r, s, v)
     }
 
-    /// Textura `LARGURA`×`ALTURA` BGRA8 compartilhada, com um gradiente no lugar do quadro do jogo.
-    unsafe fn textura_com_gradiente(dev: Id) -> Id {
+    /// Textura compartilhada com um gradiente no lugar do quadro do jogo.
+    unsafe fn textura_com_gradiente(dev: Id, formato: u64) -> Id {
         let desc = msg0(class("MTLTextureDescriptor") as Id, sel!("new"));
-        mandar_u64(desc, sel!("setPixelFormat:"), BGRA8);
+        mandar_u64(desc, sel!("setPixelFormat:"), formato);
         mandar_u64(desc, sel!("setWidth:"), LARGURA);
         mandar_u64(desc, sel!("setHeight:"), ALTURA);
         mandar_u64(desc, sel!("setStorageMode:"), 0);
@@ -3923,18 +5518,102 @@ mod prova_metal {
 
     /// Um caso: textura nova com o gradiente, `desenhar(cb, drawable)`, commit, espera e leitura.
     unsafe fn caso(dev: Id, fila: Id, desenhar: impl FnOnce(Id, Id)) -> Quadro {
-        let tex = textura_com_gradiente(dev);
+        caso_com_formato(dev, fila, BGRA8, desenhar)
+    }
+
+    unsafe fn caso_com_formato(dev: Id, fila: Id, formato: u64, desenhar: impl FnOnce(Id, Id)) -> Quadro {
+        caso_no_cb(dev, msg0(fila, sel!("commandBuffer")), formato, desenhar)
+    }
+
+    unsafe fn caso_no_cb(dev: Id, cb: Id, formato: u64, desenhar: impl FnOnce(Id, Id)) -> Quadro {
+        let tex = textura_com_gradiente(dev, formato);
+        assert!(!tex.is_null(), "sem textura no formato {formato}");
         let drawable = msg0(class("MTLRenderPassColorAttachmentDescriptor") as Id, sel!("new"));
         msg1(drawable, sel!("setTexture:"), tex);
-        let cb = msg0(fila, sel!("commandBuffer"));
         desenhar(cb, drawable);
         msg0(cb, sel!("commit"));
         msg0(cb, sel!("waitUntilCompleted"));
         assert_eq!(msg_usize(cb, sel!("status")), 4, "o command buffer não completou");
-        let q = ler(tex, LARGURA, ALTURA, true);
+        let q = ler(tex, LARGURA, ALTURA, formato == BGRA8);
         msg0(drawable, sel!("release"));
         msg0(tex, sel!("release"));
         q
+    }
+
+    #[test]
+    #[ignore = "usa a GPU do Mac"]
+    fn metal_sem_retencao_desenha_todos_os_passes_do_overlay() {
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice();
+            assert!(!dev.is_null(), "sem GPU");
+            let fila = Retido(msg0(dev, sel!("newCommandQueue")));
+            let lote = || {
+                let cb = msg0(fila.0, sel!("commandBufferWithUnretainedReferences"));
+                assert!(!cb.is_null() && !msg!(cb, "retainedReferences" => bool));
+                cb
+            };
+            let base = caso_no_cb(dev, lote(), BGRA8, |_, _| {});
+            let selo = caso_no_cb(dev, lote(), BGRA8, |cb, d| crate::inicio::splash::desenhar_selo(cb, d));
+            let splash = caso_no_cb(dev, lote(), BGRA8, |cb, d| crate::inicio::splash::desenhar(cb, d, IdiomaDaInterface::Portugues));
+            let preset = LUT_PRESET.swap(3, Ordering::Relaxed);
+            let filtro = caso_no_cb(dev, lote(), BGRA8, |cb, d| aplicar_filtro_de_cor(cb, d));
+            LUT_PRESET.store(preset, Ordering::Relaxed);
+            let aberto = is_shown();
+            set_shown(true);
+            let selo_na_falha = caso_no_cb(dev, lote(), BGRA8, |cb, d| {
+                desenhar_terminal_ou_selo(cb, d, true, |cb, _| desenhar_terminal(cb, std::ptr::null_mut()));
+            });
+            let descritor = Retido(msg0(classe!("MTLCommandBufferDescriptor"), sel!("new")));
+            assert!(!descritor.0.is_null());
+            msg!(descritor.0, "setRetainedReferences:", bool = false);
+            let cb_do_jogo = msg!(fila.0, "commandBufferWithDescriptor:", Id = descritor.0 => Id);
+            assert!(!cb_do_jogo.is_null() && !msg!(cb_do_jogo, "retainedReferences" => bool));
+            let terminal = caso_no_cb(dev, cb_do_jogo, BGRA8, |cb, d| {
+                desenhar_terminal_ou_selo(cb, d, true, |cb, d| {
+                    let codificado = desenhar_terminal(cb, d);
+                    assert!(codificado);
+                    codificado
+                });
+            });
+            set_shown(aberto);
+            assert_eq!(impressao(&selo_na_falha), impressao(&selo), "o selo sumiu quando o terminal não desenhou");
+            // Esta linha do selo fica no canto, fora da janela do terminal.
+            let ponto_do_selo = (17 * LARGURA + LARGURA - 18) as usize;
+            assert_ne!(selo.px[ponto_do_selo], base.px[ponto_do_selo]);
+            assert_eq!(terminal.px[ponto_do_selo], base.px[ponto_do_selo], "o selo apareceu junto com o terminal");
+            for (nome, quadro) in [("selo", selo), ("splash", splash), ("filtro", filtro), ("terminal", terminal)] {
+                assert_ne!(impressao(&quadro), impressao(&base), "{nome} não desenhou");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "usa a GPU do Mac"]
+    fn formato_metal_muda_sem_perder_o_estado_do_console() {
+        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let dev = MTLCreateSystemDefaultDevice();
+            assert!(!dev.is_null(), "sem GPU");
+            let fila = Retido(msg0(dev, sel!("newCommandQueue")));
+            {
+                let mut guard = RENDERER.lock().unwrap();
+                renderer_para(&mut guard, dev, BGRA8).unwrap().ui.cmd_buf = "money 100".into();
+            }
+            for formato in [BGRA8, MTL_PIXEL_FORMAT_RGBA8_UNORM, BGRA8] {
+                let base = caso_com_formato(dev, fila.0, formato, |_, _| {});
+                let selo = caso_com_formato(dev, fila.0, formato, |cb, d| crate::inicio::splash::desenhar_selo(cb, d));
+                assert_ne!(impressao(&selo), impressao(&base), "selo invisível, formato {formato}");
+                LUT_PRESET.store(3, Ordering::Relaxed);
+                let filtro = caso_com_formato(dev, fila.0, formato, |cb, d| aplicar_filtro_de_cor(cb, d));
+                LUT_PRESET.store(0, Ordering::Relaxed);
+                assert_ne!(impressao(&filtro), impressao(&base), "filtro invisível, formato {formato}");
+                let guard = RENDERER.lock().unwrap();
+                let rd = &guard.as_ref().unwrap().0;
+                assert_eq!(rd.metal.alvo, (dev, formato));
+                assert_eq!(rd.ui.cmd_buf, "money 100");
+            }
+        }
     }
 
     #[test]
@@ -3959,9 +5638,16 @@ mod prova_metal {
             std::fs::write(base.join("red4ext/bwms-splash.png"), super::teste::png(al, aa, 4, &arte)).expect("gravar a arte");
             std::env::set_current_dir(&base).expect("diretório corrente");
             let mut casos: Vec<(String, Quadro)> = Vec::new();
-            for nome in ["splash", "splash-reuso"] {
-                casos.push((nome.into(), caso(dev, fila, |cb, d| crate::inicio::splash::desenhar(cb, d))));
+            for (nome, idioma) in [
+                ("splash", IdiomaDaInterface::Portugues),
+                ("splash-reuso", IdiomaDaInterface::Portugues),
+                ("splash-en-us", IdiomaDaInterface::Ingles),
+                ("splash-zh-cn", IdiomaDaInterface::ChinesSimplificado),
+            ] {
+                casos.push((nome.into(), caso(dev, fila, |cb, d| crate::inicio::splash::desenhar(cb, d, idioma))));
             }
+            let idiomas = [0, 2, 3].map(|i| impressao(&casos[i].1));
+            assert!(idiomas[0] != idiomas[1] && idiomas[1] != idiomas[2] && idiomas[0] != idiomas[2], "cada idioma precisa desenhar sua legenda");
             casos.push(("arte".into(), arte_lida(dev)));
             for nome in ["selo", "selo-reuso"] {
                 casos.push((nome.into(), caso(dev, fila, |cb, d| crate::inicio::splash::desenhar_selo(cb, d))));
@@ -4004,7 +5690,7 @@ mod prova_metal {
                     linhas.extend(sonda_de_pixels::comecar_quadro(cb, d));
                     aplicar_filtro_de_cor(cb, d);
                     match desenho {
-                        "splash" => crate::inicio::splash::desenhar(cb, d),
+                        "splash" => crate::inicio::splash::desenhar(cb, d, IdiomaDaInterface::Portugues),
                         "selo" => crate::inicio::splash::desenhar_selo(cb, d),
                         _ => {}
                     }

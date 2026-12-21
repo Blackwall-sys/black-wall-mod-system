@@ -7,7 +7,7 @@ use crate::PASTA_DO_RUNTIME;
 use crate::instalacao::theme::gravar_atomico;
 use crate::instalacao::tabelas_de_runtime::PlanoDeRedirecionamento;
 use crate::instalacao::xl::XlFile;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// O que o aviso de um `.xl` da `Mods/` manda fazer depois de corrigi-lo.
@@ -240,7 +240,7 @@ fn gravar_tabelas_dos_xl(
         .chain(escopos_em_ciclo.iter().map(|e| format!("resource.scope {e}: passa por um ciclo e fica só com os alvos fora dele")))
         .collect();
     // `resource.patch` vale entre mods: o emissor vê todos os `.xl` e já grava a tabela resolvida (alvo que é patch fora, par único, props do
-    // último `.xl` do patch); o runtime só lê.
+    // último `.xl` que declara o mesmo par); o runtime só lê.
     let resource_patch_lines = tabela(write_tabela_de_todos_os_xl(
         game,
         &tabelas::RESOURCE_PATCH,
@@ -323,15 +323,24 @@ pub fn arquivos_da_pasta_mods(raiz: &Path) -> Vec<PathBuf> {
 pub struct PastaMods {
     /// `<jogo>/Mods`.
     pub raiz: PathBuf,
-    /// `arquivos_da_pasta_mods(raiz)`.
+    /// Arquivos entregues ao BWMS, com as cópias de frameworks excluídas.
     pub arquivos: Vec<PathBuf>,
+    /// Cada caminho descartado identifica uma pasta de bundle ou um script duplicado.
+    pub frameworks_windows: BTreeMap<PathBuf, &'static str>,
+    /// Mesma decisão para o espelho de JSON e a tabela de textos do boot.
+    pub textos_pelo_bwms_251: bool,
 }
 
 /// A `Mods/` de `game` com os arquivos dela; sem a pasta, nenhum arquivo.
 pub fn ler_pasta_mods(game: &Path) -> PastaMods {
-    let raiz = game.join(PASTA_MODS);
-    let arquivos = arquivos_da_pasta_mods(&raiz);
-    PastaMods { raiz, arquivos }
+    ler_mods_da_raiz(&game.join(PASTA_MODS))
+}
+
+pub fn ler_mods_da_raiz(raiz: &Path) -> PastaMods {
+    let mut arquivos = arquivos_da_pasta_mods(raiz);
+    let frameworks_windows = super::classify::frameworks_windows(raiz, false, arquivos.iter().map(PathBuf::as_path));
+    arquivos.retain(|arquivo| !frameworks_windows.keys().any(|pasta| arquivo.starts_with(pasta)));
+    PastaMods { raiz: raiz.to_path_buf(), arquivos, frameworks_windows, textos_pelo_bwms_251: false }
 }
 
 /// Os `.xl` da `Mods/` com o id deles, na ordem em que entram nas tabelas: de trás para frente, porque nelas vence o `.xl` que vem depois, e
@@ -349,7 +358,7 @@ fn xl_da_pasta_mods(pasta: &PastaMods) -> Vec<(String, PathBuf)> {
 /// de cada `.xl`, com o caminho dele no jogo; o que o runtime ainda não aplica vem à parte, em `TabelasDosXl::sem_efeito_no_bwms`.
 pub fn gravar_tabelas_de_runtime(game: &Path, pasta: &PastaMods) -> std::io::Result<(TabelasDosXl, Vec<String>)> {
     let xl_paths = xl_da_pasta_mods(pasta);
-    let no_jogo = plano_do_boot(game, pasta);
+    let no_jogo = montar_plano_do_boot(game, pasta, true);
     let no_jogo_entregue = crate::instalacao::xl_no_jogo::no_disco(game, &no_jogo);
     // A config que leva só `factories` não tira o `.xl` da tabela de localização.
     let localizacao_no_jogo: BTreeSet<String> = if no_jogo_entregue {
@@ -373,7 +382,11 @@ pub fn gravar_tabelas_de_runtime(game: &Path, pasta: &PastaMods) -> std::io::Res
 /// quando a `Mods/` tem textos e o jogo tem `archive/Mac/`: sem isso o plano não depende deles. O runtime põe os `.json` dele em
 /// `archive/Mac/mod` antes de regravar as tabelas (`gravar_tabelas_de_runtime`), que recalculam o mesmo plano e conferem o disco.
 pub fn plano_do_boot(game: &Path, pasta: &PastaMods) -> crate::instalacao::xl_no_jogo::PlanoDoJogo {
-    use crate::instalacao::xl_no_jogo::{concorrentes, onscreens_do_bwms, planejar, Concorrentes};
+    montar_plano_do_boot(game, pasta, false)
+}
+
+fn montar_plano_do_boot(game: &Path, pasta: &PastaMods, diagnosticar_tags: bool) -> crate::instalacao::xl_no_jogo::PlanoDoJogo {
+    use crate::instalacao::xl_no_jogo::{concorrentes, onscreens_do_bwms, planejar, tags_em_outras_pastas, Concorrentes, Motivo};
     let ler = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| crate::instalacao::xl::parse_xl(&t).ok());
     let mods: Vec<(PathBuf, XlFile)> = xl_com_id(&pasta.raiz, &pasta.arquivos).into_iter().filter_map(|(_, p)| ler(&p).map(|xl| (p, xl))).collect();
     let pasta_do_jogo = game.join("archive/Mac").is_dir();
@@ -383,7 +396,15 @@ pub fn plano_do_boot(game: &Path, pasta: &PastaMods) -> crate::instalacao::xl_no
         Concorrentes { modio: Ok(Vec::new()), outras_pastas: Vec::new() }
     };
     let mods_ref: Vec<(PathBuf, &XlFile)> = mods.iter().map(|(p, xl)| (p.clone(), xl)).collect();
-    planejar(&mods_ref, &fora, pasta_do_jogo)
+    let mut plano = planejar(&mods_ref, &fora, pasta_do_jogo);
+    if pasta.textos_pelo_bwms_251 && plano.configs.iter().any(|c| !c.onscreens.is_empty()) {
+        plano.configs = plano.sem_textos();
+        plano.motivo = Some(Motivo::Steam251);
+    }
+    if diagnosticar_tags && !plano.tags_de_roupa.is_empty() {
+        plano.tags_em_outras_pastas = tags_em_outras_pastas(game, home().as_deref(), &mods_ref, &plano);
+    }
+    plano
 }
 
 /// A home do usuário, onde mora o `EnabledMods.json` do jogo (`xl_no_jogo::ENABLED_MODS`). Nos testes, nenhuma: o plano não pode depender
@@ -538,7 +559,7 @@ mod tests {
         xl(
             &g,
             "ModA/alfa.xl",
-            "resource:\n  link:\n    base\\fake\\a.mesh: base\\real\\a.mesh\n  copy:\n    base\\orig.mesh: mod\\copia.mesh\n  scope:\n    mod\\grupo.ent:\n      - base\\x.ent\n      - base\\y.ent\n  fix:\n    my.mesh:\n      names:\n        old_mat: new_mat\nfactories:\n  - moda\\f.csv\njournal:\n  - moda\\q.journal\nlocalization:\n  onscreens:\n    en-us: moda\\\\loc\\\\en-us.json\ncustomizations:\n  female: moda\\f.inkcharcustomization\n",
+            "resource:\n  link:\n    base\\fake\\a.mesh: base\\real\\a.mesh\n  copy:\n    base\\orig.mesh: mod\\copia.mesh\n  scope:\n    mod\\grupo.ent:\n      - base\\x.ent\n      - base\\y.ent\n  fix:\n    my.mesh:\n      names:\n        old_mat: new_mat\nfactories:\n  - moda\\f.csv\njournal:\n  - moda\\q.journal\nlocalization:\n  onscreens:\n    en-us: moda\\\\loc\\\\en-us.json\ncustomizations:\n  female: moda\\f.inkcharcustomization\nplayer:\n  bodyTypes: [ CorpoA ]\n",
         );
         xl(
             &g,
@@ -555,7 +576,7 @@ mod tests {
         assert!(avisos[0].starts_with("Mods/ModC/quebrado.xl: .xl ilegível ("), "{}", avisos[0]);
         assert!(avisos[0].ends_with("; confira se é texto UTF-8 com permissão de leitura e abra o jogo de novo"), "{}", avisos[0]);
         let obtido = tabelas(&g);
-        let esperado = "== bwms-customizations.txt ==\n# bwms-customizations (gerado de .xl). Formato: <male|female> | <caminho do recurso>\nfemale | moda\\f.inkcharcustomization\n\
+        let esperado = "== bwms-customizations.txt ==\n# bwms-customizations (gerado de .xl). Formato: <male|female> | <caminho do recurso>; bodyType | <nome>\nfemale | moda\\f.inkcharcustomization\nbodyType | CorpoA\n\
 == bwms-journal.txt ==\n# bwms-journal (gerado de .xl). Formato: <mod> | <caminho do .journal>\nMods/ModA/alfa | moda\\q.journal\n\
 == bwms-localizacao.txt ==\n# bwms-localizacao (gerado de .xl). Formato: <mod> | <tipo> | <idioma> | <caminho do recurso>\nMods/ModA/alfa | onscreens | en-us | moda\\\\loc\\\\en-us.json\n\
 == bwms-questphase.txt ==\n# bwms-questphase (gerado de .xl). Formato: <mod> | <fase pai> | <fase do mod> | <nó de entrada> | <socket de entrada> | <nó de saída> | <socket de saída> | <intercept>\nMods/ModB/beta.archive | base\\quest\\pai.questphase | modb\\fase.questphase |  | - |  | - | 0\n\
@@ -586,7 +607,9 @@ mod tests {
         assert_eq!(lidas(&t(tabelas::RESOURCE_PATCH), tabelas::ResourcePatch::ler), (r.resource_patch_lines, vec![]));
         assert_eq!(lidas(&t(tabelas::RESFIXES), tabelas::Resfix::ler), (r.resfix_lines, vec![]));
         assert_eq!(lidas(&t(tabelas::RESSCOPES), tabelas::Resscope::ler), (r.resscope_lines, vec![]));
-        assert_eq!(lidas(&t(tabelas::CUSTOMIZATIONS), tabelas::Customizacao::ler), (r.customization_lines, vec![]));
+        assert_eq!(lidas(&t(tabelas::CUSTOMIZATIONS), |colunas| {
+            tabelas::Customizacao::ler(colunas).map(|c| c.caminho).or_else(|| tabelas::TipoDeCorpo::ler(colunas).map(|c| c.nome))
+        }), (r.customization_lines, vec![]));
         let _ = std::fs::remove_dir_all(&g);
     }
 
@@ -954,6 +977,29 @@ mod tests {
         }
         let sobra: Vec<_> = std::fs::read_dir(&red4).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
         assert!(sobra.is_empty(), "{sobra:?}");
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn steam_251_preserva_factories_e_carrega_textos_pelo_bwms() {
+        let g = jogo("steam-251-textos");
+        std::fs::create_dir_all(g.join("archive/Mac/content")).unwrap();
+        xl(&g, "V/v.xl", "localization:\n  onscreens:\n    en-us: v\\en.json\n    pt-br: v\\pt.json\n");
+        xl(&g, "E/e.xl", "factories: e\\f.csv\nlocalization:\n  onscreens:\n    en-us: e\\en.json\n");
+        let mut pasta = ler_pasta_mods(&g);
+        assert_eq!(plano_do_boot(&g, &pasta).configs.len(), 2);
+        pasta.textos_pelo_bwms_251 = true;
+        let plano = plano_do_boot(&g, &pasta);
+        assert_eq!(plano.motivo, Some(crate::instalacao::xl_no_jogo::Motivo::Steam251));
+        assert_eq!(plano.configs.len(), 1);
+        let c = &plano.configs[0];
+        assert_eq!(c.factories, ["e\\f.csv"]);
+        assert!(!c.conteudo.contains("localization"));
+        escrever_texto(&g.join(&c.destino), &c.conteudo);
+        let (t, _) = gravar_tabelas_de_runtime(&g, &pasta).unwrap();
+        assert!(t.no_jogo_entregue);
+        assert_eq!(t.no_jogo, plano);
+        assert_eq!(linhas_da_localizacao(&g).len(), 3);
         let _ = std::fs::remove_dir_all(&g);
     }
 

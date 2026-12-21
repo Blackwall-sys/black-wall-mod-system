@@ -1,18 +1,3 @@
-// bwms-preview-puppets.reds — os bonecos de pré-visualização do V.
-//
-// Toda tela que mostra o personagem cria um `gamePuppet` próprio, separado do V: o do inventário (paperdoll), o da criação de personagem e
-// do espelho, e o do modo foto. É nele que um mod de roupa, pose ou câmera precisa mexer pra o efeito aparecer na tela; mas quem guarda o
-// boneco é o controller da tela, e mod nenhum tem o controller.
-//
-// Aqui cada boneco é anotado no V no momento em que o jogo termina de prepará-lo:
-//   - inventário e personagem: `inkPuppetPreviewGameController.OnPreviewInitialized`, separados pela classe nativa do controller
-//     (`gameuiInventoryPuppetPreviewGameController` e `gameuiCharacterCreationPuppetPreviewGameController`, conferida ao vivo em 2026-08-11);
-//   - modo foto: `PhotoModePlayerEntityComponent.SetupInventory`, onde o jogo pega o `fakePuppet`.
-// As anotações ficam no `PlayerPuppet` (classe de script, campo acrescentado sem risco) e são `wref`: não seguram o boneco, quem decide
-// quando ele morre é o jogo (3 s depois de pedir o fechamento do inventário ele ainda existia, boot 253); a leitura volta nula quando o jogo o solta.
-//
-// Leitura: `BwmsPreviewPuppets.Inventory(player)` e as irmãs; `...Of(game)` pra quem só tem o `GameInstance`.
-
 @addField(PlayerPuppet)
 private let m_bwmsBonecoInventario: wref<gamePuppet>;
 
@@ -22,7 +7,6 @@ private let m_bwmsBonecoPersonagem: wref<gamePuppet>;
 @addField(PlayerPuppet)
 private let m_bwmsBonecoFoto: wref<gamePuppet>;
 
-// 1 = inventário, 2 = personagem, 3 = foto.
 @addMethod(PlayerPuppet)
 public func BwmsAnotarBoneco(tela: Int32, boneco: wref<gamePuppet>) -> Void {
     if tela == 1 {
@@ -41,6 +25,13 @@ public func BwmsAnotarBoneco(tela: Int32, boneco: wref<gamePuppet>) -> Void {
 @addMethod(PlayerPuppet)
 public func BwmsBonecoDaTela(tela: Int32) -> wref<gamePuppet> {
     if tela == 1 {
+        let estado: ref<PuppetStateHandler> = this.m_bwmsEstadoPreviewInventario;
+        if IsDefined(estado) {
+            let atual = estado.GetPuppetOwner() as gamePuppet;
+            if IsDefined(atual) && NotEquals(atual, this) {
+                return atual;
+            };
+        };
         return this.m_bwmsBonecoInventario;
     };
     if tela == 2 {
@@ -81,7 +72,6 @@ public abstract class BwmsPreviewPuppets {
         return BwmsPreviewPuppets.DaTela(v, 3);
     }
 
-    // Qual tela a classe nativa do controller de preview representa; 0 pra preview que não é do V (loja, ripperdoc...).
     public static func TelaDoController(classe: CName) -> Int32 {
         if Equals(classe, n"gameuiInventoryPuppetPreviewGameController") {
             return 1;

@@ -1,33 +1,6 @@
-// bwms-npc-scan.reds — quem está ao redor, e de que gangue (2026-08-22).
-//
-// POR QUE ISTO EXISTE: um mod que queira reagir a gangue — spawnar reforço da facção certa,
-// mudar preço por reputação, marcar inimigo no HUD, contar presença de Maelstrom num distrito —
-// precisa primeiro conseguir a pergunta mais básica: *quem está aqui perto e de que lado?*
-// Isso não estava exposto em lugar nenhum do BWMS.
-//
-// TUDO AQUI É COMPOSIÇÃO DE API VANILLA. Zero endereço nativo, zero forge de classe, zero hook.
-// Confirmado por grep em `cp77-symbols/redscript-all.reds` ANTES de escrever:
-//   - `GameObject.GetNPCsAroundObject(range) -> [ref<NPCPuppet>]`   (`:12058`)
-//   - `class NPCPuppet extends ScriptedPuppet`                      (`:119803`)
-//   - `ScriptedPuppet.GetRecord() -> ref<Character_Record>`         (`:20452`)
-//   - `Character_Record.Affiliation() -> wref<Affiliation_Record>`  (`:19073`)
-//   - `Affiliation_Record.Type() -> gamedataAffiliation`            (uso vanilla, `:39437`)
-//   - `enum gamedataAffiliation` com as 29 facções do jogo          (`:4411`)
-//   - `GameObject.GetWorldPosition() -> Vector4`                    (`:11309`)
-//   - `Vector4.Distance(from, to) -> Float`                         (`:102829`)
-//
-// DECISÃO DE DESIGN: a API devolve **handles de NPC** e faz perguntas sobre UM npc de cada vez,
-// em vez de devolver um array de struct rico. Não é preferência: struct próprio atravessando
-// fronteira de marshalling já devolveu lixo neste projeto hoje (o watcher de resolução leu
-// 1871884128 em vez de 1280). Handle e escalar atravessam; struct montado por nós, nem sempre.
-
 public abstract class BwmsNPC {
 
-    // Raio padrão. Generoso o bastante para pegar um grupo de rua inteiro, curto o bastante para
-    // não varrer meio distrito num frame.
     public static func DefaultRange() -> Float = 40.0
-
-    // --- Quem está aqui ---------------------------------------------------------------------
 
     public static func Around(observer: ref<GameObject>, range: Float) -> array<ref<NPCPuppet>> {
         let vazio: array<ref<NPCPuppet>>;
@@ -38,14 +11,10 @@ public abstract class BwmsNPC {
     }
 
     public static func CountAround(observer: ref<GameObject>, range: Float) -> Int32 {
-        // `ArraySize` direto sobre o array que uma função devolve lê lixo no bytecode do nosso scc (boot de 2026-09-28: 115 no lugar de 1).
         let npcs: array<ref<NPCPuppet>> = BwmsNPC.Around(observer, range);
         return ArraySize(npcs);
     }
 
-    // --- De que lado ------------------------------------------------------------------------
-
-    // A facção do NPC. Devolve `Unaffiliated` quando o registro não resolve — nunca inventa.
     public static func GangOf(npc: ref<NPCPuppet>) -> gamedataAffiliation {
         if !IsDefined(npc) {
             return gamedataAffiliation.Unaffiliated;
@@ -61,14 +30,11 @@ public abstract class BwmsNPC {
         return affiliation.Type();
     }
 
-    // Nome legível da facção, para log e UI de mod.
     public static func GangNameOf(npc: ref<NPCPuppet>) -> String {
         return BwmsNPC.GangName(BwmsNPC.GangOf(npc));
     }
 
     public static func GangName(gang: gamedataAffiliation) -> String {
-        // Só as facções que um mod realmente distingue no dia a dia; o resto cai no genérico.
-        // Preferi cobrir explicitamente a mentir um nome bonito para valor desconhecido.
         if Equals(gang, gamedataAffiliation.Arasaka) { return "Arasaka"; }
         if Equals(gang, gamedataAffiliation.Militech) { return "Militech"; }
         if Equals(gang, gamedataAffiliation.KangTao) { return "Kang Tao"; }
@@ -92,7 +58,6 @@ public abstract class BwmsNPC {
         return "Other";
     }
 
-    // Quantos de uma facção específica estão por perto — a pergunta que um mod de território faz.
     public static func CountGang(observer: ref<GameObject>, range: Float,
                                  gang: gamedataAffiliation) -> Int32 {
         let total: Int32 = 0;
@@ -104,8 +69,6 @@ public abstract class BwmsNPC {
         return total;
     }
 
-    // A facção mais presente ao redor — serve para "de quem é este quarteirão".
-    // Ignora civis e não-afiliados: eles estão em todo lugar e não dizem nada sobre território.
     public static func DominantGang(observer: ref<GameObject>, range: Float) -> gamedataAffiliation {
         let melhor: gamedataAffiliation = gamedataAffiliation.Unaffiliated;
         let melhorN: Int32 = 0;
@@ -122,8 +85,6 @@ public abstract class BwmsNPC {
         return melhor;
     }
 
-    // --- Onde ---------------------------------------------------------------------------------
-
     public static func DistanceTo(observer: ref<GameObject>, npc: ref<NPCPuppet>) -> Float {
         if !IsDefined(observer) || !IsDefined(npc) {
             return -1.0;
@@ -131,7 +92,6 @@ public abstract class BwmsNPC {
         return Vector4.Distance(observer.GetWorldPosition(), npc.GetWorldPosition());
     }
 
-    // O mais próximo de uma facção — útil para apontar, marcar no HUD ou mirar.
     public static func NearestOfGang(observer: ref<GameObject>, range: Float,
                                      gang: gamedataAffiliation) -> ref<NPCPuppet> {
         let melhor: ref<NPCPuppet>;
@@ -148,14 +108,10 @@ public abstract class BwmsNPC {
         return melhor;
     }
 
-    // Vivo? Um NPC morto continua na lista de "ao redor" por um tempo — um mod que conta ameaça
-    // precisa saber a diferença.
     public static func IsAlive(npc: ref<NPCPuppet>) -> Bool {
         if !IsDefined(npc) {
             return false;
         }
-        // `ScriptedPuppet.IsAlive`/`IsDefeated` são estáticas que tomam `ref<GameObject>`
-        // (`redscript-all.reds:20783` e `:20790`) — o NPC entra como GameObject, não como puppet.
         let obj: ref<GameObject> = npc;
         return ScriptedPuppet.IsAlive(obj) && !ScriptedPuppet.IsDefeated(obj);
     }

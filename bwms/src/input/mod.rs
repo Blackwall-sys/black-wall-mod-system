@@ -4,7 +4,7 @@
 //! pra honrar um `input_loader.ini`; então mesclamos os mods DIRETO nos arquivos loose que o engine lê em
 //! `r6/config/` (com backup do pristino, reversível e idempotente).
 //!
-//! Mods põem suas binds em `r6/input/*.xml` (cada um um `<bindings>` com filhos
+//! Mods põem suas binds em `r6/input/*.xml` ou trazem essa árvore em `Mods/` (cada XML é um `<bindings>` com filhos
 //! por tipo de node). Roteamos por tag:
 //!   inputUserMappings.xml ← mapping, buttonGroup, pairedAxes, preset
 //!   inputContexts.xml     ← blend, context, hold, multitap, repeat, toggle,
@@ -12,12 +12,10 @@
 //!
 //! Comandos: `merge` · `restore` · `status`  (`--game <dir>` ou CP77_DIR).
 
+use bwms_primitives::instalacao::{apply::ler_pasta_mods, input::{self, Bindings, Problema, Tipo}};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const MAPPING_TAGS: &[&str] = &["mapping", "buttonGroup", "pairedAxes", "preset"];
-const CONTEXT_TAGS: &[&str] =
-    &["blend", "context", "hold", "multitap", "repeat", "toggle", "acceptedEvents"];
 
 /// `args` é o argv depois do `input`: o subcomando e o `--game` vêm em qualquer ordem.
 pub fn run(args: &[String]) -> ExitCode {
@@ -71,18 +69,19 @@ const USAGE: &str = "\
 bwms input — merge de keybinds (.xml) do Cyberpunk 2077 no macOS
 
 USO:
-    bwms input merge   [--game <dir>]   mescla r6/input/*.xml nos config base
+    bwms input merge   [--game <dir>]   mescla os XML de atalhos nos config base
     bwms input restore [--game <dir>]   volta os config ao pristino
     bwms input status  [--game <dir>]   mostra estado + mods detectados
 
-Mods vão em <game>/r6/input/*.xml. O merge é idempotente (sempre parte do
-pristino .orig) e reversível. Sem <dir>, usa CP77_DIR ou o caminho padrão.
+Lê <game>/r6/input/*.xml e a árvore r6/input dos pacotes em <game>/Mods/.
+O merge parte sempre da cópia original e é reversível. Sem <dir>, usa
+CP77_DIR ou o caminho padrão.
 ";
 
 struct Target {
     base: PathBuf,
     orig: PathBuf,
-    tags: &'static [&'static str],
+    tipo: Tipo,
     label: &'static str,
 }
 
@@ -92,59 +91,39 @@ fn targets(game: &Path) -> [Target; 2] {
         Target {
             base: cfg.join("inputUserMappings.xml"),
             orig: cfg.join("inputUserMappings.xml.input-loader-orig"),
-            tags: MAPPING_TAGS,
+            tipo: Tipo::Mapeamentos,
             label: "inputUserMappings",
         },
         Target {
             base: cfg.join("inputContexts.xml"),
             orig: cfg.join("inputContexts.xml.input-loader-orig"),
-            tags: CONTEXT_TAGS,
+            tipo: Tipo::Contextos,
             label: "inputContexts",
         },
     ]
 }
 
-fn mod_files(game: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = game.join("r6/input");
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map_err(|e| format!("lendo {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("xml")).unwrap_or(false))
-        .collect();
-    files.sort();
-    Ok(files)
-}
-
 fn cmd_merge(game: &Path) -> Result<(), String> {
-    let mods = mod_files(game)?;
+    let mods = input::arquivos(game, &ler_pasta_mods(game))?;
     if mods.is_empty() {
         return Err(format!(
-            "nenhum mod em {}/r6/input/*.xml",
+            "nenhum XML de atalhos em {}/r6/input ou nos pacotes da pasta Mods/",
             game.display()
         ));
     }
 
-    // Coleta os elementos de todos os mods, classificados por tag.
-    let mut by_tag: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    let mut unknown: Vec<String> = Vec::new();
+    let mut bindings = Bindings::default();
     for mf in &mods {
-        let text = std::fs::read_to_string(mf).map_err(|e| format!("lendo {}: {e}", mf.display()))?;
-        let inner = bindings_inner(&text).unwrap_or(&text);
-        for (tag, elem) in extract_elements(inner) {
-            if MAPPING_TAGS.contains(&tag.as_str()) || CONTEXT_TAGS.contains(&tag.as_str()) {
-                by_tag.entry(tag).or_default().push(elem);
-            } else if !unknown.contains(&tag) {
-                unknown.push(tag);
+        match bindings.incluir(mf).map_err(|e| format!("{}: {e}", mf.display()))? {
+            Some(Problema::Parcial(tags)) | Some(Problema::SemAtalhos(tags)) if !tags.is_empty() => {
+                eprintln!("{}: tags ignoradas (não roteáveis): {}", mf.display(), tags.join(", "));
             }
+            Some(Problema::SemAtalhos(_)) => eprintln!("{}: nenhum atalho no XML", mf.display()),
+            _ => {}
         }
     }
-    if !unknown.is_empty() {
-        eprintln!("aviso: tags ignoradas (não roteáveis): {}", unknown.join(", "));
-    }
 
+    let mut outputs = Vec::new();
     for t in targets(game) {
         if !t.base.is_file() {
             return Err(format!("config base não existe: {}", t.base.display()));
@@ -157,20 +136,10 @@ fn cmd_merge(game: &Path) -> Result<(), String> {
         let base = std::fs::read_to_string(&t.orig)
             .map_err(|e| format!("lendo pristino {}: {e}", t.orig.display()))?;
 
-        let mut additions = String::new();
-        let mut n = 0usize;
-        for tag in t.tags {
-            if let Some(elems) = by_tag.get(*tag) {
-                for e in elems {
-                    additions.push_str("\n\t");
-                    additions.push_str(e.trim());
-                    n += 1;
-                }
-            }
-        }
-        let merged = merge_into(&base, &format!(
-            "\n\t<!-- input-loader: {n} node(s) de mods -->{additions}\n"
-        ))?;
+        let (merged, count) = bindings.mesclar(&base, t.tipo).map_err(|e| format!("{}: {e}", t.base.display()))?;
+        outputs.push((t, merged, count));
+    }
+    for (t, merged, n) in outputs {
         std::fs::write(&t.base, merged.as_bytes())
             .map_err(|e| format!("gravando {}: {e}", t.base.display()))?;
         println!("{}: +{n} node(s) → {}", t.label, t.base.display());
@@ -196,11 +165,11 @@ fn cmd_restore(game: &Path) -> Result<(), String> {
 }
 
 fn cmd_status(game: &Path) -> Result<(), String> {
-    let mods = mod_files(game)?;
+    let mods = input::arquivos(game, &ler_pasta_mods(game))?;
     println!("# bwms input — {}", game.display());
-    println!("mods em r6/input: {}", mods.len());
+    println!("arquivos XML de atalhos: {}", mods.len());
     for m in &mods {
-        println!("  {}", m.file_name().unwrap_or_default().to_string_lossy());
+        println!("  {}", m.strip_prefix(game).unwrap_or(m).display());
     }
     for t in targets(game) {
         let merged = t.base.is_file()
@@ -218,154 +187,9 @@ fn cmd_status(game: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Conteúdo entre `<bindings>` e `</bindings>` (o primeiro/último).
-fn bindings_inner(xml: &str) -> Option<&str> {
-    let open = xml.find("<bindings")?;
-    let after_open = open + xml[open..].find('>')? + 1;
-    let close = xml.rfind("</bindings>")?;
-    if close <= after_open {
-        return None;
-    }
-    Some(&xml[after_open..close])
-}
-
-/// Insere `additions` imediatamente antes do `</bindings>` final.
-fn merge_into(base: &str, additions: &str) -> Result<String, String> {
-    let pos = base.rfind("</bindings>").ok_or("base sem </bindings>")?;
-    Ok(format!("{}{}{}", &base[..pos], additions, &base[pos..]))
-}
-
-/// Extrai os elementos de topo de um conteúdo XML: `(tag, texto_completo)`.
-/// Pula comentários e declarações; trata self-closing e aninhamento.
-fn extract_elements(inner: &str) -> Vec<(String, String)> {
-    let b = inner.as_bytes();
-    let mut i = 0usize;
-    let mut out = Vec::new();
-    while i < b.len() {
-        if b[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if inner[i..].starts_with("<!--") {
-            match inner[i..].find("-->") {
-                Some(e) => {
-                    i += e + 3;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if inner[i..].starts_with("<?") || inner[i..].starts_with("<!") {
-            match inner[i..].find('>') {
-                Some(e) => {
-                    i += e + 1;
-                    continue;
-                }
-                None => break,
-            }
-        }
-        if i + 1 < b.len() && b[i + 1] == b'/' {
-            i += 1; // close-tag solto
-            continue;
-        }
-        let start = i;
-        let name_start = i + 1;
-        let mut j = name_start;
-        while j < b.len()
-            && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b':' || b[j] == b'-')
-        {
-            j += 1;
-        }
-        if j == name_start {
-            i += 1;
-            continue;
-        }
-        let tag = inner[name_start..j].to_string();
-        let open_end = match inner[start..].find('>') {
-            Some(p) => start + p,
-            None => break,
-        };
-        if open_end > 0 && b[open_end - 1] == b'/' {
-            // self-closing
-            out.push((tag, inner[start..=open_end].to_string()));
-            i = open_end + 1;
-            continue;
-        }
-        // procura o </tag> correspondente (depth por mesmo nome)
-        let open_pat = format!("<{tag}");
-        let close_pat = format!("</{tag}>");
-        let mut depth = 1i32;
-        let mut k = open_end + 1;
-        let mut done = false;
-        while k < inner.len() {
-            let no = inner[k..].find(&open_pat).map(|p| k + p);
-            let nc = inner[k..].find(&close_pat).map(|p| k + p);
-            match (no, nc) {
-                (Some(o), Some(c)) if o < c => {
-                    // ignora self-closing do mesmo nome
-                    let oe = inner[o..].find('>').map(|p| o + p);
-                    let self_close = oe.map(|e| b[e - 1] == b'/').unwrap_or(false);
-                    if !self_close {
-                        depth += 1;
-                    }
-                    k = oe.map(|e| e + 1).unwrap_or(o + open_pat.len());
-                }
-                (_, Some(c)) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let end = c + close_pat.len();
-                        out.push((tag.clone(), inner[start..end].to_string()));
-                        i = end;
-                        done = true;
-                        break;
-                    }
-                    k = c + close_pat.len();
-                }
-                _ => break,
-            }
-        }
-        if !done {
-            break; // desbalanceado
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn extrai_self_closing_e_aninhado() {
-        let xml = r#"
-            <mapping name="A" type="Axis">
-                <button id="IK_W"/>
-            </mapping>
-            <!-- c -->
-            <preset name="P"/>
-            <context name="C"><action/></context>
-        "#;
-        let els = extract_elements(xml);
-        let tags: Vec<&str> = els.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(tags, vec!["mapping", "preset", "context"]);
-        assert!(els[0].1.contains("IK_W"));
-        assert!(els[1].1.ends_with("/>"));
-    }
-
-    #[test]
-    fn merge_insere_antes_do_fecho() {
-        let base = "<bindings>\n\t<mapping name=\"X\"/>\n</bindings>\n";
-        let out = merge_into(base, "\n\t<mapping name=\"Y\"/>\n").unwrap();
-        assert!(out.find("name=\"Y\"").unwrap() < out.find("</bindings>").unwrap());
-        assert!(out.find("name=\"X\"").unwrap() < out.find("name=\"Y\"").unwrap());
-    }
-
-    #[test]
-    fn bindings_inner_pega_miolo() {
-        let xml = "<?xml?>\n<bindings>\nMEIO\n</bindings>\n";
-        assert_eq!(bindings_inner(xml).unwrap().trim(), "MEIO");
-    }
-
+    use super::{cmd_merge, cmd_restore};
     /// O disco de quem mesclou com o binário `input-loader`: pristino em `<config>.input-loader-orig` e a marca
     /// `<!-- input-loader:` no config. Os nomes ficam literais aqui, e não vindos de `targets`, porque são contrato com
     /// instalações já feitas: trocar um deles no código tem de quebrar este teste, não o restore de quem já mesclou.
@@ -388,11 +212,14 @@ mod tests {
         }
         // O merge parte do pristino que o input-loader guardou: uma marca só, o mod M do config mesclado some e o pristino fica intacto.
         std::fs::write(cfg.join("inputUserMappings.xml"), mesclado).unwrap();
-        std::fs::write(game.join("r6/input/m.xml"), "<bindings><preset name=\"N\"/></bindings>").unwrap();
+        let mod_input = game.join("Mods/Teste/Kit/R6/Input");
+        std::fs::create_dir_all(&mod_input).unwrap();
+        std::fs::write(mod_input.join("m.XML"), "<bindings><preset name=\"N\"/></bindings>").unwrap();
+        std::fs::write(game.join("Mods/Teste/config.xml"), "<bindings><preset name=\"IGNORAR\"/></bindings>").unwrap();
         cmd_merge(&game).unwrap();
         let depois = std::fs::read_to_string(cfg.join("inputUserMappings.xml")).unwrap();
         assert_eq!(depois.matches("<!-- input-loader:").count(), 1);
-        assert!(depois.contains("name=\"N\"") && !depois.contains("name=\"M\""));
+        assert!(depois.contains("name=\"N\"") && !depois.contains("name=\"M\"") && !depois.contains("IGNORAR"));
         assert_eq!(std::fs::read_to_string(cfg.join("inputUserMappings.xml.input-loader-orig")).unwrap(), vanilla);
         let _ = std::fs::remove_dir_all(&game);
     }

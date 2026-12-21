@@ -1,0 +1,28 @@
+# Impressão digital do GOG 2.5.0 (macOS arm64, md5 do binário vanilla 02276ae5fd350073a0dd7babf0839145): os pontos de
+# bwms-build-conhecida.txt (Steam) traduzidos pela tabela cp77-console/dados/enderecos-gog-2.5.0.txt e os 8 bytes que estão lá no binário GOG.
+# formato: <endereco-vm-hex> <8-bytes-hex>
+0x1000015a8 280080520800e838
+0x10002d150 f657bda9f44f01a9
+0x10409a0d0 ff4301d1f65702a9
+0x102cc2c98 ff4305d1f85f11a9
+0x102ceddb8 082c42391f01016b
+0x102d5ebd4 f85fbca9f65701a9
+0x105261b8c f85fbca9f65701a9
+0x1048aa2f4 082440b908020034
+0x1047cd0c0 088840391f01016b
+0x101a742b0 e8fc039000e141f9
+0x104175614 010400f9021000b9
+0x1041e12a4 ff4301d1f85f01a9
+0x1050c9ab0 ff0307d1fc6f19a9
+0x104ba0ac0 ff4301d1e923016d
+0x103cbbb38 085040f9680000b4
+0x101de3a0c ffc301d1f85f03a9
+0x101f47ad4 ff0301d1f44f02a9
+0x101fc51a4 68d203d0000541f9
+0x103ef35a8 ff4303d1fa6708a9
+0x103ee41f8 82050034f657bda9
+0x1013e5888 f657bda9f44f01a9
+0x1014b89fc ff0307d1f85f18a9
+# Registro das funções globais e das classes nativas antes do bind dos scripts.
+0x1042a29a0 ffc301d1f65704a9
+0x1042a1ffc ff4303d1fc6f07a9

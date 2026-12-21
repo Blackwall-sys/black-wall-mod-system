@@ -155,7 +155,11 @@ pub(crate) unsafe extern "C" fn tramp_carregar_setup_de_chamada(c: *mut c_void, 
     if !rtti::sane(c) || !crate::memoria::is_readable(c as *const c_void, 0x3b8) {
         return;
     }
-    let f: extern "C" fn(*mut c_void) = std::mem::transmute(crate::rebase(CARREGAR_SETUP_DE_CHAMADA_VM));
+    let endereco = crate::rebase(CARREGAR_SETUP_DE_CHAMADA_VM);
+    if endereco.is_null() {
+        return;
+    }
+    let f: extern "C" fn(*mut c_void) = std::mem::transmute(endereco);
     f(c);
 }
 

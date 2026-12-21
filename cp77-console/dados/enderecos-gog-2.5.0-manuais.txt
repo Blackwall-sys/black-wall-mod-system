@@ -2,3 +2,7 @@
 # Achados por bwms-primitives/examples/achar_em_outro_build, pelos chamadores: o `bl` no mesmo ponto da vizinhança única de cada chamador.
 0x10156e184 0x1016d67f4
 0x101c6e2e4 0x1016c9df0
+# Destrutor de ResourceToken no ponto em que o loader solta o último forte (Steam 0x1010e7278, GOG 0x1041e3cd4).
+0x1010ef0d8 0x1041eb13c
+# vptr de worldCookedStaticMeshNode gravada no construtor em +124 (Steam 0x1046c6774, GOG 0x103cff9e8).
+0x107c5f588 0x107bb9c80

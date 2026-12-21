@@ -78,6 +78,64 @@ pub fn hashes_dos_recursos(indice: &[u8]) -> Option<impl Iterator<Item = u64> + 
     Some(tabela.chunks_exact(TAMANHO_DO_RECURSO).filter_map(|r| Some(u64::from_le_bytes(r.get(..8)?.try_into().ok()?))))
 }
 
+/// Troca duas chaves opcionais de recursos no índice RDAR v12. Valida o índice e preserva
+/// os segmentos, as dependências e metadados restantes. Nenhum byte muda em caso de erro.
+pub fn remapear_indice(
+    indice: &mut [u8],
+    pares: [(u64, u64); 2],
+    tpp_incompativel: bool,
+) -> Result<Vec<u64>, &'static str> {
+    let c = cabecalho_do_indice(indice).ok_or("cabeçalho do índice inválido")?;
+    let fim_tabela = TAMANHO_DO_CABECALHO_DO_INDICE + c.recursos as usize * TAMANHO_DO_RECURSO;
+    let inicio_deps = fim_tabela + c.segmentos as usize * 16;
+    let fim_deps = inicio_deps + c.dependencias as usize * 8;
+    let dependencias = indice.get(inicio_deps..fim_deps).ok_or("tabelas do índice truncadas")?;
+    let hash = |bytes: &[u8]| {
+        let mut valor = [0; 8];
+        valor.copy_from_slice(&bytes[..8]);
+        u64::from_le_bytes(valor)
+    };
+    let crc = hash(&indice[8..16]);
+    if crate::crc64(&indice[16..]) != crc {
+        return Err("o checksum do índice do .archive é inválido");
+    }
+
+    let tabela = &indice[TAMANHO_DO_CABECALHO_DO_INDICE..fim_tabela];
+    let mut entradas: Vec<_> = tabela.chunks_exact(TAMANHO_DO_RECURSO).map(|bytes| (hash(bytes), bytes)).collect();
+    let tem = |hash| entradas.iter().any(|(h, _)| *h == hash);
+    if tpp_incompativel && tem(pares[0].0) {
+        return Err("o penteado masculino 32 usa uma definição extra em terceira pessoa");
+    }
+    if pares.iter().any(|(_, destino)| tem(*destino)) {
+        return Err("o .archive já contém um recurso do penteado de destino");
+    }
+    let trocas: Vec<_> = pares.into_iter().filter(|(origem, _)| tem(*origem)).collect();
+    if trocas.is_empty() {
+        return Err("nenhum recurso .app do penteado de origem foi encontrado no .archive");
+    }
+    if dependencias.chunks_exact(8).any(|dep| trocas.iter().any(|(origem, _)| *origem == hash(dep))) {
+        return Err("o .archive tem uma dependência interna para o penteado de origem");
+    }
+    for (chave, _) in &mut entradas {
+        if let Some((_, destino)) = trocas.iter().find(|(origem, _)| origem == chave) {
+            *chave = *destino;
+        }
+    }
+    entradas.sort_unstable_by_key(|(chave, _)| *chave);
+    if entradas.windows(2).any(|dupla| dupla[0].0 == dupla[1].0) {
+        return Err("o índice do .archive tem chaves duplicadas");
+    }
+    let mut nova_tabela = Vec::with_capacity(tabela.len());
+    for (chave, bytes) in entradas {
+        nova_tabela.extend_from_slice(&chave.to_le_bytes());
+        nova_tabela.extend_from_slice(&bytes[8..]);
+    }
+    indice[TAMANHO_DO_CABECALHO_DO_INDICE..fim_tabela].copy_from_slice(&nova_tabela);
+    let crc = crate::crc64(&indice[16..]);
+    indice[8..16].copy_from_slice(&crc.to_le_bytes());
+    Ok(trocas.into_iter().map(|(_, destino)| destino).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

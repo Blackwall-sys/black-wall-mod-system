@@ -4,36 +4,55 @@
 
 **面向 macOS / Apple Silicon 的原生 Cyberpunk 2077 模组运行时。**
 
-100% Rust + redscript。没有虚拟机，没有兼容层，没有 Windows 串流——模组直接运行在游戏的原生 macOS 版本内部。
+**BWMS 0.1.5c BETA** 改善了 Mac 版《赛博朋克 2077》2.51 更新后的模组兼容性，并修复了部分在 2.50 版本中反馈的问题。其余修复工作将在 0.1.6 中继续。
 
-> **状态：BETA 0.1.5** —— 早期但真实。本 README 如实说明今天哪些功能可用、哪些还在路线图上。仅限单人模式。
+**[下载 Apple Silicon 版 BWMS 0.1.5c BETA](https://github.com/Blackwall-sys/black-wall-mod-system/releases/download/v0.1.5c/bwms-0.1.5c-macOS-AppleSilicon.zip)** · [更新日志](docs/CHANGELOG-0.1.5c-PUBLICO.md)
 
----
+> 仅限单人游戏。更新前请备份存档。
+
+安装程序会在修改游戏前检查可执行文件及脚本缓存。此版本已在 Steam 2.51 和 GOG 2.5.0 上进行游戏内测试。
+
+兼容性取决于模组所使用的功能。请按照目录结构将模组的 `.xl` 文件放在游戏的 `Mods/` 文件夹下。需要 Windows `.dll` 文件的模组仍不受支持。
+
+- 修复了重新载入存档后套装预览中裤子和靴子可能消失的问题。保存套装窗口可正确处理名称输入框和确认操作。
+- 虚拟商店在打开时和购物后刷新余额，并准确显示大额余额。
+- 确认含模组的存档提示后，BWMS 会恢复加载界面。安装程序可以识别应用包内的 GOG 元数据。
+
+测试使用了游戏自带的服装和测试商店。第三方服装包和商品目录可能会有不同表现。
+
+## 安装与更新
+
+1. 备份存档并关闭游戏。
+2. 从[发布页面](https://github.com/Blackwall-sys/black-wall-mod-system/releases/tag/v0.1.5c)下载适用于 Apple Silicon 的 ZIP。自动生成的源码包不包含安装所需的已编译文件。
+3. 完整解压后，双击 `INSTALAR.command`。如有提示，请选择游戏目录。核心和脚本必须使用同一版本。
+4. Steam 版请从游戏库启动。GOG 版请直接打开 `Cyberpunk2077.app`。Galaxy 可能会还原原始可执行文件。
+5. 首次启动时请先停用额外模组，之后逐个启用。若加载失败，请查看 `Mods/BWMS-RELATORIO.txt`。第三方模组需要单独安装。
+
+手动安装时，每个模组只需放入 `Mods/<模组名称>/` 一次，并保留原有子目录。BWMS 会自动将 `.archive` 文件放到 `archive/Mac/mod/BWMS-Mods/`，无需重复复制。请勿将 Windows 插件包放入 `red4ext/plugins/`。
+
+在主菜单或暂停菜单打开“**模组设置**”即可查看支持的选项。读档后，打开“**设置 > BWMS 作弊**”即可查看完整面板。暂停菜单中的“**BWMS 作弊**”提供无敌、治疗和金钱三个快捷选项。
+
+### 卸载
+
+游戏可能会将无敌和隐身效果写入存档，因此请先在游戏中关闭这些功能并保存。退出游戏，运行 `extras/DESINSTALAR.command` 并选择同一安装目录。安装程序会验证备份，恢复可执行文件、已备份的签名和原始脚本缓存。如游戏商店已替换可执行文件，请按安装程序提示操作。
 
 ## 它能做什么
 
-BWMS 是一个原生运行时，外加一套针对 Apple Silicon 版游戏的数据工具。截至 0.1.5：
+BWMS 是一个原生运行时，外加一套针对 Apple Silicon 版游戏的数据工具。截至 0.1.5c：
 
 - **游戏内控制台** —— 由 BWMS 自己的 Metal 渲染器在游戏之上绘制的开发者控制台（不使用第三方界面库）。它是一个**原生命令控制台**，代码中零 Lua（0% Lua）。命令：`heal`、`level`、`money`、`give`、`remove`、`godmode`、`help`。BWMS 的 Rust 代码还能理解粘贴进来的 Windows Lua 控制台代码行（`Game.AddMoney(N)`、`Game.AddToInventory(...)` 和 `callm Namespace.Method(args)`），并把它们翻译成原生调用。
+  按 **F1** 或反引号键打开控制台。如果控制台没有显示，请在报告中附上 `red4ext/bwms-ultimo-boot.txt`。`overlay:` 行会记录 BWMS 是否收到快捷键、是否取得 Metal 纹理，以及是否编码了控制台画面。
 - **`.lua` mod** —— 由 `.lua` 文件组成的 Windows mod 可以从 `Mods/` 文件夹运行：BWMS 自己的 Rust 代码读取并执行 Windows 的 `.lua` 文件，不含第三方代码。mod 的窗口显示在 BWMS 终端里。需要 `.dll` 的 mod 不能运行。已在游戏中用一个第三人称视角 mod 测试。
-- **作弊功能（Cheats）** —— 无敌模式、负重容量、伤害与资源开关、欧元（eddies）、属性、专长、载具，以及类似的单人便利功能（约 15 个），作为原生 redscript 动作暴露在内置的 **设置 > Mods** 面板里（BWMS 自己的 redscript UI）。
+- **作弊功能（Cheats）** —— 无敌模式、负重容量、伤害与资源开关、欧元（eddies）、属性、专长、载具，以及类似的单人便利功能（约 15 个），作为原生 redscript 动作暴露在内置的 **设置 > BWMS 作弊** 面板里（BWMS 自己的 redscript UI）。
 - **三档跳过启动** —— 一个选择器（关闭 / 到主菜单 / 直接进入游戏，零输入），带有启动加载画面和真实进度条；从下一次启动开始生效。新安装默认就是"直接进入游戏"。
 - **实时 TweakDB 编辑** —— 在运行中的 TweakDB 中读取和编辑记录（伤害、属性、flats），无需重新打包归档文件。
 - **面向模组作者的反射（Reflection）** —— 通过引擎的 RTTI，按名称读写字段、调用方法，作用于游戏的实时对象。
 - **归档工具** —— 读取并提取 `.archive` 容器。散装（loose）`.archive` 视觉 mod 已经能在游戏内加载。
 - **放入 mod 的两种方式** —— 游戏自己的 Mods 菜单（mod.io）和游戏文件夹里的 `Mods/` 文件夹（Nexus 和其他网站）。右上角的标记和控制台的 Mods 选项卡会显示两者的 mod，每个 mod 带一盏绿、黄或红灯。
 
-商店：**Steam 上的 2.5 版游戏已测试可用。** 2.3.1 版不再受支持。安装程序会拒绝 GOG 和 Epic：bwms 使用 Steam build 的地址，在其他 build 上游戏会在启动时关闭（`BWMS_IGNORE_BUILD_CHECK=1` 可强制安装，风险自负）。Windows mod：`.reds` 调用游戏本身没有的函数的 mod、带 `.xl` 的 mod 和带 `.yaml`/`.tweak` 的 mod，在 bwms 覆盖范围内可用 —— 两个带有自己界面的 Windows mod 可以编译并加载，在 2.5 上它们的界面已在游戏内打开，显示该 mod 的物品和 controller（开发版 build）。游戏 `Mods/` 文件夹里的 `.xl` 在启动时进入运行时表；在 `Mods/` 之外，`.archive.xl` 段落不会被应用。
-
-这是 beta 软件。请预期会有粗糙之处。使用作弊功能前请务必备份你的存档（见底部免责声明）。
-
----
-
 ## 自 0.1.4 以来的变化
 
-完整列表（葡萄牙语）：[`docs/CHANGELOG-0.1.5-PUBLICO.md`](docs/CHANGELOG-0.1.5-PUBLICO.md)。
-
-- **Cyberpunk 2.5。** 0.1.5 适用于 2.5 版游戏（Steam）；2.3.1 版不再受支持，安装程序会检查二进制文件的 22 个点。2.5 原生带来了 `CallbackSystem`（只有 `Session/*` 和 `Resource/*` 事件）、`ScriptableService`、`GameInstance.GetCallbackSystem()` 以及界面方法（`GetParentWidget`、焦点、文本换行、`SetPath`）：BWMS 在合适的地方使用游戏自带的，在不足的地方补齐 —— `Entity/*`、`Input/*`、`Component/*` 事件和目标过滤器仍由 BWMS 提供。在 Mac 上 2.5 不触发会话事件（游戏从不创建它自己的 `CallbackSystem`，游戏内实测）：BWMS 提供 `Session/Start`、`Session/Ready` 和 `Session/End`，`BeforeSave`、`AfterSave`、`Pause`、`Resume` 不会触发。2.5 去掉了 `Log`/`LogChannel`/`LogWarning`/`LogError`/`Trace` 的声明；BWMS 重新声明它们，让 Windows mod 能编译。`.reds` 调用游戏本身没有的函数的 Windows mod 照常编译。写入 TweakDB 的 Windows mod 可以用了：BWMS 接受它的写入（列表和文本的 `SetFlat`：1898 个中 1898 个；按短名的槽位 `CreateRecord`：54 个中 54 个）。
+- **Cyberpunk 2.5。** 安装程序会检查每个兼容版本的指纹。2.5 原生带来了 `CallbackSystem`（只有 `Session/*` 和 `Resource/*` 事件）、`ScriptableService`、`GameInstance.GetCallbackSystem()` 以及界面方法（`GetParentWidget`、焦点、文本换行、`SetPath`）：BWMS 在合适的地方使用游戏自带的，在不足的地方补齐 —— `Entity/*`、`Input/*`、`Component/*` 事件和目标过滤器仍由 BWMS 提供。在 Mac 上 2.5 不触发会话事件（游戏从不创建它自己的 `CallbackSystem`，游戏内实测）：BWMS 提供 `Session/Start`、`Session/Ready` 和 `Session/End`，`BeforeSave`、`AfterSave`、`Pause`、`Resume` 不会触发。2.5 去掉了 `Log`/`LogChannel`/`LogWarning`/`LogError`/`Trace` 的声明；BWMS 重新声明它们，让 Windows mod 能编译。`.reds` 调用游戏本身没有的函数的 Windows mod 照常编译。写入 TweakDB 的 Windows mod 可以用了：BWMS 接受它的写入（列表和文本的 `SetFlat`：1898 个中 1898 个；按短名的槽位 `CreateRecord`：54 个中 54 个）。
 - **`Mods/` 文件夹。** 把 Nexus 上下载的 mod 文件夹按 zip 里的原样（`archive/pc/mod/`、`r6/scripts/`、`r6/tweaks/` 或散装文件）放进游戏文件夹里的 `Mods/`（与 `Cyberpunk2077.app` 同级）。下一次启动时，无需任何手动步骤，BWMS 就会使用其中的 `.archive`（放进游戏自己的 mod 文件夹 `archive/Mac/mod/BWMS-Mods/`，以克隆方式，不占额外磁盘空间，由游戏自己以最高优先级挂载：覆盖基础游戏和 Phantom Liberty）、`.xl`（`*.archive.xl` 和 `*.xl`：运行时表在启动时生成；`localization.onscreens` 和 `factories` 交给 2.5 自带的 `.xl` 支持，由游戏应用）、`.yaml`/`.tweak`（走与 mod tweak 相同的路径，在读取存档时应用）以及 `.reds`。`Mods/` 优先于游戏本身，在 `.archive` 上也优先于 mod.io；`Mods/` 里两个文件夹之间，archive 和 `.xl` 以路径顺序（逐字符比较，大写字母排在小写字母之前）靠前的为准，tweak 以靠后的为准。
 - **打开游戏时编译脚本。** `r6/scripts`、`Mods/` 中的 `.reds` 以及插件脚本，在游戏读取脚本之前编译，且只在有改动时才编译。在游戏外实测，有改动时：没有出错的 mod 约 0.7 秒，有 1 个约 1.3 秒，连锁出错（一个 mod 因另一个出错的 mod 而出错）约 2 秒；没有改动时 3–5 ms。一次真实启动中，带那两个有自己界面的 Windows mod、来自 `Mods/` 的 48 个 `.reds`，用时 877 ms。没有改动时，在游戏内也测过：7 ms（2026-10-18 的启动）。
 - **脚本有错的 mod 会自动排除。** 如果 `Mods/` 里某个 mod 的 `.reds` 编译不过，只有这个 mod 被排除；其他 mod 和 BWMS 照常加载，游戏照常打开。该 mod 在报告里显示为红色，附错误的文件:行号和处理办法（"修正该文件，或把这个 mod 移出文件夹"）。不会删除或移动任何东西。已于 2026-10-24 在游戏内验证（开发版 build）。BWMS 自身出错，或直接放进 `r6/scripts` 的 mod（Windows 方式）出错时，保持原来的行为：游戏用上一次成功编译的脚本打开，错误会带着文件和行号（文件:行号）写进报告；不需要再运行一次安装程序。这种情况是在游戏外测试的，没有在游戏内测试。
@@ -57,39 +76,17 @@ BWMS 是一个原生运行时，外加一套针对 Apple Silicon 版游戏的数
 
 ---
 
-## 系统要求
+## 在 Mac 上编译
 
-- 运行于 **Apple Silicon**（M1 / M2 / M3 / M4）的 macOS。已在 macOS 27 上测试；macOS 26 未经我们测试（有一份 0.1.4 在 macOS 26.6.2 上崩溃的报告）。
-- 通过 [rustup](https://rustup.rs) 安装的 **Rust**（stable），并带有 `aarch64-apple-darwin` target。
-- `codesign`（随 macOS 提供）。仅此而已：构建所需的 Mach-O 对齐步骤现在是一个随其余部分一起编译的小型 Rust 程序，因此**不再需要 `python3`**。以前需要，现在不需要了。
-- 一份合法的、已安装的 Cyberpunk 2077（来自 Steam 的 macOS 版，2.5）。
-
-构建运行时**不**需要完整的 Xcode 应用或 Homebrew。
-
-一次性添加构建 target：
+玩家只需下载发行版 ZIP。编译源码时需要 Apple 命令行工具和带有 `aarch64-apple-darwin` 目标的 [Rust](https://rustup.rs)。
 
 ```sh
 rustup target add aarch64-apple-darwin
-```
-
----
-
-## 从源码构建
-
-以下是确切的、可复现的命令。运行时及所有工具仅从本仓库中包含的本地 crate 构建，不依赖任何 crates.io 包——除此之外无需任何其他东西。
-
-### 1. 运行时（产品 dylib）
-
-```sh
 cd cp77-console
 ./build-core.sh
 ```
 
-`build-core.sh` 用 `cargo`（`publico` profile）编译，重映射构建路径（出于隐私考虑），应用符号表对齐修正（`fix-symtab-align`，由 `src/bin/` 编译），设置干净的 install-name，对结果进行 ad-hoc 签名，并打印对齐检查结果（`stroff mod8=0` = 可加载）。若已安装 nightly 工具链和 `rust-src`，它还会用 `panic=immediate-abort` 重新编译 `std`，dylib 会更小；在 stable 上唯一的区别是体积。若磁盘上有游戏二进制文件（`CP77_DIR`），它会先重新生成 `dados/` 中的地址表；否则使用本仓库中已有的地址表。
-
-**输出：** `target/libcp77_console-publico.dylib`
-
-`cp77-console` crate 不依赖任何 crates.io 包：除标准库外，只使用本仓库中的 `bwms-primitives`，因此无需任何额外设置即可离线构建。
+脚本会对齐符号表、设置动态库名称并进行本地签名。默认构建使用 `dados/` 中的表和仓库内的 `bwms-primitives`、`bwms-lua`。生成文件位于 `cp77-console/target/libcp77_console-publico.dylib`。
 
 ### 2. 数据工具（可选）
 
@@ -113,34 +110,19 @@ redscript 源码位于 `r6/scripts/blackwall-mods/*.reds`。它们由安装程�
 
 ---
 
-## 安装（终端用户）
-
-适用于只想运行模组（无需进行开发）的玩家：
-
-1. 下载发布版 zip 并解压。
-2. 运行 **`INSTALAR.command`**（或在终端中运行 `bwms-install.sh "<game dir>"`）。
-3. 从 **Steam（Play）** 启动游戏——而不是从 Finder 启动。
-
-安装程序会向游戏二进制文件添加一个 `LC_LOAD_DYLIB` 条目，并对 `.app` 进行 ad-hoc 重新签名，只带 dylib 所需的 `com.apple.security.cs.*` 放宽项。CDPR 的身份类 entitlements 会被去掉：它们绑定在 CDPR 的证书上，在 ad-hoc 签名下带着它们 macOS 会拒绝启动游戏。它仅使用 macOS 基础工具（`codesign`、`xattr`）：无需密码，不更改 SIP 或 Gatekeeper。
-
-卸载前，请先在游戏里关闭无敌（God Mode）和隐身并存档：游戏本身会把无敌写进存档，而隐身是游戏标记为可保存的效果。
-
-卸载：运行 `extras/DESINSTALAR.command`（在终端中：`bwms-install.sh --restore "<game dir>"`）。它会把原始二进制文件放回去，并对游戏进行 ad-hoc 重新签名；CDPR 的签名只有通过 Steam 的"验证游戏文件的完整性"才能恢复。如果 Steam 已经放回了它自己的二进制文件（游戏更新或"验证完整性"之后），它不会覆盖任何文件，只删除 bwms 的脚本。可选的彻底清理：删除 `red4ext/`、`Mods/BWMS-RELATORIO.txt`，以及 `r6/cache/` 里的 `final.redscripts.bwms-bak`、`final.redscripts.bk` 和 `final.redscripts.ts`。
-
----
-
 ## 仓库结构
 
 ```
 cp77-console/            The runtime dylib (in-game console, native bridges)
 bwms/                    Unified command-line tool (`bwms mods checar`: check the game's scripts; `bwms tweak`: read / edit tweakdb.bin; `bwms archive`: read / extract .archive containers; `bwms input`: merge keybind / input definitions) + `bwms-helper`, the small privilege-free helper used by the installer (`src/bin/`)
 bwms-primitives/         Single source of what the runtime and the tools compute the same way (leaf crate): hashes, game addresses, `.yaml`/`.tweak` parser, `Mods/` runtime tables, library migration, pure cores
+bwms-lua/                用 Rust 实现的 Lua 模组运行时
 r6/scripts/blackwall-mods/   redscript sources (compiled at install time) — the
                          same set the released package ships
 example-plugin/          Example native plugin (C ABI), for mod authors
                          (the release package ships this same source in `engine/example-plugin/`)
 docs/                    Modder API, public changelog
-INSTALAR.command         End-user installer (entry point)
+INSTALAR.command         发行版安装程序源码
 bwms-install.sh          Installer script (terminal / scriptable)
 ```
 
@@ -173,5 +155,7 @@ affiliated with or endorsed by CD PROJEKT.
 - BWMS 是**免费的**。欢迎捐赠，但从不强制。
 
 由 **Blackwall** 编写。
+
+感谢 [@ybeyazid](https://github.com/ybeyazid) 在 [PR #4](https://github.com/Blackwall-sys/black-wall-mod-system/pull/4) 中补充安装路径，在 [issue #5](https://github.com/Blackwall-sys/black-wall-mod-system/issues/5) 中反馈还原和地址映射问题，并在 [PR #6](https://github.com/Blackwall-sys/black-wall-mod-system/pull/6) 中测试 Metal 帧呈现和鼠标光标行为。
 
 项目主页：`https://github.com/Blackwall-sys/black-wall-mod-system`

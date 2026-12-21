@@ -2,7 +2,10 @@
 //! `registerForEvent(onInit/onUpdate/...)` e o lifecycle dirigido pelo `cp77_tick` (thread do jogo). Mod que depende de `.dll` não roda aqui.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use bwms_lua::Value as V;
 
 use crate::rtti::Registry;
 
@@ -10,6 +13,7 @@ pub(crate) mod banco;
 pub(crate) mod interface;
 pub(crate) mod ponte;
 pub(crate) mod observar;
+pub(crate) mod diagnostico;
 
 /// Resposta do `GetVersion()`: o nível da API Lua que os mods conferem, não a versão do BWMS. Mod compara com esse texto para saber o que
 /// pode chamar.
@@ -21,49 +25,65 @@ static LUA: Mutex<Option<SendLua>> = Mutex::new(None);
 /// Chave do `io` completo no metatable dos globais (protegido por `__metatable`): só `ambiente_do_mod` o lê, para montar o `io` preso à
 /// pasta de cada mod. Fica no próprio estado, então cada estado tem o seu.
 const CHAVE_DO_IO_COMPLETO: &str = "__io_completo";
-/// Callbacks de hotkey (registerHotkey), keyed pela string da tecla.
-static HOTKEYS: Mutex<Option<std::collections::HashMap<String, bwms_lua::RegistryKey>>> =
+const CHAVE_DA_CAMERA_JB: &str = "__bwms_camera_jb";
+/// Callbacks de hotkey (registerHotkey) por id do mod.
+static HOTKEYS: Mutex<Option<std::collections::HashMap<String, CallbackDeTecla>>> =
     Mutex::new(None);
 
-/// Callbacks de registerInput (down/up), keyed pelo char da tecla. O cb recebe um
+/// Callbacks de registerInput por tecla. O cb recebe um
 /// bool `isDown` — dispara tanto no key-down quanto no key-up (o que os mods esperam).
-static INPUTS: Mutex<Option<std::collections::HashMap<char, bwms_lua::RegistryKey>>> =
+static INPUTS: Mutex<Option<std::collections::HashMap<TeclaLua, CallbackDeTecla>>> =
     Mutex::new(None);
 
-/// Dispara o callback de hotkey da tecla `c` (chamado pelo cp77_tick, thread do jogo).
-pub unsafe fn fire_hotkey(c: char) {
-    let g = match LUA.try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    if let Some(s) = g.as_ref() {
-        let lua = &s.0;
-        let ids: Vec<String> =
-            TECLAS_DE_HOTKEY.lock().map(|g| g.iter().filter(|(t, _)| *t == c).map(|(_, id)| id.clone()).collect()).unwrap_or_default();
-        for id in ids {
-            chamar_hotkey(lua, &id);
-        }
+struct OrigemDaTecla {
+    pasta: PathBuf,
+    fase: String,
+}
+
+struct CallbackDeTecla {
+    registro: bwms_lua::RegistryKey,
+    origem: Option<Arc<OrigemDaTecla>>,
+}
+
+impl CallbackDeTecla {
+    fn novo(lua: &bwms_lua::Lua, cb: bwms_lua::Function, pasta: Option<&Path>, tipo: &str, id: &str) -> bwms_lua::Result<Self> {
+        let registro = lua.create_registry_value(cb)?;
+        let origem = pasta.map(|pasta| Arc::new(OrigemDaTecla {
+            pasta: pasta.to_path_buf(),
+            fase: format!("{tipo} '{id}'"),
+        }));
+        Ok(Self { registro, origem })
+    }
+
+    fn carregar(&self, lua: &bwms_lua::Lua) -> Option<(bwms_lua::Function, Option<Arc<OrigemDaTecla>>)> {
+        Some((lua.registry_value(&self.registro).ok()?, self.origem.clone()))
     }
 }
 
-/// Dispara o callback de registerInput da tecla `c` com `down` (key-down/up),
-/// chamado pelo cp77_tick na thread do jogo. O cb recebe `isDown: bool`.
-pub unsafe fn fire_input(c: char, down: bool) {
-    let g = match LUA.try_lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    if let Some(s) = g.as_ref() {
-        let lua = &s.0;
+fn falha_de_tecla(origem: Option<&OrigemDaTecla>, tipo: &str, erro: &bwms_lua::Error) {
+    if let Some(origem) = origem {
+        diagnostico::falhou(&origem.pasta, &origem.fase, erro);
+    } else {
+        erro_de_mod(tipo, erro);
+    }
+}
+
+fn chamar_atalhos_da_tecla(lua: &bwms_lua::Lua, c: TeclaLua) {
+    let ids: Vec<String> =
+        TECLAS_DE_HOTKEY.lock().map(|g| g.iter().filter(|(t, _)| *t == c).map(|(_, id)| id.clone()).collect()).unwrap_or_default();
+    for id in ids {
+        chamar_hotkey(lua, &id);
+    }
+}
+
+fn chamar_input(lua: &bwms_lua::Lua, c: TeclaLua, down: bool) {
+    let callback = {
         let inp = INPUTS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = inp.as_ref() {
-            if let Some(rk) = map.get(&c) {
-                if let Ok(f) = lua.registry_value::<bwms_lua::Function>(rk) {
-                    if let Err(e) = f.call::<()>(down) {
-                        erro_de_mod("registerInput", &e);
-                    }
-                }
-            }
+        inp.as_ref().and_then(|map| map.get(&c)).and_then(|cb| cb.carregar(lua))
+    };
+    if let Some((f, origem)) = callback {
+        if let Err(e) = f.call::<()>(down) {
+            falha_de_tecla(origem.as_deref(), "registerInput", &e);
         }
     }
 }
@@ -214,6 +234,23 @@ unsafe fn handle_alive(slot: *const u8) -> *mut c_void {
         return std::ptr::null_mut();
     }
     instance
+}
+
+fn handle_do_retorno(slot: &[u8]) -> *mut c_void {
+    let Some(slot) = slot.first_chunk::<16>() else {
+        return std::ptr::null_mut();
+    };
+    // Alguns métodos devolvem só o ponteiro. Um bloco presente, por outro lado,
+    // tem a palavra final sobre a vida do objeto, mesmo que o endereço ainda seja legível.
+    if slot[8..].iter().any(|&byte| byte != 0) {
+        return unsafe { handle_alive(slot.as_ptr()) };
+    }
+    let instance = unsafe { slot.as_ptr().cast::<*mut c_void>().read_unaligned() };
+    if crate::rtti::sane(instance) && unsafe { crate::memoria::is_readable(instance, 8) } {
+        instance
+    } else {
+        std::ptr::null_mut()
+    }
 }
 
 unsafe fn read_field(
@@ -453,6 +490,22 @@ unsafe fn classe_do_objeto(obj: *mut c_void, known: *mut c_void) -> *mut c_void 
     known
 }
 
+fn resultado_de_raycast(tipo: u64) -> bool {
+    let cname = crate::cname::cname;
+    tipo == cname("TraceResult") || tipo == cname("physicsTraceResult")
+}
+
+#[test]
+fn aceita_apenas_os_nomes_do_resultado_do_raycast() {
+    for nome in ["TraceResult", "physicsTraceResult"] {
+        assert!(resultado_de_raycast(crate::cname::cname(nome)));
+    }
+    for nome in ["Bool", "TraceResultOutro", "Vector4", "script_ref:TraceResult"] {
+        assert!(!resultado_de_raycast(crate::cname::cname(nome)));
+    }
+    assert!(!resultado_de_raycast(0));
+}
+
 /// Chama `method` em `obj` via RTTI, marshalando args escalares do Lua → Arg. `known` =
 /// classe conhecida (declarada no retorno, ou de objeto construído) ou null → usa class_of.
 unsafe fn call_method(
@@ -461,9 +514,10 @@ unsafe fn call_method(
     known: *mut c_void,
     method: &str,
     args: &[bwms_lua::Value],
-) -> bwms_lua::Result<bwms_lua::Value> {
+) -> bwms_lua::Result<bwms_lua::MultiValue> {
+    use bwms_lua::{MultiValue, Value};
     if obj.is_null() || crate::registry().is_none() {
-        return Ok(bwms_lua::Value::Nil);
+        return Ok(MultiValue::from_vec(vec![Value::Nil]));
     }
     let cls = classe_do_objeto(obj, known);
     let rf = match crate::rtti::resolve_in_class(cls, method) {
@@ -476,9 +530,17 @@ unsafe fn call_method(
             };
             // Método que não existe devolve `nil` sem derrubar o callback, mas conta como erro do mod: mudo, ele esconde a ação que não aconteceu.
             erro_de_mod(&format!("método {method}"), &format!("não existe na classe {cn}"));
-            return Ok(bwms_lua::Value::Nil);
+            return Ok(MultiValue::from_vec(vec![Value::Nil]));
         }
     };
+    if matches!(method.split(';').next(), Some("SyncRaycastByCollisionGroup"))
+        && (2..=5).contains(&args.len())
+        && args.get(3).is_none_or(|arg| matches!(arg, Value::Boolean(_)))
+        && args.get(4).is_none_or(|arg| matches!(arg, Value::Boolean(_)))
+        && resultado_de_raycast(crate::rtti::type_name_getname(crate::rtti::fn_param_itype(rf.func, 3)))
+    {
+        return ponte::raycast_de_grupo_do_cet(lua, Handle(obj, cls), args);
+    }
     let mut margs: Vec<crate::rtti::Arg> = Vec::with_capacity(args.len());
     for (ai, v) in args.iter().enumerate() {
         // O tipo do parâmetro decide (struct por valor, Float com número inteiro, enum por nome). Valor que não serve para o tipo é erro do mod:
@@ -526,31 +588,18 @@ unsafe fn call_method(
             // instância viva + a classe interna → encadeamento `obj:GetController():Setup()`
             // funciona, e os métodos resolvem na classe REAL. (Destrava o PushData E a aba.)
             if rname.starts_with("handle:") || rname.starts_with("whandle:") {
-                let inst = {
-                    let a = handle_alive(b.as_ptr());
-                    if !a.is_null() {
-                        a
-                    } else {
-                        // risco #5: o executor pode escrever só o ptr do objeto (sem refCount).
-                        let p = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-                            as *mut c_void;
-                        if crate::rtti::sane(p) && crate::memoria::is_readable(p as *const c_void, 8) {
-                            p
-                        } else {
-                            std::ptr::null_mut()
-                        }
-                    }
-                };
+                let inst = handle_do_retorno(&b);
                 if inst.is_null() {
-                    return Ok(bwms_lua::Value::Nil);
+                    return Ok(MultiValue::from_vec(vec![Value::Nil]));
                 }
                 let inner = crate::rtti::inner_type(ret_ty);
-                return Ok(bwms_lua::Value::UserData(lua.create_userdata(Handle(inst, inner))?));
+                return Ok(MultiValue::from_vec(vec![Value::UserData(lua.create_userdata(Handle(inst, inner))?)]));
             }
             // Pelo tipo de retorno: struct por valor (`ItemID`, `Vector4`, `Matrix`) volta inteira; `nil` para void e para o que a ponte não converte.
-            ponte::ler_valor(lua, b.as_ptr(), ret_ty)
+            let valor = ponte::ler_valor(lua, b.as_ptr(), ret_ty)?;
+            Ok(MultiValue::from_vec(vec![valor]))
         }
-        None => Ok(bwms_lua::Value::Nil),
+        None => Ok(MultiValue::from_vec(vec![Value::Nil])),
     }
 }
 
@@ -745,28 +794,33 @@ fn setup_hooks(lua: &bwms_lua::Lua) -> bwms_lua::Result<()> {
         })?,
     )?;
 
-    // registerHotkey(id, rótulo, cb) e registerInput(id, rótulo, cb(isDown)), a assinatura que os mods usam. O bind
-    // vem do `bwms.toml` (`tecla_<id> = "j"`); sem bind o mod carrega e a tecla fica muda. A forma curta `(tecla, cb)` usa o id como tecla.
-    lua.globals().set(
+    registrar_atalhos(lua, &lua.globals(), None)
+}
+
+/// O bind vem do `bwms.toml` (`tecla_<id> = "j"`). A forma curta `(tecla, cb)` usa o id como tecla.
+fn registrar_atalhos(lua: &bwms_lua::Lua, tabela: &bwms_lua::Table, pasta: Option<&Path>) -> bwms_lua::Result<()> {
+    let origem = pasta.map(Path::to_path_buf);
+    tabela.set(
         "registerHotkey",
-        lua.create_function(|lua, (id, a, b): (String, bwms_lua::Value, bwms_lua::Value)| {
+        lua.create_function(move |lua, (id, a, b): (String, bwms_lua::Value, bwms_lua::Value)| {
             let (tecla, cb) = bind_e_callback(&id, a, b)?;
             if let Some(c) = tecla {
-                hotkey_register_char(c, &id);
+                hotkey_register(c, &id);
             }
-            let rk = lua.create_registry_value(cb)?;
-            HOTKEYS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, rk);
+            let callback = CallbackDeTecla::novo(lua, cb, origem.as_deref(), "registerHotkey", &id)?;
+            HOTKEYS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, callback);
             Ok(())
         })?,
     )?;
-    lua.globals().set(
+    let origem = pasta.map(Path::to_path_buf);
+    tabela.set(
         "registerInput",
-        lua.create_function(|lua, (id, a, b): (String, bwms_lua::Value, bwms_lua::Value)| {
+        lua.create_function(move |lua, (id, a, b): (String, bwms_lua::Value, bwms_lua::Value)| {
             let (tecla, cb) = bind_e_callback(&id, a, b)?;
             let Some(c) = tecla else { return Ok(()) };
-            input_register_char(c);
-            let rk = lua.create_registry_value(cb)?;
-            INPUTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(c, rk);
+            input_register(c);
+            let callback = CallbackDeTecla::novo(lua, cb, origem.as_deref(), "registerInput", &id)?;
+            INPUTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(c, callback);
             Ok(())
         })?,
     )?;
@@ -776,18 +830,61 @@ fn setup_hooks(lua: &bwms_lua::Lua) -> bwms_lua::Result<()> {
 
 /// Tecla e callback de um `registerHotkey`/`registerInput`: `(id, rótulo, cb)` com o bind do `bwms.toml`, ou `(tecla, cb)`; tecla `None` sem bind
 /// (o hotkey fica guardado pelo id e só não tem tecla).
-fn bind_e_callback(id: &str, a: bwms_lua::Value, b: bwms_lua::Value) -> bwms_lua::Result<(Option<char>, bwms_lua::Function)> {
+fn bind_e_callback(id: &str, a: bwms_lua::Value, b: bwms_lua::Value) -> bwms_lua::Result<(Option<TeclaLua>, bwms_lua::Function)> {
     let (cb, curta) = match (a, b) {
         (_, bwms_lua::Value::Function(f)) => (f, false),
         (bwms_lua::Value::Function(f), _) => (f, true),
         _ => return Err(bwms_lua::Error::RuntimeError(format!("{id}: callback ausente"))),
     };
     let bind = crate::configuracao::do_mod::ler_texto(&format!("tecla_{id}")).or_else(|| curta.then(|| id.to_string()));
-    let tecla = bind.and_then(|t| t.chars().next());
+    let tecla = bind.as_deref().and_then(tecla_da_configuracao);
     if tecla.is_none() {
-        crate::log(&format!("[lua] {id} sem tecla: ponha tecla_{id} = \"<tecla>\" no bwms.toml"));
+        crate::log(&format!("[lua] {id} sem tecla válida: ponha tecla_{id} = \"<caractere ou F1–F12>\" no bwms.toml"));
     }
     Ok((tecla, cb))
+}
+
+struct PastaDoCallback(std::path::PathBuf);
+impl bwms_lua::UserData for PastaDoCallback {}
+
+fn registrar_evento(lua: &bwms_lua::Lua, evento: &str, cb: bwms_lua::Function, pasta: Option<&std::path::Path>) -> bwms_lua::Result<()> {
+    let eventos: bwms_lua::Table = lua.globals().get("__events")?;
+    let lista = match eventos.get::<Option<bwms_lua::Table>>(evento)? {
+        Some(lista) => lista,
+        None => {
+            let lista = lua.create_table()?;
+            eventos.set(evento, &lista)?;
+            lista
+        }
+    };
+    if let Some(pasta) = pasta {
+        let origem = lua.create_userdata(PastaDoCallback(pasta.to_path_buf()))?;
+        lista.set(format!("origem:{}", lista.raw_len()), origem)?;
+    }
+    lista.push(cb)
+}
+
+fn executar_evento(lua: &bwms_lua::Lua, evento: &str, delta: Option<f64>) -> bwms_lua::Result<()> {
+    let eventos: bwms_lua::Table = lua.globals().get("__events")?;
+    if let Some(lista) = eventos.get::<Option<bwms_lua::Table>>(evento)? {
+        for (i, cb) in lista.sequence_values::<bwms_lua::Function>().enumerate() {
+            let Ok(cb) = cb else { continue };
+            let resultado: bwms_lua::Result<()> = match delta {
+                Some(delta) => cb.call(delta),
+                None => cb.call(()),
+            };
+            if let Err(erro) = resultado {
+                let origem = lista.get::<bwms_lua::AnyUserData>(format!("origem:{i}")).ok();
+                let pasta = origem.as_ref().and_then(|origem| origem.borrow::<PastaDoCallback>().ok());
+                if let Some(pasta) = pasta {
+                    diagnostico::falhou(&pasta.0, evento, &erro);
+                } else {
+                    erro_de_mod(&format!("evento '{evento}'"), &erro);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn setup_api(lua: &bwms_lua::Lua) -> bwms_lua::Result<()> {
@@ -797,19 +894,7 @@ fn setup_api(lua: &bwms_lua::Lua) -> bwms_lua::Result<()> {
     lua.globals().set("__events", lua.create_table()?)?;
     lua.globals().set(
         "registerForEvent",
-        lua.create_function(|lua, (ev, cb): (String, bwms_lua::Function)| {
-            let events: bwms_lua::Table = lua.globals().get("__events")?;
-            let list: bwms_lua::Table = match events.get::<Option<bwms_lua::Table>>(ev.as_str())? {
-                Some(t) => t,
-                None => {
-                    let t = lua.create_table()?;
-                    events.set(ev.as_str(), &t)?;
-                    t
-                }
-            };
-            list.push(cb)?;
-            Ok(())
-        })?,
+        lua.create_function(|lua, (ev, cb): (String, bwms_lua::Function)| registrar_evento(lua, &ev, cb, None))?,
     )?;
     lua.globals().set(
         "print",
@@ -1234,6 +1319,19 @@ fn decode_arg(lua: &bwms_lua::Lua, raw: u64, tcname: u64) -> bwms_lua::Value {
                 return bwms_lua::Value::UserData(ud);
             }
         }
+        if tcname == cname("gameinputScriptListenerAction") || tcname == cname("ListenerAction") {
+            // O evento de input do motor entrega esta struct de 8 bytes por valor.
+            // GetName/GetValue recebem a struct; interpretar o conteúdo como Handle perde o tipo.
+            let tipo = unsafe { ponte::tipo_por_nome("gameinputScriptListenerAction").or_else(|| ponte::tipo_por_nome("ListenerAction")) };
+            if let Some(ponte::Tipo(tipo)) = tipo {
+                if unsafe { crate::rtti::type_size(tipo) } == 8 {
+                    if let Ok(ud) = lua.create_userdata(ponte::Struct { tipo, bytes: raw.to_le_bytes().to_vec() }) {
+                        return bwms_lua::Value::UserData(ud);
+                    }
+                }
+            }
+            return bwms_lua::Value::Nil;
+        }
         if tcname == cname("Int32")
             || tcname == cname("Int64")
             || tcname == cname("Uint32")
@@ -1483,27 +1581,20 @@ fn io_completo(lua: &bwms_lua::Lua) -> bwms_lua::Result<bwms_lua::Table> {
 }
 
 /// Roda o `init.lua` de um mod no ambiente dele ([`ambiente_do_mod`]) e guarda o `return` em `__mods[name]` (o que o `GetMod(name)` devolve).
-pub unsafe fn run_mod(name: &str, code: &str, dir: &std::path::Path) {
+unsafe fn run_mod(name: &str, code: &str, dir: &std::path::Path) -> bwms_lua::Result<()> {
     let mut g = LUA.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(lua) = lock_init(&mut g) {
-        let r: bwms_lua::Result<()> = (|| {
-            let env = ambiente_do_mod(lua, dir)?;
-            let ret: bwms_lua::Value = lua.load(code).set_name(format!("@{name}/init.lua")).set_environment(env).call(())?;
-            let mods: bwms_lua::Table = match lua.globals().get::<bwms_lua::Value>("__mods")? {
-                bwms_lua::Value::Table(t) => t,
-                _ => {
-                    let t = lua.create_table()?;
-                    lua.globals().set("__mods", &t)?;
-                    t
-                }
-            };
-            mods.set(name, ret)?;
-            Ok(())
-        })();
-        if let Err(e) = r {
-            erro_de_mod(&format!("mod '{name}'"), &e);
+    let lua = lock_init(&mut g).ok_or_else(|| bwms_lua::Error::RuntimeError("Lua indisponível".into()))?;
+    let env = ambiente_do_mod(lua, dir)?;
+    let ret: bwms_lua::Value = lua.load(code).set_name(format!("@{name}/init.lua")).set_environment(env).call(())?;
+    let mods: bwms_lua::Table = match lua.globals().get::<bwms_lua::Value>("__mods")? {
+        bwms_lua::Value::Table(t) => t,
+        _ => {
+            let t = lua.create_table()?;
+            lua.globals().set("__mods", &t)?;
+            t
         }
-    }
+    };
+    mods.set(name, ret)
 }
 
 /// Caminho de arquivo do mod: relativo à pasta dele, sem sair dela (absoluto e `..` recusados): o `io` de cada mod fica restrito.
@@ -1618,6 +1709,288 @@ fn carregar_no_ambiente(lua: &bwms_lua::Lua, codigo: Vec<u8>, nome: String, env:
     })
 }
 
+// O onInit também recebe o jogador temporário do menu. Na 2.51, o Observe do
+// QuestTracker pode não chegar ao executor, deixando o onUpdate da câmera inativo.
+fn camera_do_jb(lua: &bwms_lua::Lua) -> bwms_lua::Result<Option<bwms_lua::Table>> {
+    let Some(meta) = lua.globals().metatable() else { return Ok(None) };
+    meta.get(CHAVE_DA_CAMERA_JB)
+}
+
+fn ajustar_sessao_do_jb(lua: &bwms_lua::Lua, pregame: bool) -> bwms_lua::Result<()> {
+    if let Some(jb) = camera_do_jb(lua)? {
+        jb.set("isInitialized", !pregame)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn jogador_anexado(pregame: bool) {
+    let g = LUA.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(estado) = g.as_ref() {
+        if let Err(erro) = ajustar_sessao_do_jb(&estado.0, pregame) {
+            erro_de_mod("JB: sessão", &erro);
+        }
+    }
+}
+
+#[test]
+fn jb_separa_o_jogador_do_menu_do_jogador_da_partida() {
+    let lua = bwms_lua::Lua::new();
+    let meta = lua.create_table().expect("metatable");
+    lua.globals().set_metatable(Some(meta.clone()));
+    ajustar_sessao_do_jb(&lua, false).expect("sem JB");
+    let jb = lua.create_table().expect("JB");
+    meta.set(CHAVE_DA_CAMERA_JB, &jb).expect("registro");
+    jb.set("weaponOverride", false).expect("modo de câmera");
+    for pregame in [true, false, false, true, false] {
+        ajustar_sessao_do_jb(&lua, pregame).expect("sessão");
+        assert_eq!(jb.get::<bool>("isInitialized").expect("inicialização"), !pregame);
+        assert!(!jb.get::<bool>("weaponOverride").expect("modo preservado"));
+    }
+    assert!(lua.globals().get::<V>(CHAVE_DA_CAMERA_JB).expect("globais").is_nil());
+}
+
+// Na saída, o GetPlayer global já devolve nil enquanto o último puppet capturado ainda existe.
+fn atualizacao_do_jb(lua: &bwms_lua::Lua, jb: bwms_lua::Table, callback: bwms_lua::Function) -> bwms_lua::Result<bwms_lua::Function> {
+    let base: f64 = jb.get("offset")?;
+    lua.create_function(move |lua, delta: f64| {
+        if !jb.get::<Option<bool>>("isInitialized")?.unwrap_or(false) {
+            return Ok(());
+        }
+        let buscar_jogador: bwms_lua::Function = lua.globals().get("GetPlayer")?;
+        let jogador: V = buscar_jogador.call(())?;
+        if jogador.is_nil() {
+            return Ok(());
+        }
+        let ativa = jb.get::<bool>("isTppEnabled")? && !jb.get::<bool>("inCar")? && !jb.get::<bool>("inScene")?;
+        let atual: f64 = jb.get("offset")?;
+        let altura = if ativa {
+            let ps: V = metodo_do_jb(&jogador, "GetPuppetPS")?.call(jogador)?;
+            let agachado = !ps.is_nil() && metodo_do_jb(&ps, "IsCrouch")?.call::<Option<bool>>(ps)?.unwrap_or(false);
+            altura_do_jb(base, atual, agachado, delta)
+        } else {
+            base
+        };
+        if altura != atual {
+            jb.set("offset", altura)?;
+        }
+        callback.call::<()>(delta)
+    })
+}
+
+// Na 2.51 o slot Head desce de 1,603 m para 1,044 m. O deslocamento é relativo
+// ao pivô do JB, sem alterar a posição nem a rotação que o mod salva por câmera.
+fn altura_do_jb(base: f64, atual: f64, agachado: bool, delta: f64) -> f64 {
+    let alvo = if agachado { base - 0.56 } else { base };
+    let passo = 2.8 * delta.max(0.0);
+    atual + (alvo - atual).clamp(-passo, passo)
+}
+
+#[test]
+fn jb_compensa_agachamento_sem_acumular_deslocamento() {
+    for base in [1.7, 1.9] {
+        let mut altura = base;
+        for _ in 0..3 {
+            assert_eq!(altura_do_jb(base, altura, true, 0.0), base);
+            altura = altura_do_jb(base, altura, true, 0.1);
+            assert!((altura - (base - 0.28)).abs() < 1e-6);
+            for _ in 0..30 {
+                altura = altura_do_jb(base, altura, true, 0.016);
+            }
+            assert_eq!(altura, base - 0.56);
+            altura = altura_do_jb(base, altura, false, 0.25);
+            assert_eq!(altura, base);
+        }
+    }
+}
+
+#[test]
+fn jb_espera_jogador_vivo_e_repassa_o_delta_na_volta() {
+    let lua = bwms_lua::Lua::new();
+    let cb = lua.create_function(|lua, dt: f64| lua.globals().set("delta", dt)).expect("callback");
+    let jb = lua.create_table().expect("câmera");
+    jb.set("offset", 1.7).expect("altura");
+    jb.set("isInitialized", true).expect("sessão");
+    jb.set("isTppEnabled", false).expect("câmera desligada");
+    let atualizar = atualizacao_do_jb(&lua, jb, cb).expect("atualização");
+    let jogador = lua.create_function(|lua, ()| lua.globals().get::<V>("jogador")).expect("busca");
+    lua.globals().set("GetPlayer", jogador).expect("global");
+    for (presente, dt, esperado) in [(false, 0.01, None), (true, 0.02, Some(0.02)), (false, 0.03, Some(0.02)), (true, 0.04, Some(0.04))] {
+        let valor = if presente { V::Table(lua.create_table().expect("jogador")) } else { V::Nil };
+        lua.globals().set("jogador", valor).expect("mundo");
+        atualizar.call::<()>(dt).expect("atualizar");
+        assert_eq!(lua.globals().get::<Option<f64>>("delta").expect("delta"), esperado);
+    }
+}
+
+fn revisao_dos_anexos_do_jb(dir: &std::path::Path, arq: &std::path::Path, codigo: &[u8]) -> bool {
+    revisao_do_jb(dir, arq, codigo, "classes/Attachment.lua", 0x0556a7f285d484da)
+}
+
+fn revisao_do_jb(dir: &std::path::Path, arq: &std::path::Path, codigo: &[u8], arquivo: &str, hash: u64) -> bool {
+    // As correções são específicas da revisão conhecida do JB.
+    dir.file_name().and_then(|p| p.to_str()) == Some("jb_third_person_mod")
+        && arq.strip_prefix(dir).ok() == Some(std::path::Path::new(arquivo))
+        && bwms_primitives::fnv1a64(codigo) == hash
+}
+
+// Na Steam 2.51 o evento não expõe playerController. O próprio jogo envia o evento
+// ao jogador sem preencher o campo. Preservamos a quebra de linha para os erros do mod.
+fn ajustar_evento_tpp_do_jb(fonte: &mut String, build: crate::GameBuild) {
+    let atribuicao = "tpp.playerController = Game.GetPlayer()";
+    if build == crate::GameBuild::Steam251 {
+        if let Some(inicio) = fonte.find(atribuicao) {
+            fonte.replace_range(inicio..inicio + atribuicao.len(), "");
+        }
+    }
+}
+
+fn ajustar_inicio_do_jb(nome: &str, fonte: &mut String, build: crate::GameBuild) {
+    if nome == "jb_third_person_mod" && matches!(bwms_primitives::fnv1a64(fonte.as_bytes()), 0xa53e25f9c766a4cb | 0x2b890b61973b29cc) {
+        ajustar_evento_tpp_do_jb(fonte, build);
+    }
+}
+
+fn rotacao_corrigida_do_jb(dir: &std::path::Path, arq: &std::path::Path, codigo: &[u8], build: crate::GameBuild) -> Option<Vec<u8>> {
+    let fonte = std::str::from_utf8(codigo).ok()?;
+    let fonte = if revisao_do_jb(dir, arq, codigo, "classes/JB.lua", 0x0f72e624989e60f2) {
+        let (antes, metodo) = fonte.split_once("function JB:RotateQuaternion(")?;
+        let (_, depois) = metodo.split_once("\r\nend")?;
+        // Yaw em torno da vertical do mundo e pitch em torno do eixo local.
+        let antes = antes
+            .replace("self:RotateQuaternion(quat, delta_quatX)", "self:RotateQuaternion(delta_quatX, quat)")
+            .replace("not JB.inScene and not JB.inCar", "not self.inScene and not self.inCar");
+        format!("{antes}{ROTACAO_DO_JB}{depois}")
+    } else if revisao_do_jb(dir, arq, codigo, "classes/JB.lua", 0xf646d9c1cc5a9885) {
+        // A variante local já tem a composição de quaternion corrigida.
+        fonte.to_owned()
+    } else {
+        return None;
+    };
+    // Em FPP a câmera TPP fica na origem do jogador. O raio até o chão encurta o zoom
+    // e o JB acaba gravando esse valor na câmera. Preserve o quadro em que a arma troca a perspectiva.
+    let fonte = fonte
+        .replacen("local PlayerSystem = Game.GetPlayerSystem()", "local tppAtiva = self.isTppEnabled\r\n    local PlayerSystem = Game.GetPlayerSystem()", 1)
+        .replace("if self.collisions.down then", "if tppAtiva and self.collisions.down then")
+        .replace("if self.collisions.back and", "if tppAtiva and self.collisions.back and")
+        .replace("if self.camViews[self.camActive].pos.y < 0 then", "if tppAtiva and self.camViews[self.camActive].pos.y < 0 then")
+        .replace("self:Zoom(-0.1)", "self:Zoom(-math.min(0.1, self.collisions.zoomedIn))")
+        .replace("self.collisions.zoomedIn - 0.1", "math.max(0, self.collisions.zoomedIn - 0.1)");
+    // O lock e o gatilho 360 já aplicam a inclinação no primeiro ramo.
+    let movimento_direto = "not self.directionalMovement and self.isTppEnabled and not self.inScene and not self.inCar";
+    let fonte = fonte.replacen("local isDirectMovement = false", &format!("local isDirectMovement = {movimento_direto}"), 1);
+    let separado = format!("\r\n    end\r\n\r\n    if {movimento_direto} then\r\n        isDirectMovement = true");
+    let (antes, depois) = fonte.split_once(&separado)?;
+    let mut fonte = format!("{antes}\r\n    elseif isDirectMovement then{depois}");
+    ajustar_evento_tpp_do_jb(&mut fonte, build);
+    Some(fonte.into_bytes())
+}
+
+// Produto de Hamilton. O componente escalar subtrai o produto escalar dos vetores.
+const ROTACAO_DO_JB: &str = r#"function JB:RotateQuaternion(a, b)
+    return Quaternion.new(
+        a.r * b.i + a.i * b.r + a.j * b.k - a.k * b.j,
+        a.r * b.j + a.j * b.r + a.k * b.i - a.i * b.k,
+        a.r * b.k + a.k * b.r + a.i * b.j - a.j * b.i,
+        a.r * b.r - a.i * b.i - a.j * b.j - a.k * b.k
+    )
+end"#;
+
+fn metodo_do_jb(obj: &V, nome: &str) -> bwms_lua::Result<bwms_lua::Function> {
+    match obj {
+        V::Table(t) => t.get(nome),
+        V::UserData(u) => u.get(nome),
+        _ => Err(bwms_lua::Error::RuntimeError(format!("JB: objeto inválido para {nome}"))),
+    }
+}
+
+fn item_no_slot_do_jb(env: &bwms_lua::Table, slot: &str) -> bwms_lua::Result<Option<(V, V, V)>> {
+    use bwms_lua::{Function, Table};
+
+    let jogo: Table = env.get("Game")?;
+    let jogador: V = jogo.get::<Function>("GetPlayer")?.call(())?;
+    let transacao: V = jogo.get::<Function>("GetTransactionSystem")?.call(())?;
+    if jogador.is_nil() || transacao.is_nil() {
+        return Ok(None);
+    }
+    let tweakdb: Table = env.get("TweakDBID")?;
+    let slot: V = tweakdb.get::<Function>("new")?.call(slot)?;
+    let item: V = metodo_do_jb(&transacao, "GetItemInSlot")?.call((transacao.clone(), jogador.clone(), slot))?;
+    Ok((!item.is_nil()).then_some((transacao, jogador, item)))
+}
+
+fn arma_do_jb(item: &V) -> bool {
+    let V::UserData(item) = item else { return false };
+    let Ok(handle) = item.borrow::<Handle>() else { return false };
+    let Some(reg) = crate::registry() else { return false };
+    unsafe {
+        let arma = reg.script_class(crate::cname::cname("WeaponObject"));
+        crate::register::class_is_kind_of(classe_do_objeto(handle.0, handle.1), arma)
+    }
+}
+
+fn ajustar_deteccao_de_arma_do_jb(
+    lua: &bwms_lua::Lua,
+    env: &bwms_lua::Table,
+    anexo: &bwms_lua::Table,
+    e_arma: impl Fn(&V) -> bool + 'static,
+) -> bwms_lua::Result<()> {
+    let original: bwms_lua::Function = anexo.get("HasWeaponActive")?;
+    let env = env.clone();
+    let arma_ativa = lua.create_function(move |_, anexo: V| {
+        if original.call::<bool>(anexo)? {
+            return Ok(true);
+        }
+        // A mão esquerda também recebe itens que não são WeaponObject.
+        Ok(item_no_slot_do_jb(&env, "AttachmentSlots.WeaponLeft")?.is_some_and(|(_, _, item)| e_arma(&item)))
+    })?;
+    anexo.set("HasWeaponActive", arma_ativa)
+}
+
+fn ajustar_aparencia_do_jb(lua: &bwms_lua::Lua, env: &bwms_lua::Table, anexo: &bwms_lua::Table) -> bwms_lua::Result<()> {
+    let env = env.clone();
+
+    // Em Lua, todo número é verdadeiro. O teste aritmético do JB reaplica até nomes sem sufixo FPP/TPP.
+    let trocar = lua.create_function(move |lua, (_, slot, perspectiva): (V, String, String)| {
+        let (sufixo, novo_sufixo) = match perspectiva.as_str() {
+            "FPP" => ("&TPP", "&FPP"),
+            "TPP" => ("&FPP", "&TPP"),
+            _ => return Ok(()),
+        };
+        let Some((transacao, jogador, item)) = item_no_slot_do_jb(&env, &slot)? else {
+            return Ok(());
+        };
+        let id: V = metodo_do_jb(&item, "GetItemID")?.call(item)?;
+        let aparencia: V = metodo_do_jb(&transacao, "GetItemAppearance")?.call((transacao.clone(), jogador.clone(), id.clone()))?;
+        let V::UserData(aparencia) = aparencia else {
+            return Ok(());
+        };
+        let Ok(cname) = aparencia.borrow::<CName>() else {
+            return Ok(());
+        };
+        let Some(nome) = nome_do_cname(cname.0) else {
+            return Ok(());
+        };
+
+        let mut novo_nome = String::new();
+        let mut fim = 0;
+        for (inicio, _) in nome.match_indices(sufixo) {
+            let apos = inicio + sufixo.len();
+            if matches!(nome.as_bytes().get(apos), None | Some(b'&' | b'%')) {
+                novo_nome.push_str(&nome[fim..inicio]);
+                novo_nome.push_str(novo_sufixo);
+                fim = apos;
+            }
+        }
+        if fim == 0 {
+            return Ok(());
+        }
+        novo_nome.push_str(&nome[fim..]);
+        let novo_cname = lua.create_userdata(CName(crate::cname::intern(&novo_nome)))?;
+        metodo_do_jb(&transacao, "ChangeItemAppearanceByName")?.call((transacao, jogador, id, novo_cname))
+    })?;
+    anexo.set("TurnToPerspective", trocar)
+}
+
 /// Ambiente de um mod: lê os globais por `__index` e guarda os globais do mod nele, com `require`, `io.open`/`io.lines`, `os.remove`/
 /// `os.rename`, `dofile` e `dir` presos à pasta do mod (o sandbox de cada mod).
 fn ambiente_do_mod(lua: &bwms_lua::Lua, dir: &std::path::Path) -> bwms_lua::Result<bwms_lua::Table> {
@@ -1625,6 +1998,17 @@ fn ambiente_do_mod(lua: &bwms_lua::Lua, dir: &std::path::Path) -> bwms_lua::Resu
     let meta = lua.create_table()?;
     meta.set("__index", lua.globals())?;
     env.set_metatable(Some(meta));
+    let pasta = dir.to_path_buf();
+    env.set("registerForEvent", lua.create_function(move |lua, (ev, cb): (String, bwms_lua::Function)| {
+        let mut cb = cb;
+        if ev == "onUpdate" && pasta.file_name().is_some_and(|p| p == "jb_third_person_mod") {
+            if let Some(jb) = camera_do_jb(lua)? {
+                cb = atualizacao_do_jb(lua, jb, cb)?;
+            }
+        }
+        registrar_evento(lua, &ev, cb, Some(&pasta))
+    })?)?;
+    registrar_atalhos(lua, &env, Some(dir))?;
     let carregados = lua.create_table()?;
 
     // `require` devolve `(módulo, erro)`, sem levantar erro: mod testa o `nil`. Módulo em carga responde `nil` (corta `require` circular).
@@ -1648,6 +2032,10 @@ fn ambiente_do_mod(lua: &bwms_lua::Lua, dir: &std::path::Path) -> bwms_lua::Resu
                 return Ok((V::Nil, V::Nil));
             }
             let codigo = std::fs::read(&arq).map_err(bwms_lua::Error::external)?;
+            let corrigir_anexos = revisao_dos_anexos_do_jb(&d, &arq, &codigo);
+            let correcao = rotacao_corrigida_do_jb(&d, &arq, &codigo, crate::game_build());
+            let camera_jb = correcao.is_some();
+            let codigo = correcao.unwrap_or(codigo);
             let (f, erro) = carregar_no_ambiente(lua, codigo, format!("@{chave}"), &e)?;
             let V::Function(f) = f else {
                 erro_de_mod(&format!("módulo '{nome}'"), &bwms_lua::Error::RuntimeError(erro.to_string()?));
@@ -1658,6 +2046,15 @@ fn ambiente_do_mod(lua: &bwms_lua::Lua, dir: &std::path::Path) -> bwms_lua::Resu
             em_carga.set(chave.as_str(), V::Nil)?;
             match r {
                 Ok(v) => {
+                    if let (true, V::Table(jb)) = (camera_jb, &v) {
+                        // Mesma proteção do io. A referência só vale para o estado Lua deste carregamento.
+                        let meta = lua.globals().metatable().ok_or_else(|| bwms_lua::Error::RuntimeError("globais sem metatable".into()))?;
+                        meta.set(CHAVE_DA_CAMERA_JB, jb)?;
+                    }
+                    if let (true, V::Table(anexo)) = (corrigir_anexos, &v) {
+                        ajustar_aparencia_do_jb(lua, &e, anexo)?;
+                        ajustar_deteccao_de_arma_do_jb(lua, &e, anexo, arma_do_jb)?;
+                    }
                     let v = if v.is_nil() { V::Boolean(true) } else { v };
                     c.set(chave.as_str(), v.clone())?;
                     Ok((v, V::Nil))
@@ -1786,26 +2183,9 @@ pub unsafe fn run_event(name: &str) {
     if g.is_none() {
         return;
     }
-    let delta = if name == "onUpdate" { next_update_delta() } else { 0.0 };
+    let delta = (name == "onUpdate").then(next_update_delta);
     if let Some(lua) = lock_init(&mut g) {
-        let r: bwms_lua::Result<()> = (|| {
-            let events: bwms_lua::Table = lua.globals().get("__events")?;
-            if let Some(list) = events.get::<Option<bwms_lua::Table>>(name)? {
-                for cb in list.sequence_values::<bwms_lua::Function>().flatten() {
-                    // erro de UM callback NÃO pode abortar os outros mods — loga e segue.
-                    let res = if name == "onUpdate" {
-                        cb.call::<()>(delta)
-                    } else {
-                        cb.call::<()>(())
-                    };
-                    if let Err(e) = res {
-                        erro_de_mod(&format!("evento '{name}'"), &e);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
+        if let Err(e) = executar_evento(lua, name, delta) {
             erro_de_mod(&format!("evento '{name}'"), &e);
         }
     }
@@ -1832,18 +2212,7 @@ pub unsafe fn run_event_draw() {
         return;
     }
     if let Some(lua) = lock_init(&mut g) {
-        let r: bwms_lua::Result<()> = (|| {
-            let events: bwms_lua::Table = lua.globals().get("__events")?;
-            if let Some(list) = events.get::<Option<bwms_lua::Table>>("onDraw")? {
-                for cb in list.sequence_values::<bwms_lua::Function>().flatten() {
-                    if let Err(e) = cb.call::<()>(()) {
-                        erro_de_mod("evento 'onDraw'", &e);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = r {
+        if let Err(e) = executar_evento(lua, "onDraw", None) {
             erro_de_mod("evento 'onDraw'", &e);
         }
     }
@@ -2151,19 +2520,54 @@ unsafe fn lista_de_cnames(cns: &[u64]) -> [u8; 16] {
     lista
 }
 
-/// Teclas com `registerHotkey` e com `registerInput`, e o que o `sendEvent` pegou delas até o próximo tick.
-static TECLAS_DE_HOTKEY: Mutex<Vec<(char, String)>> = Mutex::new(Vec::new());
-static TECLAS_DE_INPUT: Mutex<Vec<char>> = Mutex::new(Vec::new());
-static TECLAS_APERTADAS: Mutex<Vec<(char, bool)>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum TeclaLua {
+    Caractere(char),
+    Funcao(u8),
+}
 
-fn hotkey_register_char(c: char, id: &str) {
+fn tecla_da_configuracao(texto: &str) -> Option<TeclaLua> {
+    let mut chars = texto.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        return Some(TeclaLua::Caractere(c));
+    }
+    let tecla = texto.trim().strip_prefix(['F', 'f'])?.parse::<u8>().ok()?;
+    (1..=12).contains(&tecla).then_some(TeclaLua::Funcao(tecla))
+}
+
+fn tecla_do_appkit(codigo_do_jogo: i32, caractere: Option<char>) -> Option<TeclaLua> {
+    if (112..=123).contains(&codigo_do_jogo) {
+        return Some(TeclaLua::Funcao((codigo_do_jogo - 111) as u8));
+    }
+    caractere.map(TeclaLua::Caractere)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EventoDeTecla {
+    Pressionada,
+    Repetida,
+    Solta,
+}
+
+impl EventoDeTecla {
+    fn dispara_atalho(self) -> bool {
+        self == Self::Pressionada
+    }
+}
+
+/// Teclas com `registerHotkey` e com `registerInput`, e o que o `sendEvent` pegou delas até o próximo tick.
+static TECLAS_DE_HOTKEY: Mutex<Vec<(TeclaLua, String)>> = Mutex::new(Vec::new());
+static TECLAS_DE_INPUT: Mutex<Vec<TeclaLua>> = Mutex::new(Vec::new());
+static TECLAS_APERTADAS: Mutex<Vec<(TeclaLua, EventoDeTecla)>> = Mutex::new(Vec::new());
+
+fn hotkey_register(c: TeclaLua, id: &str) {
     let mut g = TECLAS_DE_HOTKEY.lock().unwrap_or_else(|e| e.into_inner());
     if !g.iter().any(|(t, i)| *t == c && i == id) {
         g.push((c, id.to_string()));
     }
 }
 
-fn input_register_char(c: char) {
+fn input_register(c: TeclaLua) {
     let mut g = TECLAS_DE_INPUT.lock().unwrap_or_else(|e| e.into_inner());
     if !g.contains(&c) {
         g.push(c);
@@ -2171,30 +2575,107 @@ fn input_register_char(c: char) {
 }
 
 /// Tecla do `sendEvent` (main thread): guarda só as que algum mod registrou; o tick despacha. Fila com teto pra quadro sem tick.
-pub(crate) fn tecla(c: char, apertada: bool) {
+pub(crate) fn tecla(codigo_do_jogo: i32, caractere: Option<char>, evento: EventoDeTecla) {
+    let Some(c) = tecla_do_appkit(codigo_do_jogo, caractere) else { return };
     let registrada = TECLAS_DE_INPUT.lock().is_ok_and(|g| g.contains(&c))
-        || (apertada && TECLAS_DE_HOTKEY.lock().is_ok_and(|g| g.iter().any(|(t, _)| *t == c)));
+        || (evento.dispara_atalho() && TECLAS_DE_HOTKEY.lock().is_ok_and(|g| g.iter().any(|(t, _)| *t == c)));
     if !registrada {
         return;
     }
     if let Ok(mut g) = TECLAS_APERTADAS.lock() {
-        if g.len() < 64 {
-            g.push((c, apertada));
-        }
+        enfileirar_tecla(&mut g, c, evento);
     }
 }
 
-/// No tick (thread do jogo): dispara `registerHotkey` no aperto e `registerInput` no aperto e na soltura.
-pub(crate) unsafe fn despachar_teclas() {
-    let fila = TECLAS_APERTADAS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
-    for (c, apertada) in fila {
-        if apertada && TECLAS_DE_HOTKEY.lock().is_ok_and(|g| g.iter().any(|(t, _)| *t == c)) {
-            fire_hotkey(c);
-        }
-        if TECLAS_DE_INPUT.lock().is_ok_and(|g| g.contains(&c)) {
-            fire_input(c, apertada);
-        }
+fn enfileirar_tecla(fila: &mut Vec<(TeclaLua, EventoDeTecla)>, tecla: TeclaLua, evento: EventoDeTecla) {
+    if fila.len() < 64
+        || (evento == EventoDeTecla::Solta
+            && fila.iter().rev().find(|(outra, _)| *outra == tecla).is_none_or(|(_, ultimo)| *ultimo != EventoDeTecla::Solta))
+    {
+        // Mesmo sem tick, a soltura de um input mantido precisa chegar ao mod.
+        // Com a fila cheia, cabe no máximo uma soltura extra por tecla registrada.
+        fila.push((tecla, evento));
     }
+}
+
+#[test]
+fn fila_cheia_ainda_entrega_a_soltura_dos_inputs_lua() {
+    let tecla = TeclaLua::Funcao(8);
+    let outra = TeclaLua::Funcao(9);
+    let mut fila = vec![(tecla, EventoDeTecla::Repetida); 64];
+    enfileirar_tecla(&mut fila, outra, EventoDeTecla::Pressionada);
+    assert_eq!(fila.len(), 64);
+    enfileirar_tecla(&mut fila, tecla, EventoDeTecla::Solta);
+    enfileirar_tecla(&mut fila, tecla, EventoDeTecla::Solta);
+    enfileirar_tecla(&mut fila, outra, EventoDeTecla::Solta);
+    assert_eq!(&fila[64..], [(tecla, EventoDeTecla::Solta), (outra, EventoDeTecla::Solta)]);
+}
+
+#[test]
+fn tecla_de_funcao_na_configuracao_casa_com_evento_mac() {
+    let configurada = tecla_da_configuracao("F8");
+    assert_eq!(configurada, Some(TeclaLua::Funcao(8)));
+    let f8 = crate::entrada::map_macos_keycode_to_einputkey(100, None);
+    assert_eq!(tecla_do_appkit(f8, None), configurada);
+    let letra = crate::entrada::map_macos_keycode_to_einputkey(3, Some('f'));
+    assert_eq!(tecla_do_appkit(letra, Some('f')), tecla_da_configuracao("f"));
+    assert_ne!(tecla_do_appkit(letra, Some('f')), configurada);
+    assert!(tecla_da_configuracao("F99").is_none());
+}
+
+#[test]
+fn repeticao_e_soltura_nao_ativam_o_hotkey() {
+    use EventoDeTecla::{Pressionada, Repetida, Solta};
+
+    let caractere = 'Ḃ';
+    let chave = TeclaLua::Caractere(caractere);
+    hotkey_register(chave, "__bwms_teste_repeticao");
+    for evento in [Pressionada, Repetida, Solta] {
+        tecla(0, Some(caractere), evento);
+    }
+    let drenar = || {
+        let mut fila = TECLAS_APERTADAS.lock().unwrap();
+        let eventos = fila.iter().filter(|(c, _)| *c == chave).map(|(_, e)| *e).collect::<Vec<_>>();
+        fila.retain(|(c, _)| *c != chave);
+        eventos
+    };
+    assert_eq!(drenar(), [Pressionada]);
+
+    input_register(chave);
+    for evento in [Pressionada, Repetida, Solta] {
+        tecla(0, Some(caractere), evento);
+    }
+    let recebidos = drenar();
+    TECLAS_DE_HOTKEY.lock().unwrap().retain(|(c, _)| *c != chave);
+    TECLAS_DE_INPUT.lock().unwrap().retain(|c| *c != chave);
+    assert_eq!(recebidos, [Pressionada, Repetida, Solta]);
+    assert_eq!(recebidos.into_iter().filter(|e| e.dispara_atalho()).count(), 1);
+}
+
+/// No tick: registerHotkey recebe só o primeiro aperto. registerInput mantém aperto, repetição e soltura.
+fn despachar_teclas() {
+    // onDraw usa a mesma VM. Deixe a fila para o próximo tick se o Lua estiver ocupado.
+    let Ok(estado) = LUA.try_lock() else { return };
+    let Some(lua) = estado.as_ref().map(|s| &s.0) else { return };
+    let fila = TECLAS_APERTADAS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
+    for (c, evento) in fila {
+        if evento.dispara_atalho() {
+            chamar_atalhos_da_tecla(lua, c);
+        }
+        chamar_input(lua, c, evento != EventoDeTecla::Solta);
+    }
+}
+
+#[test]
+fn lua_ocupado_preserva_os_eventos_ate_o_proximo_tick() {
+    let tecla = TeclaLua::Caractere('⌁');
+    let ocupada = LUA.lock().unwrap();
+    TECLAS_APERTADAS.lock().unwrap().push((tecla, EventoDeTecla::Solta));
+    despachar_teclas();
+    let mut fila = TECLAS_APERTADAS.lock().unwrap();
+    let indice = fila.iter().position(|(outra, _)| *outra == tecla).expect("soltura preservada");
+    assert_eq!(fila.remove(indice), (tecla, EventoDeTecla::Solta));
+    drop(ocupada);
 }
 
 /// Flat escalar do TweakDB vivo como valor Lua, pelo tipo do flat; `nil` pra flat ausente ou não escalar.
@@ -2250,7 +2731,7 @@ fn texto_de_flat(v: &bwms_lua::Value) -> Option<String> {
     })
 }
 
-const PASTA_DOS_MODS_LUA: &str = "bin/x64/plugins/cyber_engine_tweaks/mods";
+pub(crate) const PASTA_DOS_MODS_LUA: &str = "bin/x64/plugins/cyber_engine_tweaks/mods";
 
 /// Pastas dos mods Lua (a que tem `init.lua`): as da árvore do jogo e as de `Mods/<mod>/`, onde o usuário solta o zip do mod. Nome repetido carrega
 /// uma vez, a da árvore do jogo primeiro.
@@ -2259,7 +2740,8 @@ fn pastas_de_mods() -> Vec<std::path::PathBuf> {
     let jogo = std::path::Path::new(&g);
     let mut raizes = vec![jogo.join(PASTA_DOS_MODS_LUA)];
     if let Ok(rd) = std::fs::read_dir(jogo.join("Mods")) {
-        let mut mods: Vec<_> = rd.flatten().map(|e| e.path().join(PASTA_DOS_MODS_LUA)).collect();
+        let recusados = bwms_primitives::instalacao::apply::ler_pasta_mods(jogo).frameworks_windows;
+        let mut mods: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| !recusados.contains_key(p)).map(|p| p.join(PASTA_DOS_MODS_LUA)).collect();
         mods.sort();
         raizes.extend(mods);
     }
@@ -2283,13 +2765,19 @@ unsafe fn carregar_mods() -> usize {
     let mut n = 0;
     for p in &pastas {
         let nome = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        match std::fs::read_to_string(p.join("init.lua")) {
-            Ok(src) => {
-                run_mod(&nome, &src, p);
+        let resultado = std::fs::read_to_string(p.join(diagnostico::INIT))
+            .map_err(bwms_lua::Error::external)
+            .and_then(|mut src| {
+                ajustar_inicio_do_jb(&nome, &mut src, crate::game_build());
+                run_mod(&nome, &src, p)
+            });
+        match resultado {
+            Ok(()) => {
+                diagnostico::iniciou(p);
                 n += 1;
                 crate::veredito_dev!("[lua] mod carregado: {nome}");
             }
-            Err(e) => crate::log(&format!("[lua] {nome}: init.lua ilegível ({e})")),
+            Err(e) => diagnostico::falhou(p, diagnostico::INIT, &e),
         }
     }
     if n > 0 {
@@ -2338,6 +2826,8 @@ pub(crate) unsafe fn tick(reg: &Registry, em_gameplay: bool) {
     if em_gameplay && na_hora.unwrap_or(false) {
         run_event("onUpdate");
     }
+    // A publicação lê arquivos e atualiza o overlay. Faça no tick, fora da trava do Lua e da thread de desenho.
+    diagnostico::publicar_se_mudou();
 }
 
 #[cfg(all(test, feature = "devtools"))]
@@ -2346,6 +2836,93 @@ mod testes_com_mods_reais;
 #[cfg(test)]
 mod testes_da_api_lua {
     use super::*;
+
+    #[test]
+    fn falhas_dos_eventos_sao_atribuidas_aos_dois_mods() {
+        let lua = bwms_lua::Lua::new();
+        setup_api(&lua).expect("API");
+        let a = std::path::Path::new("/fixture-lua/Mods/A");
+        let b = std::path::Path::new("/fixture-lua/Mods/B");
+        let env_a = ambiente_do_mod(&lua, a).expect("ambiente A");
+        let env_b = ambiente_do_mod(&lua, b).expect("ambiente B");
+        lua.load("registerForEvent('onUpdate', function() error('falha A') end)")
+            .set_environment(env_a).exec().expect("registrar A");
+        for _ in 0..6 {
+            executar_evento(&lua, "onUpdate", Some(0.016)).expect("atualizar A");
+        }
+        lua.load("registerForEvent('onUpdate', function() error('falha B') end); registerForEvent('onUpdate', function(dt) chegou = dt end)")
+            .set_environment(env_b.clone()).exec().expect("registrar B");
+        executar_evento(&lua, "onUpdate", Some(0.016)).expect("atualizar A e B");
+        let diagnosticos = diagnostico::copiar();
+        assert!(diagnosticos[a]["onUpdate"].contains("falha A"));
+        assert!(diagnosticos[b]["onUpdate"].contains("falha B"));
+        assert_eq!(env_b.get::<f64>("chegou").expect("callback seguinte"), 0.016);
+    }
+
+    #[test]
+    fn falhas_das_teclas_lua_aparecem_no_mod_que_registrou() {
+        let lua = bwms_lua::Lua::new();
+        setup_api(&lua).expect("API");
+        let a = Path::new("/fixture-teclas/Mods/A");
+        let b = Path::new("/fixture-teclas/Mods/B");
+        let env_a = ambiente_do_mod(&lua, a).expect("ambiente A");
+        let env_b = ambiente_do_mod(&lua, b).expect("ambiente B");
+        lua.load("registerHotkey('bwms_teste_hotkey_a', 'A', function() error('falha da tecla A') end)")
+            .set_environment(env_a).exec().expect("registrar atalho A");
+        lua.load("registerInput('℧', function(down) pressionou = down; if not down then error('falha da entrada B') end end)")
+            .set_environment(env_b.clone()).exec().expect("registrar entrada B");
+        let tecla = TeclaLua::Caractere('℧');
+
+        assert!(chamar_hotkey(&lua, "bwms_teste_hotkey_a"));
+        chamar_input(&lua, tecla, true);
+        assert!(env_b.get::<bool>("pressionou").expect("key down"));
+        chamar_input(&lua, tecla, false);
+        assert!(!env_b.get::<bool>("pressionou").expect("key up"));
+        let falhas = diagnostico::copiar();
+        assert_eq!(falhas[a].len(), 1);
+        assert!(falhas[a]["registerHotkey 'bwms_teste_hotkey_a'"].contains("falha da tecla A"));
+        assert_eq!(falhas[b].len(), 1);
+        assert!(falhas[b]["registerInput '℧'"].contains("falha da entrada B"));
+        HOTKEYS.lock().unwrap().as_mut().unwrap().remove("bwms_teste_hotkey_a");
+        INPUTS.lock().unwrap().as_mut().unwrap().remove(&tecla);
+    }
+
+    #[test]
+    fn teclas_lua_duplicadas_preservam_o_callback_e_o_dono_mais_recentemente_registrados() {
+        let lua = bwms_lua::Lua::new();
+        setup_api(&lua).expect("API");
+        let anterior = Path::new("/fixture-teclas/Mods/Anterior");
+        let ultimo = Path::new("/fixture-teclas/Mods/Ultimo");
+        let env_anterior = ambiente_do_mod(&lua, anterior).expect("ambiente anterior");
+        let env_ultimo = ambiente_do_mod(&lua, ultimo).expect("ambiente mais recente");
+        let codigo = r#"
+            registerHotkey('bwms_teste_hotkey_duplicada', 'Atalho', function()
+                chamadaHotkey = true
+                error('falha da tecla duplicada')
+            end)
+            registerInput('™', function()
+                chamadaInput = true
+                error('falha da entrada duplicada')
+            end)
+        "#;
+        lua.load(codigo).set_environment(env_anterior.clone()).exec().expect("registrar primeiros callbacks");
+        lua.load(codigo).set_environment(env_ultimo.clone()).exec().expect("substituir callbacks");
+        let tecla = TeclaLua::Caractere('™');
+
+        assert!(chamar_hotkey(&lua, "bwms_teste_hotkey_duplicada"));
+        chamar_input(&lua, tecla, true);
+        for campo in ["chamadaHotkey", "chamadaInput"] {
+            assert!(env_anterior.get::<Option<bool>>(campo).expect("mod anterior").is_none());
+            assert_eq!(env_ultimo.get::<Option<bool>>(campo).expect("mod mais recente"), Some(true));
+        }
+        let falhas = diagnostico::copiar();
+        assert!(!falhas.contains_key(anterior));
+        assert_eq!(falhas[ultimo].len(), 2);
+        assert!(falhas[ultimo]["registerHotkey 'bwms_teste_hotkey_duplicada'"].contains("falha da tecla duplicada"));
+        assert!(falhas[ultimo]["registerInput '™'"].contains("falha da entrada duplicada"));
+        HOTKEYS.lock().unwrap().as_mut().unwrap().remove("bwms_teste_hotkey_duplicada");
+        INPUTS.lock().unwrap().as_mut().unwrap().remove(&tecla);
+    }
 
     /// Os globais que os mods chamam em runtime existem depois do `setup_api` (o `ImGui` é a etapa R2). Os tipos do jogo (`Vector4`,
     /// `Quaternion`, `EulerAngles`) e as funções globais vêm do RTTI pelo metatable dos globais: só existem com o jogo.
@@ -2419,6 +2996,25 @@ mod testes_da_api_lua {
             tostring.call::<String>(lua.create_userdata(TweakDBID(id.to_le_bytes())).expect("ud")).expect("tostring"),
             format!("ToTweakDBID{{ hash = 0x{:08X}, length = 20 }}", id as u32)
         );
+    }
+
+    #[test]
+    fn retorno_de_handle_expirado_nao_volta_como_objeto() {
+        let objeto = [0u64; 2];
+        let vivo = [1u32, 1];
+        let expirado = [0u32, 1];
+        let ptr = objeto.as_ptr() as *mut c_void;
+        let slot = |bloco: u64| {
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&(ptr as u64).to_ne_bytes());
+            bytes[8..].copy_from_slice(&bloco.to_ne_bytes());
+            bytes
+        };
+        assert_eq!(handle_do_retorno(&slot(vivo.as_ptr() as u64)), ptr);
+        assert_eq!(handle_do_retorno(&slot(0)), ptr, "retorno que só escreveu o ponteiro continua compatível");
+        assert!(handle_do_retorno(&slot(expirado.as_ptr() as u64)).is_null());
+        assert!(handle_do_retorno(&slot(1)).is_null(), "bloco ilegível também não é um objeto");
+        assert!(handle_do_retorno(&slot(0)[..8]).is_null());
     }
 
     #[test]
@@ -2556,13 +3152,15 @@ unsafe fn novo_objeto(lua: &bwms_lua::Lua, ty: *mut c_void) -> bwms_lua::Value {
     new_object_handle(lua, &crate::cname::resolve_cname(crate::rtti::type_name_getname(ty)))
 }
 
-/// Callback do `registerHotkey` de id `id`, com o erro do mod no canal.
+/// Callback do `registerHotkey` de id `id`. A função Lua pode registrar outro atalho durante a chamada.
 fn chamar_hotkey(lua: &bwms_lua::Lua, id: &str) -> bool {
-    let hk = HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(rk) = hk.as_ref().and_then(|m| m.get(id)) else { return false };
-    let Ok(f) = lua.registry_value::<bwms_lua::Function>(rk) else { return false };
+    let callback = {
+        let hk = HOTKEYS.lock().unwrap_or_else(|e| e.into_inner());
+        hk.as_ref().and_then(|map| map.get(id)).and_then(|cb| cb.carregar(lua))
+    };
+    let Some((f, origem)) = callback else { return false };
     if let Err(e) = f.call::<()>(()) {
-        erro_de_mod("registerHotkey", &e);
+        falha_de_tecla(origem.as_deref(), "registerHotkey", &e);
     }
     true
 }

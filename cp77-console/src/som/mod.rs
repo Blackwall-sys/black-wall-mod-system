@@ -258,9 +258,15 @@ pub(crate) unsafe fn campos_do_banco_de_som(entrada: u64) -> Option<(bool, u64)>
 
 /// Banco novo no `RegisteredBanks` pela inserção do motor; `true` inserido.
 unsafe fn inserir_banco_de_som(manager: u64, nome: CName, residente: bool, caminho: ResourcePathHash) -> bool {
+    let pool_audio = crate::rebase(POOL_AUDIO_ALOCAR_VM);
+    let pool_contagem = crate::rebase(crate::jogo::objetos::CONTAGEM_ALOCAR_VM);
+    let inserir = crate::rebase(INSERIR_BANCO_DE_SOM_VM);
+    if pool_audio.is_null() || pool_contagem.is_null() || inserir.is_null() {
+        return false;
+    }
     let (nome, caminho) = (nome.valor(), caminho.valor());
-    let alocar_audio: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(crate::rebase(POOL_AUDIO_ALOCAR_VM));
-    let alocar_contagem: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(crate::rebase(crate::jogo::objetos::CONTAGEM_ALOCAR_VM));
+    let alocar_audio: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(pool_audio);
+    let alocar_contagem: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(pool_contagem);
     let entrada = alocar_audio(0x18);
     let bloco = if entrada.is_null() { std::ptr::null_mut() } else { alocar_contagem(8) };
     if bloco.is_null() {
@@ -276,7 +282,7 @@ unsafe fn inserir_banco_de_som(manager: u64, nome: CName, residente: bool, camin
     let mut saida = [0u64; 4];
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(INSERIR_BANCO_DE_SOM_VM) as u64,
+        f = in(reg) inserir as u64,
         in("x0") manager + 0x68,
         in("x1") &chave as *const u64 as u64,
         in("x2") compartilhado.as_ptr() as u64,

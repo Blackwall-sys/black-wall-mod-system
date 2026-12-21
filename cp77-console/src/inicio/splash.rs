@@ -6,23 +6,24 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::Ordering;
 
+use crate::localizacao::IdiomaDaInterface;
 use crate::macos::{classe, msg, msg0, msg_usize, sel, Id, Retido};
 use crate::terminal::overlay::{
-    novo_buffer, MTL_INDEX_TYPE_UINT16, MTL_LOAD_ACTION_LOAD, MTL_PRIMITIVE_TYPE_TRIANGLE, MTL_STORE_ACTION_STORE,
+    manter_recursos_do_quadro, novo_buffer, Atlas, MTL_INDEX_TYPE_UINT16, MTL_LOAD_ACTION_LOAD, MTL_PRIMITIVE_TYPE_TRIANGLE, MTL_STORE_ACTION_STORE,
 };
 
 use crate::terminal::malha_de_desenho::*;
 
 // ---------------------------------------------------------------- recursos Metal
 
-/// Pipeline, atlas e a arte do usuário. Criados na primeira vez que o splash desenha e mantidos até
-/// o fim do processo (o splash só existe no boot; recriar por frame seria compilar shader por frame).
+/// Pipeline, atlas e arte do usuário, mantidos enquanto o device e o formato do drawable forem os mesmos.
 struct Recursos {
+    alvo: (Id, u64),
     /// Amostragem NEAREST: a fonte é escalada por inteiro e o filtro linear borraria o glifo.
     pso_nitido: Retido,
     /// Amostragem LINEAR: a arte do usuário é reduzida pra caber na tela.
     pso_suave: Retido,
-    atlas: Retido,
+    atlas: Atlas,
     arte: Option<(Retido, f32, f32)>,
     /// Índices de `QUADS_DO_SELO` quads no padrão da `Malha::quad`, montados uma vez: o selo desenha em todo quadro da gameplay.
     indices_do_selo: Retido,
@@ -41,8 +42,16 @@ struct LoteGravado {
     n_indices: u64,
 }
 
-/// `(largura, altura, progresso, segundos)` em bits + a etapa: tudo o que o `compor` lê.
-type ChaveDoQuadro = (u32, u32, u32, u64, &'static str);
+/// Entradas que invalidam o quadro gravado do splash.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChaveDoQuadro {
+    largura: u32,
+    altura: u32,
+    progresso: u32,
+    segundos: u64,
+    etapa: &'static str,
+    idioma: IdiomaDaInterface,
+}
 
 struct QuadroDoSplash {
     chave: ChaveDoQuadro,
@@ -84,9 +93,10 @@ unsafe fn montar_recursos(dev: Id, pixfmt: u64) -> Option<Recursos> {
     use crate::terminal::overlay::{nova_biblioteca, pipeline_da_malha, textura_do_atlas};
     let lib = nova_biblioteca(dev, crate::terminal::overlay::SHADER).map_err(|e| crate::log_dev!("[splash] shader: {e}")).ok()?;
     let r = Recursos {
+        alvo: (dev, pixfmt),
         pso_nitido: pipeline_da_malha(dev, lib.0, pixfmt, "f_nearest")?,
         pso_suave: pipeline_da_malha(dev, lib.0, pixfmt, "f")?,
-        atlas: textura_do_atlas(dev),
+        atlas: textura_do_atlas(dev)?,
         arte: crate::terminal::overlay::carregar_arte_do_splash(dev),
         indices_do_selo: novo_buffer(dev, INDICES_DE_QUADS.as_ptr() as *const c_void, (INDICES_DE_QUADS.len() * 2) as u64),
         quadro: None,
@@ -119,13 +129,14 @@ const MARCA: &str = r#"      ___           ___           ___           ___
      ~~            \/__/         \/__/         \/__/"#;
 
 /// Monta a malha da tela inteira. Separada do Metal de propósito: é função pura de (largura, altura,
-/// progresso, segundos, etapa, dimensão da arte) e por isso tem teste e prévia offline.
+/// progresso, segundos, etapa, idioma, dimensão da arte) e por isso tem teste e prévia offline.
 fn compor(
     largura: f32,
     altura: f32,
     progresso: f32,
     segundos: u64,
     etapa: &str,
+    idioma: IdiomaDaInterface,
     arte: Option<(f32, f32)>,
 ) -> (Malha, Malha) {
     let mut m = Malha::default();
@@ -167,12 +178,14 @@ fn compor(
     }
 
     // Promo NEONSYNC (o jogo do autor), no mesmo lugar e na mesma ordem de sempre.
-    let epromo = escala_que_cabe("Enjoy being a netrunner?", largura * 0.26);
+    let chamada = idioma.texto("Gosta de jogar como netrunner?", "Enjoy being a netrunner?", "喜欢扮演网络黑客吗？");
+    let steam = idioma.texto("Procure na Steam", "Search on Steam", "在 Steam 上搜索");
+    let epromo = escala_que_cabe(chamada, largura * 0.26).min(escala_que_cabe(steam, largura * 0.26));
     let mut y = altura * 0.62;
     for (txt, esc, cor) in [
-        ("Enjoy being a netrunner?", epromo, CINZA),
+        (chamada, epromo, CINZA),
         ("NEONSYNC", escala_que_cabe("NEONSYNC", largura * 0.20), VERMELHO),
-        ("Search on Steam", epromo, CINZA),
+        (steam, epromo, CINZA),
     ] {
         m.texto((largura - largura_do_texto(txt, esc)) * 0.5, y, esc, cor, txt);
         y += altura_do_texto(txt, esc) + 8.0 * u;
@@ -187,11 +200,13 @@ fn compor(
     m.retangulo(bx, by, bx + barra_l * progresso.clamp(0.0, 1.0), by + barra_a, VERMELHO);
     let pct = (progresso.clamp(0.0, 1.0) * 100.0) as u32;
     // `*` é o ponto-médio desta fonte (o atlas é indexado por ASCII, então `·` não entra).
-    let legenda = format!("CARREGANDO   {pct}%   *   {etapa}   *   {segundos}s");
+    let carregando = idioma.texto("CARREGANDO", "LOADING", "加载中");
+    let unidade = idioma.texto("s", "s", "秒");
+    let legenda = format!("{carregando}   {pct}%   *   {etapa}   *   {segundos}{unidade}");
     let eleg = escala_que_cabe(&legenda, largura * 0.34);
     let aleg = altura_do_texto(&legenda, eleg);
     m.texto((largura - largura_do_texto(&legenda, eleg)) * 0.5, by - aleg - 8.0 * u, eleg, CINZA, &legenda);
-    let versao = format!("v{}  BETA", crate::BWMS_VERSION);
+    let versao = format!("v{}  {}", crate::BWMS_VERSION, idioma.texto("BETA", "BETA", "测试版"));
     m.texto((largura - largura_do_texto(&versao, eleg)) * 0.5, by + barra_a + 8.0 * u, eleg, CINZA, &versao);
     (m, imagem)
 }
@@ -230,6 +245,9 @@ unsafe fn abrir_passe(cb: Id, tex: Id, largura: f32, altura: f32) -> Option<Id> 
     msg!(att, "setLoadAction:", u64 = MTL_LOAD_ACTION_LOAD);
     msg!(att, "setStoreAction:", u64 = MTL_STORE_ACTION_STORE);
     let enc = msg!(cb, "renderCommandEncoderWithDescriptor:", Id = rpd => Id);
+    if enc.is_null() {
+        return None;
+    }
     let proj: [[f32; 4]; 4] = [
         [2.0 / largura, 0.0, 0.0, 0.0],
         [0.0, -2.0 / altura, 0.0, 0.0],
@@ -247,6 +265,9 @@ unsafe fn gravar_lote(dev: Id, m: &Malha) -> Option<LoteGravado> {
     }
     let vertices = novo_buffer(dev, m.vertices.as_ptr() as *const c_void, (m.vertices.len() * size_of::<Vertice>()) as u64);
     let indices = novo_buffer(dev, m.indices.as_ptr() as *const c_void, (m.indices.len() * 2) as u64);
+    if vertices.0.is_null() || indices.0.is_null() {
+        return None;
+    }
     Some(LoteGravado { vertices, indices, n_indices: m.indices.len() as u64 })
 }
 
@@ -267,43 +288,55 @@ unsafe fn desenhar_lote(enc: Id, l: &LoteGravado, pso: &Retido, textura: &Retido
 }
 
 /// Desenha o splash no drawable do frame. Chamado do `present`, na thread de render.
-pub(crate) unsafe fn desenhar(cb_raw: Id, drawable: Id) {
+pub(crate) unsafe fn desenhar(cb_raw: Id, drawable: Id, idioma: IdiomaDaInterface) {
     let Some((dev, cb, tex, largura, altura, pixfmt)) = alvo_do_frame(cb_raw, drawable) else { return };
     let mut guarda = match RECURSOS.lock() {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if guarda.is_none() {
+    if guarda.as_ref().is_none_or(|r| r.0.alvo != (dev, pixfmt)) {
         *guarda = montar_recursos(dev, pixfmt).map(RecursosEnviaveis);
     }
     let Some(r) = guarda.as_mut().map(|x| &mut x.0) else { return };
-    let chave: ChaveDoQuadro = (
-        largura.to_bits(),
-        altura.to_bits(),
-        crate::inicio::boot::boot_progress().to_bits(),
-        crate::inicio::boot::boot_elapsed_secs(),
-        crate::inicio::boot::boot_stage_label(),
-    );
+    let chave = ChaveDoQuadro {
+        largura: largura.to_bits(),
+        altura: altura.to_bits(),
+        progresso: crate::inicio::boot::boot_progress().to_bits(),
+        segundos: crate::inicio::boot::boot_elapsed_secs(),
+        etapa: crate::inicio::boot::boot_stage_label(idioma),
+        idioma,
+    };
+    let composicao = || compor(largura, altura, f32::from_bits(chave.progresso), chave.segundos, chave.etapa, idioma, r.arte.as_ref().map(|(_, l, a)| (*l, *a)));
     if r.quadro.as_ref().map_or(true, |q| q.chave != chave) {
-        let (malha, imagem) = compor(largura, altura, f32::from_bits(chave.2), chave.3, chave.4, r.arte.as_ref().map(|(_, l, a)| (*l, *a)));
+        let (malha, imagem) = composicao();
+        if !r.atlas.completar_se_precisar(dev, &malha) {
+            return;
+        }
         r.quadro = Some(QuadroDoSplash { chave, malha: gravar_lote(dev, &malha), imagem: gravar_lote(dev, &imagem) });
         #[cfg(feature = "devlog")]
         QUADROS_COMPOSTOS.fetch_add(1, Ordering::Relaxed);
     }
     let Some(q) = r.quadro.as_ref() else { return };
+    let arte = r.arte.as_ref().zip(q.imagem.as_ref());
+    let nulo = std::ptr::null_mut();
+    let [img, vi, ii] = arte.map_or([nulo; 3], |((t, _, _), l)| [t.0, l.vertices.0, l.indices.0]);
+    let [vm, im] = q.malha.as_ref().map_or([nulo; 2], |l| [l.vertices.0, l.indices.0]);
+    if !manter_recursos_do_quadro(cb, &[tex, r.pso_nitido.0, r.pso_suave.0, r.atlas.textura.0, img, vi, ii, vm, im]) {
+        return;
+    }
     let Some(enc) = abrir_passe(cb, tex, largura, altura) else { return };
     // A arte primeiro: o texto e a barra ficam por cima dela.
-    if let (Some((t, _, _)), Some(l)) = (r.arte.as_ref(), q.imagem.as_ref()) {
+    if let Some(((t, _, _), l)) = arte {
         desenhar_lote(enc, l, &r.pso_suave, t);
     }
     if let Some(l) = q.malha.as_ref() {
-        desenhar_lote(enc, l, &r.pso_nitido, &r.atlas);
+        desenhar_lote(enc, l, &r.pso_nitido, &r.atlas.textura);
     }
     msg!(enc, "endEncoding");
     // Prova de pixel no dev (`terminal::overlay::sonda_de_pixels`): a malha deste quadro, recomposta só quando a sonda pede.
     #[cfg(any(feature = "devtools", test))]
     if crate::terminal::overlay::sonda_de_pixels::quer("splash") {
-        let (m, _) = compor(largura, altura, f32::from_bits(chave.2), chave.3, chave.4, r.arte.as_ref().map(|(_, l, a)| (*l, *a)));
+        let (m, _) = composicao();
         crate::terminal::overlay::sonda_de_pixels::anotar_malha("splash", &m, 1.0);
     }
     PRIMEIRO_DESENHO.store(true, Ordering::Relaxed);
@@ -408,7 +441,7 @@ pub(crate) unsafe fn desenhar_selo(cb_raw: Id, drawable: Id) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    if guarda.is_none() {
+    if guarda.as_ref().is_none_or(|r| r.0.alvo != (dev, pixfmt)) {
         *guarda = montar_recursos(dev, pixfmt).map(RecursosEnviaveis);
     }
     let Some(r) = guarda.as_mut().map(|x| &mut x.0) else { return };
@@ -417,7 +450,6 @@ pub(crate) unsafe fn desenhar_selo(cb_raw: Id, drawable: Id) {
     if m.indices.is_empty() {
         return;
     }
-    let Some(enc) = abrir_passe(cb, tex, largura, altura) else { return };
     // Sem MTLBuffer por quadro: os vértices vão copiados no encoder (`setVertexBytes`, teto de 4 KB) e os índices são o buffer fixo
     // dos recursos. Malha maior que isso, ou com índice fora do padrão de quads, cai no lote comum (mesmos pixels).
     let bytes = m.vertices.len() * size_of::<Vertice>();
@@ -431,9 +463,23 @@ pub(crate) unsafe fn desenhar_selo(cb_raw: Id, drawable: Id) {
             if bytes <= 4096 && so_quads { "setVertexBytes" } else { "lote" }
         );
     }
-    if bytes <= 4096 && so_quads {
+    let indices = if bytes <= 4096 && so_quads { r.indices_do_selo.0 } else { std::ptr::null_mut() };
+    let lote = if indices.is_null() {
+        let Some(lote) = gravar_lote(dev, m) else { return };
+        Some(lote)
+    } else {
+        None
+    };
+    let [vb, ib] = lote.as_ref().map_or([std::ptr::null_mut(), indices], |l| [l.vertices.0, l.indices.0]);
+    if !manter_recursos_do_quadro(cb, &[tex, r.pso_nitido.0, r.atlas.textura.0, vb, ib]) {
+        return;
+    }
+    let Some(enc) = abrir_passe(cb, tex, largura, altura) else { return };
+    if let Some(l) = lote.as_ref() {
+        desenhar_lote(enc, l, &r.pso_nitido, &r.atlas.textura);
+    } else {
         msg!(enc, "setRenderPipelineState:", Id = r.pso_nitido.0);
-        msg!(enc, "setFragmentTexture:atIndex:", Id = r.atlas.0, u64 = 0);
+        msg!(enc, "setFragmentTexture:atIndex:", Id = r.atlas.textura.0, u64 = 0);
         msg!(enc, "setVertexBytes:length:atIndex:", *const c_void = m.vertices.as_ptr() as *const c_void, u64 = bytes as u64, u64 = 0);
         msg!(
             enc,
@@ -444,8 +490,6 @@ pub(crate) unsafe fn desenhar_selo(cb_raw: Id, drawable: Id) {
             Id = r.indices_do_selo.0,
             u64 = 0
         );
-    } else if let Some(l) = gravar_lote(dev, m) {
-        desenhar_lote(enc, &l, &r.pso_nitido, &r.atlas);
     }
     msg!(enc, "endEncoding");
     #[cfg(any(feature = "devtools", test))]
@@ -528,7 +572,7 @@ mod teste {
     #[test]
     fn compoe_a_tela_inteira() {
         for (l, a) in [(1280.0, 720.0), (1920.0, 1080.0), (3840.0, 2160.0), (1024.0, 768.0)] {
-            let (m, img) = super::compor(l, a, 0.42, 37, "assets", None);
+            let (m, img) = super::compor(l, a, 0.42, 37, "assets", super::IdiomaDaInterface::Portugues, None);
             assert!(m.indices.len() % 6 == 0, "índices não fecham quads");
             assert!(m.vertices.len() < u16::MAX as usize, "estourou o índice de 16 bits");
             assert!(img.indices.is_empty(), "sem arte, o lote da imagem tem que ficar vazio");
@@ -541,7 +585,7 @@ mod teste {
 
     #[test]
     fn com_arte_o_lote_da_imagem_preserva_o_aspecto() {
-        let (_, img) = super::compor(1920.0, 1080.0, 1.0, 5, "menu", Some((800.0, 400.0)));
+        let (_, img) = super::compor(1920.0, 1080.0, 1.0, 5, "menu", super::IdiomaDaInterface::Portugues, Some((800.0, 400.0)));
         assert_eq!(img.indices.len(), 6, "a arte é um quad só");
         let (x0, y0) = (img.vertices[0].pos[0], img.vertices[0].pos[1]);
         let (x1, y1) = (img.vertices[2].pos[0], img.vertices[2].pos[1]);
@@ -587,7 +631,7 @@ mod teste {
             Some(v) => v,
             None => (1280, 720),
         };
-        let (m, _) = super::compor(l as f32, a as f32, 0.62, 41, "assets", None);
+        let (m, _) = super::compor(l as f32, a as f32, 0.62, 41, "assets", super::IdiomaDaInterface::Portugues, None);
         let atlas = super::montar_atlas();
         let mut px = vec![0u8; l * a * 3];
         for q in m.indices.chunks(6) {
@@ -622,10 +666,10 @@ mod teste {
 
     /// O splash desenhado pelo rasterizador de prova, nas quatro etapas do boot. A impressão é o
     /// contrato: qualquer mudança na fonte ou no atlas que troque UM pixel do splash muda o número.
-    fn splash_rasterizado(etapa: &str) -> crate::terminal::rasterizador_de_prova::Quadro {
+    fn splash_rasterizado(etapa: &str, idioma: super::IdiomaDaInterface) -> crate::terminal::rasterizador_de_prova::Quadro {
         use crate::terminal::rasterizador_de_prova::*;
         let (l, a) = (1280usize, 720usize);
-        let (m, _) = super::compor(l as f32, a as f32, 0.42, 37, etapa, None);
+        let (m, _) = super::compor(l as f32, a as f32, 0.42, 37, etapa, idioma, None);
         let atlas = crate::terminal::malha_de_desenho::montar_atlas();
         let tex = Textura { largura: crate::terminal::malha_de_desenho::ATLAS_L, altura: crate::terminal::malha_de_desenho::ATLAS_A, rgba: &atlas, nitida: true };
         let pontos: Vec<Ponto> = m.vertices.iter().map(|v| Ponto { pos: v.pos, uv: v.uv, cor: v.cor }).collect();
@@ -636,13 +680,31 @@ mod teste {
 
     const ETAPAS: [&str; 4] = ["carregando dados do jogo", "iniciando a sessão", "carregando o save", "carregando o mundo"];
 
+    #[test]
+    fn splash_composto_nos_tres_idiomas() {
+        use super::IdiomaDaInterface::*;
+        for (idioma, nome, etapa) in [
+            (Portugues, "pt-br", "carregando o save"),
+            (Ingles, "en-us", "loading save"),
+            (ChinesSimplificado, "zh-cn", "正在加载存档"),
+        ] {
+            let (m, _) = super::compor(1280.0, 720.0, 0.42, 37, etapa, idioma, None);
+            assert!(!m.indices.is_empty());
+            assert_eq!(m.usa_glifos_chineses, idioma == ChinesSimplificado);
+            if let Some(pasta) = std::env::var_os("BWMS_PROVA_VISUAL").map(std::path::PathBuf::from) {
+                let q = splash_rasterizado(etapa, idioma);
+                crate::terminal::rasterizador_de_prova::gravar_bmp(&pasta.join(format!("splash-{nome}.bmp")), &q).expect("prévia do splash");
+            }
+        }
+    }
+
     /// Rodar: `BWMS_PROVA_VISUAL=<pasta> cargo test --features devtools,capture splash_impressao -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn splash_impressao() {
         let dir = std::env::var("BWMS_PROVA_VISUAL").map(std::path::PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
         for (i, e) in ETAPAS.iter().enumerate() {
-            let q = splash_rasterizado(e);
+            let q = splash_rasterizado(e, super::IdiomaDaInterface::Portugues);
             crate::terminal::rasterizador_de_prova::gravar_bmp(&dir.join(format!("splash-etapa{i}.bmp")), &q).expect("bmp");
             println!("[splash-impressao] etapa{i} {:016x}  ({e})", crate::terminal::rasterizador_de_prova::impressao(&q));
         }

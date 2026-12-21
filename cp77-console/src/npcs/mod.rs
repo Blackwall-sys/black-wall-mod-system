@@ -1694,7 +1694,8 @@ pub(crate) unsafe fn questphase_no_criar(res: *mut c_void) -> i32 {
     let Some(graph) = questphase_grafo_de(res) else { return -1 };
     let Some(reg) = rtti::Registry::obtain() else { return -6 };
     let movers = [(GRAPHNODE_MOVER_GOT_VM, GRAPHNODE_MOVER_VM), (GRAPHSOCKET_MOVER_GOT_VM, GRAPHSOCKET_MOVER_VM)];
-    if !movers.iter().all(|(g, m)| (crate::rebase(*g) as *const u64).read_unaligned() == crate::rebase(*m) as u64) {
+    let endereco = crate::rebase(SOCKET_SET_OWNER_VM);
+    if endereco.is_null() || !movers.iter().all(|(g, m)| crate::jogo::listas::mover_conferido(*g, *m).is_some()) {
         return -4;
     }
     let Some(saida) = rtti::resolve_enum_value(&reg, "questSocketType", "Output") else { return -5 };
@@ -1721,7 +1722,7 @@ pub(crate) unsafe fn questphase_no_criar(res: *mut c_void) -> i32 {
         let _ = crate::jogo::objetos::soltar_handle_contando(&mut dono_no);
         return -5;
     }
-    let set_owner: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(SOCKET_SET_OWNER_VM));
+    let set_owner: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
     set_owner(socket as *mut c_void, no as *mut c_void);
     handle_strong_soma(&dono_socket, 1);
     let ok_s = handles_insere(no, GRAPHNODE_SOCKETS_OFF, 0, dono_socket);
@@ -2156,13 +2157,39 @@ pub(crate) unsafe fn register_spawner_census_natives(reg: &Registry, proto: *mut
 /// `CommunitySystem::Update(sys, true)` do motor: aplica na hora os pedidos que os slots de comunidade enfileiraram. `false` sem o sistema pela vtable
 /// medida ou com o prólogo diferente.
 pub(crate) unsafe fn community_update(sys: *mut c_void) -> bool {
-    let f = crate::rebase(COMMUNITY_UPDATE_VM);
-    if !rtti::sane(sys) || rd_u64(sys, 0) != crate::rebase(COMMUNITYSYSTEM_VTBL_VM) as u64 || (f as *const u32).read_unaligned() != COMMUNITY_UPDATE_PROLOGO {
+    community_update_no_endereco(sys, crate::rebase(COMMUNITY_UPDATE_VM), crate::rebase(COMMUNITYSYSTEM_VTBL_VM))
+}
+
+unsafe fn community_update_no_endereco(sys: *mut c_void, f: *mut c_void, vtable: *mut c_void) -> bool {
+    if f.is_null() || vtable.is_null() || !rtti::sane(sys)
+        || crate::memoria::read_u64(sys as usize) != Some(vtable as u64)
+    {
+        return false;
+    }
+    let mut prologo = [0; 4];
+    if !crate::memoria::read_chunk(f as usize, &mut prologo) || u32::from_le_bytes(prologo) != COMMUNITY_UPDATE_PROLOGO {
         return false;
     }
     let update: extern "C" fn(*mut c_void, bool) = std::mem::transmute(f);
     update(sys, true);
     true
+}
+
+#[cfg(test)]
+#[test]
+fn community_update_recusa_endereco_ausente_ou_prologo_diferente() {
+    let mut vtable = 0u64;
+    let tabela: *mut c_void = (&mut vtable as *mut u64).cast();
+    let mut objeto = tabela as u64;
+    let sys = (&mut objeto as *mut u64).cast();
+    let mut prologo_errado = 0u32;
+    let f = (&mut prologo_errado as *mut u32).cast();
+    let nulo = std::ptr::null_mut();
+    unsafe {
+        assert!(!community_update_no_endereco(sys, nulo, tabela));
+        assert!(!community_update_no_endereco(sys, f, nulo));
+        assert!(!community_update_no_endereco(sys, f, tabela));
+    }
 }
 
 /// `CommunitySystem` da sessão, pela vtable medida; nulo fora do gameplay.
@@ -2475,6 +2502,11 @@ pub(crate) unsafe extern "C" fn dynent_cb_invoke(buffer: *mut u8, token_sp: *mut
     if status != 1 || stub == 0 || (token.add(8) as *const u64).read_unaligned() != id {
         return;
     }
+    let endereco = crate::rebase(POP_REGISTER_VM);
+    if endereco.is_null() {
+        e.status = -1;
+        return;
+    }
     // O stub passa a ser nosso: o motor apaga o que ficar no token depois do invoke.
     (token as *mut u64).write_unaligned(0);
     e.holder = stub;
@@ -2489,7 +2521,7 @@ pub(crate) unsafe extern "C" fn dynent_cb_invoke(buffer: *mut u8, token_sp: *mut
         _15: [0; 3],
         fraco: [0; 2],
     };
-    let registrar: unsafe extern "C" fn(usize, *const PedidoRegistro) -> u64 = std::mem::transmute(crate::rebase(POP_REGISTER_VM));
+    let registrar: unsafe extern "C" fn(usize, *const PedidoRegistro) -> u64 = std::mem::transmute(endereco);
     e.registrada = registrar(e.pop, &pedido) & 0xff != 0;
     dynent_trilhar(id, "registrada", i64::from(e.registrada));
 }
@@ -2571,13 +2603,18 @@ pub(crate) unsafe fn dynent_create_stub(p: PedidoDeSpawn) {
 }
 
 /// Tira a entidade do mundo mantendo o estado; chamar com a trava dos estados. Devolve se havia stub ou pedido.
-pub(crate) unsafe fn dynent_despawnar(id: u64, e: &mut EntidadeDinamica, mesma_sessao: bool) -> bool {
+pub(crate) unsafe fn dynent_despawnar(id: u64, e: &mut EntidadeDinamica, mesma_sessao: bool) -> Option<bool> {
     let havia = e.holder != 0 || e.pedido != 0;
     if e.holder != 0 && mesma_sessao {
         // `RemoveEntity` e `DeleteStub` desreferenciam o stub sem checar nulo: com ele em mãos, `RemoveEntity` primeiro.
-        let remover: unsafe extern "C" fn(usize, u32, u64) = std::mem::transmute(crate::rebase(POP_REMOVE_VM));
+        let remover = crate::rebase(POP_REMOVE_VM);
+        let apagar = crate::rebase(STUB_DELETE_VM);
+        if remover.is_null() || apagar.is_null() {
+            return None;
+        }
+        let remover: unsafe extern "C" fn(usize, u32, u64) = std::mem::transmute(remover);
+        let apagar_stub: unsafe extern "C" fn(usize, *mut u64) = std::mem::transmute(apagar);
         remover(e.pop, id as u32, 0);
-        let apagar_stub: unsafe extern "C" fn(usize, *mut u64) = std::mem::transmute(crate::rebase(STUB_DELETE_VM));
         apagar_stub(e.stubs, &mut e.holder);
         dynent_trilhar(id, "removida", 1);
     }
@@ -2585,7 +2622,7 @@ pub(crate) unsafe fn dynent_despawnar(id: u64, e: &mut EntidadeDinamica, mesma_s
     e.pedido = 0;
     e.status = -1;
     e.registrada = false;
-    havia
+    Some(havia)
 }
 
 /// Os sistemas da sessão atual são os do estado `e`.
@@ -2600,8 +2637,14 @@ pub(crate) unsafe fn dynent_criar(spec: &DynamicEntitySpecFields) -> u64 {
         return 0;
     }
     let Some((stubs, pop, ids)) = dynent_sistemas() else { return 0 };
+    let endereco = crate::rebase(ID_NEXT_TRANSIENT_VM);
+    if endereco.is_null() || [STUB_CREATE_VM, POP_REGISTER_VM, POP_REMOVE_VM, STUB_DELETE_VM]
+        .into_iter().any(|vm| crate::rebase(vm).is_null())
+    {
+        return 0;
+    }
     dynent_ouvir_motor();
-    let proximo: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(crate::rebase(ID_NEXT_TRANSIENT_VM));
+    let proximo: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(endereco);
     let id = proximo(ids) & 0xffff_ffff;
     if id == 0 {
         return 0;
@@ -2703,7 +2746,12 @@ pub(crate) unsafe fn dynent_apagar(id: u64) -> bool {
     let atuais = dynent_sistemas();
     let Some(mut e) = DYNENT_ESTADOS.lock().ok().and_then(|mut m| m.remove(&id)) else { return false };
     let mesma = dynent_mesma_sessao(atuais, &e);
-    dynent_despawnar(id, &mut e, mesma);
+    if dynent_despawnar(id, &mut e, mesma).is_none() {
+        if let Ok(mut estados) = DYNENT_ESTADOS.lock() {
+            estados.entry(id).or_insert(e);
+        }
+        return false;
+    }
     let mut tags: Vec<u64> = Vec::new();
     if let (Ok(mut porid), Ok(mut portag)) = (dynent_tags().lock(), dynent_by_tag().lock()) {
         tags = porid.remove(&id).map(|s| s.into_iter().collect()).unwrap_or_default();
@@ -2733,14 +2781,20 @@ pub(crate) unsafe fn dynent_ligar(id: u64, ligar: bool) -> bool {
         if e.ativa == ligar {
             return false;
         }
-        e.ativa = ligar;
         let mesma = dynent_mesma_sessao(atuais, e);
         if !ligar {
-            return dynent_despawnar(id, e, mesma);
+            let Some(havia) = dynent_despawnar(id, e, mesma) else { return false };
+            e.ativa = false;
+            return havia;
         }
         if !mesma {
+            e.ativa = true;
             return false;
         }
+        if crate::rebase(STUB_CREATE_VM).is_null() || crate::rebase(POP_REGISTER_VM).is_null() {
+            return false;
+        }
+        e.ativa = true;
         dynent_marcar_spawn(id, e)
     };
     if let Ok(mut s) = DYNENT_MORTOS.lock() {
@@ -2900,14 +2954,15 @@ pub(crate) unsafe fn dynent_ouvir_motor() {
     let Ok(mut r) = DYNENT_REGISTRO.lock() else {
         return;
     };
-    if b.is_null() || r.0 == b as usize {
+    let endereco = crate::rebase(BROADCASTER_REGISTER_VM);
+    if b.is_null() || r.0 == b as usize || endereco.is_null() {
         return;
     }
     let geracao = DYNENT_GERACAO_OUVINTE.load(Ordering::Acquire) + 1;
     let mut cb = CallbackOuvinte { buffer: [0; 0x20], tabela: &DYNENT_OUVINTE, _28: 0 };
     cb.buffer[..8].copy_from_slice(&geracao.to_le_bytes());
     DYNENT_GERACAO_OUVINTE.store(geracao, Ordering::Release);
-    let registrar: extern "C" fn(*mut c_void, *mut CallbackOuvinte, *const u8) -> u32 = std::mem::transmute(crate::rebase(BROADCASTER_REGISTER_VM));
+    let registrar: extern "C" fn(*mut c_void, *mut CallbackOuvinte, *const u8) -> u32 = std::mem::transmute(endereco);
     let lid = registrar(b, &mut cb, c"".as_ptr() as *const u8);
     crate::log_dev!("[dynent] ouvinte no broadcaster {b:p}: id={lid} geração={geracao}");
     if lid != 0 {
@@ -3098,10 +3153,7 @@ pub(crate) unsafe extern "C" fn tramp_des_is_spawned(_c: *mut c_void, frame: *mu
 /// `IsSpawning(id: EntityID) -> Bool`
 pub(crate) unsafe extern "C" fn tramp_des_is_spawning(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let id = dynent_id_do_frame(frame);
-    let v = dynent_sistemas().is_some_and(|(_, pop, _)| {
-        let f: extern "C" fn(*mut c_void, u32) -> u32 = std::mem::transmute(crate::rebase(POP_IS_SPAWNING_VM));
-        f(pop, id as u32) & 0xff != 0
-    });
+    let v = dynent_sistemas().is_some_and(|(_, pop, _)| populacao_esta_carregando(pop, id as u32));
     write_bool_ret(out, v);
 }
 
@@ -3677,14 +3729,20 @@ pub(crate) unsafe extern "C" fn tramp_population_is_spawning(_c: *mut c_void, fr
     let called = rtti::sane(sys)
         && crate::memoria::is_readable(sys, 8)
         && crate::jogo::sessao::sistema_com_vtable(sys, Some(POPSYS_VTBL_VM));
-    let spawning = called && {
-        let f: extern "C" fn(*mut c_void, u32) -> u32 = std::mem::transmute(crate::rebase(POP_IS_SPAWNING_VM));
-        f(sys, entity_id as u32) & 0xff != 0
-    };
+    let spawning = called && populacao_esta_carregando(sys, entity_id as u32);
     crate::log_dev!(
         "[populationsystem] BwmsPopulationSystemIsSpawning(sys={sys:p}, entityId={entity_id:#x}) -> {spawning} (chamado={called})"
     );
     write_bool_ret(out, spawning);
+}
+
+unsafe fn populacao_esta_carregando(pop: *mut c_void, id: u32) -> bool {
+    let endereco = crate::rebase(POP_IS_SPAWNING_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut c_void, u32) -> u32 = std::mem::transmute(endereco);
+    f(pop, id) & 0xff != 0
 }
 
 // ===== `GetWorkspotInstance` com forma própria do BWMS (2026-09-14) =====
@@ -3845,7 +3903,7 @@ pub(crate) unsafe fn c82_sistema() -> Option<*mut u8> {
 /// `ler(instância)` com a trava tomada; `None` sem sistema ou sem instância do ator.
 pub(crate) unsafe fn c82_ler<T>(hash: u64, ler: impl FnOnce(*const u8) -> T) -> Option<T> {
     let s = c82_sistema()?;
-    com_trava_de_leitura(s.add(C82_TRAVA_OFF), || hashmap_get(s.add(C82_MAPA_OFF), hash).filter(|i| *i != 0).map(|i| ler(i as *const u8)))
+    com_trava_de_leitura(s.add(C82_TRAVA_OFF), || hashmap_get(s.add(C82_MAPA_OFF), hash).filter(|i| *i != 0).map(|i| ler(i as *const u8)))?
 }
 
 /// Campos da instância: `(caminho do recurso, animName, idleAnim, entryId)`.
@@ -3950,7 +4008,7 @@ mod vetores_b5 {
         for (holder, pedido, mesma, ret) in [(0, 0, true, false), (0, 7, true, true), (0, 7, false, true), (0x99, 0, false, true)] {
             let mut e = entidade(holder, pedido, true);
             e.registrada = true;
-            assert_eq!(unsafe { dynent_despawnar(0xb51001, &mut e, mesma) }, ret);
+            assert_eq!(unsafe { dynent_despawnar(0xb51001, &mut e, mesma) }, Some(ret));
             assert_eq!(resumo(&e), (0, -1, 0, false, true));
         }
     }

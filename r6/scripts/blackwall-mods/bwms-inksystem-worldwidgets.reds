@@ -1,7 +1,3 @@
-// bwms-inksystem-worldwidgets.reds — `GetWorldWidgets` com nome BWMS.
-//
-// Os controllers dos componentes de widget do world layer (telas de device, placas etc.), lidos direto do layer sem chamar nada. Só entram os
-// componentes com janela e controller vivo.
 native func BwmsInkWorldWidgetCount() -> Int32
 native func BwmsInkWorldWidgetController(index: Int32) -> wref<IScriptable>
 

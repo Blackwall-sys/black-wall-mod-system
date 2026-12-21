@@ -362,7 +362,7 @@ const STATE_SCHEMA: u32 = 2;
 /// de energia ou disco USB que cai no meio deixam o arquivo anterior inteiro, nunca vazio ou truncado, e quem
 /// abre pelo caminho (o runtime relendo uma tabela de `red4ext/`) vê o arquivo velho ou o novo. O pid no nome
 /// evita que dois processos escrevam no mesmo temporário. Cria a pasta de `dest`.
-pub(crate) fn gravar_atomico(dest: &Path, conteudo: &[u8]) -> std::io::Result<()> {
+pub fn gravar_atomico(dest: &Path, conteudo: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }

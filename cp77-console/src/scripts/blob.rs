@@ -80,6 +80,7 @@ pub(crate) struct Blob {
 
 /// Bits do `flags` da função no blob (`FunctionFlags` do compilador): `FUNCAO_NATIVA` tira o `source` do registro e cada `FUNCAO_COM_*` põe o
 /// trecho dele.
+const FUNCAO_ESTATICA: u32 = 1;
 const FUNCAO_NATIVA: u32 = 1 << 4;
 const FUNCAO_COM_OPERADOR: u32 = 1 << 7;
 const FUNCAO_COM_RETORNO: u32 = 1 << 8;
@@ -100,6 +101,10 @@ pub(crate) struct Funcao<'a> {
 }
 
 impl Funcao<'_> {
+    pub fn estatica(&self) -> bool {
+        self.flags & FUNCAO_ESTATICA != 0
+    }
+
     pub fn nativa(&self) -> bool {
         self.flags & FUNCAO_NATIVA != 0
     }
@@ -119,6 +124,10 @@ fn tabela(b: &[u8], p: usize) -> Result<(usize, usize), String> {
     Ok((u32_em(b, p)? as usize, u32_em(b, p + 4)? as usize))
 }
 
+fn tabela_cabe(b: &[u8], (off, n): (usize, usize), passo: usize) -> bool {
+    n.checked_mul(passo).and_then(|tamanho| off.checked_add(tamanho)).is_some_and(|fim| fim <= b.len())
+}
+
 /// Lê uma C-string no arquivo a partir de `p`.
 fn texto_em(b: &[u8], p: usize) -> Result<String, String> {
     let fim = b
@@ -129,6 +138,9 @@ fn texto_em(b: &[u8], p: usize) -> Result<String, String> {
 }
 
 fn pool_de_textos(b: &[u8], base: usize, tab: (usize, usize)) -> Result<Vec<String>, String> {
+    if !tabela_cabe(b, tab, 4) {
+        return Err("tabela de textos fora do arquivo".into());
+    }
     let (off, n) = tab;
     let mut v = Vec::with_capacity(n);
     for i in 0..n {
@@ -172,7 +184,7 @@ pub(crate) fn ler_bytes(bytes: Vec<u8>) -> Result<Blob, String> {
     if cabecalho == CABECALHO_25 {
         // A 7ª tabela não é lida (as definições têm offset próprio); conferi-la prova que o layout é o da 2.5.
         let (off, n) = tabela(&bytes, CABECALHO_LEGADO)?;
-        if n != t_defs.1 || off.checked_add(n * REGISTRO_POR_DEF).is_none_or(|fim| fim > bytes.len()) {
+        if n != t_defs.1 || !tabela_cabe(&bytes, (off, n), REGISTRO_POR_DEF) {
             return Err(format!("7ª tabela ({off}, {n}) não bate com {} definições em {} B", t_defs.1, bytes.len()));
         }
     }
@@ -184,6 +196,9 @@ pub(crate) fn ler_bytes(bytes: Vec<u8>) -> Result<Blob, String> {
     let recursos = pool_de_textos(&bytes, base, t_recursos)?;
     let textos = pool_de_textos(&bytes, base, t_textos)?;
 
+    if !tabela_cabe(&bytes, t_defs, 20) {
+        return Err("tabela de definições fora do arquivo".into());
+    }
     let mut defs = Vec::with_capacity(t_defs.1);
     for i in 0..t_defs.1 {
         let p = t_defs.0 + i * 20;
@@ -196,7 +211,7 @@ pub(crate) fn ler_bytes(bytes: Vec<u8>) -> Result<Blob, String> {
         });
     }
 
-    Ok(Blob {
+    let blob = Blob {
         bytes,
         cabecalho,
         nomes,
@@ -204,7 +219,14 @@ pub(crate) fn ler_bytes(bytes: Vec<u8>) -> Result<Blob, String> {
         recursos,
         textos,
         defs,
-    })
+    };
+    // O inventário de nativas não pode confundir um registro ilegível com uma função ausente.
+    for (i, d) in blob.defs.iter().enumerate() {
+        if d.tipo == TIPO_FUNCAO {
+            blob.funcao(i)?;
+        }
+    }
+    Ok(blob)
 }
 
 impl Blob {
@@ -225,6 +247,29 @@ impl Blob {
         }
     }
 
+    /// Referência de origem da função no blob, resolvida pelo ID que o motor copia para o RTTI.
+    pub(crate) fn origem_da_funcao(&self, d: &Def) -> Option<(u32, u32, &str)> {
+        if d.tipo != TIPO_FUNCAO {
+            return None;
+        }
+        let inicio = d.offset as usize;
+        let corpo = self.bytes.get(inicio..inicio.checked_add(d.tamanho as usize)?)?;
+        if u32_em(corpo, 1).ok()? & FUNCAO_NATIVA != 0 {
+            return None;
+        }
+        let arquivo = self.defs.get(u32_em(corpo, 5).ok()? as usize)?;
+        let linha = u32_em(corpo, 9).ok()?;
+        if arquivo.tipo != TIPO_ARQUIVO_FONTE || linha == 0 {
+            return None;
+        }
+        let inicio = arquivo.offset as usize;
+        let fonte = self.bytes.get(inicio..inicio.checked_add(arquivo.tamanho as usize)?)?;
+        let id = u32_em(fonte, 0).ok()?;
+        let tamanho = u16::from_le_bytes(fonte.get(12..14)?.try_into().ok()?) as usize;
+        let caminho = std::str::from_utf8(fonte.get(14..14 + tamanho)?).ok()?;
+        (!caminho.is_empty()).then_some((id, linha, caminho))
+    }
+
     pub fn funcao(&self, i: usize) -> Result<Funcao<'_>, String> {
         self.funcao_com(i, REF_ARQ)
     }
@@ -239,59 +284,42 @@ impl Blob {
         if d.tipo != TIPO_FUNCAO {
             return Err(format!("definição {i} é tipo {}", d.tipo));
         }
-        let b = &self.bytes;
-        let fim = (d.offset + d.tamanho) as usize;
-        // Pula a visibilidade (u8): o `u32_em` das flags já recusa registro fora do arquivo.
-        let mut p = d.offset as usize + 1;
-        let flags = u32_em(b, p)?;
-        p += 4;
-        // `source` só existe em função não-nativa: índice do arquivo (u32) + linha (u32).
-        if flags & FUNCAO_NATIVA == 0 {
-            p += 8;
+        let inicio = d.offset as usize;
+        let fim = inicio.checked_add(d.tamanho as usize).ok_or("tamanho de função inválido")?;
+        let b = self.bytes.get(inicio..fim).ok_or_else(|| format!("função de {i} fora do arquivo"))?;
+        if !matches!(lr, 4 | 8) {
+            return Err(format!("largura de referência inválida: {lr}"));
         }
-        // Retorno, método base, params e locais ninguém usa: os trechos só avançam `p`. O `u32_em`
-        // descartado recusa blob truncado também em função sem corpo (flag 12), que não lê mais nada.
+        // O primeiro byte é a visibilidade. Apenas funções não nativas têm arquivo e linha.
+        let flags = u32_em(b, 1)?;
+        let mut p = if flags & FUNCAO_NATIVA == 0 { 13 } else { 5 };
         if flags & FUNCAO_COM_RETORNO != 0 {
-            u32_em(b, p)?;
-            p += lr + 1; // referência + o `unk1` (bool) que só vem com retorno
+            p += lr + 1;
         }
         if flags & FUNCAO_COM_METODO_BASE != 0 {
-            u32_em(b, p)?;
             p += lr;
         }
-        if flags & FUNCAO_COM_PARAMETROS != 0 {
-            let n = u32_em(b, p)? as usize;
-            p += 4;
-            for _ in 0..n {
-                u32_em(b, p)?;
-                p += lr;
-            }
-        }
-        if flags & FUNCAO_COM_LOCAIS != 0 {
-            let n = u32_em(b, p)? as usize;
-            p += 4;
-            for _ in 0..n {
-                u32_em(b, p)?;
-                p += lr;
+        for flag in [FUNCAO_COM_PARAMETROS, FUNCAO_COM_LOCAIS] {
+            if flags & flag != 0 {
+                let n = u32_em(b, p)? as usize;
+                p += 4;
+                // A lista precisa caber na definição, inclusive quando a função não tem corpo.
+                if !tabela_cabe(b, (p, n), lr) {
+                    return Err(format!("lista de referências fora da função {i}"));
+                }
+                p += n * lr;
             }
         }
         if flags & FUNCAO_COM_OPERADOR != 0 {
-            p += 4; // operador
+            p += 4;
         }
         if flags & FUNCAO_COM_CAST != 0 {
-            p += 1; // cast
+            p += 1;
         }
+        let resto = b.get(p..).ok_or_else(|| format!("cabeçalho de {i} passou do registro"))?;
         let (corpo, tam_rt): (&[u8], usize) = if flags & FUNCAO_COM_CORPO != 0 {
-            let n = u32_em(b, p)? as usize;
-            p += 4;
-            if p > fim {
-                return Err(format!("cabeçalho de {i} passou do registro ({p} > {fim})"));
-            }
-            (
-                b.get(p..fim)
-                    .ok_or_else(|| format!("corpo de {i} fora do arquivo"))?,
-                n,
-            )
+            let n = u32_em(resto, 0)? as usize;
+            (&resto[4..], n)
         } else {
             (&[], 0)
         };
@@ -417,6 +445,9 @@ pub(crate) fn percorrer_com(
             }
             (1 + ta, 1 + tr)
         };
+        if tam_arq > corpo.len() - p {
+            return Err(format!("operando truncado em {p} para opcode {op}"));
+        }
         instr.push(Instrucao {
             pos: p,
             op,
@@ -435,6 +466,22 @@ pub(crate) fn percorrer_com(
 #[cfg(test)]
 mod teste {
     use super::*;
+
+    #[test]
+    fn rejeita_tabelas_truncadas_antes_de_ler_os_registros() {
+        let mut bytes = vec![0u8; CABECALHO_LEGADO];
+        bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
+        bytes[4..8].copy_from_slice(&VERSAO.to_le_bytes());
+        bytes[32..36].copy_from_slice(&(CABECALHO_LEGADO as u32).to_le_bytes());
+        bytes[44..48].copy_from_slice(&(CABECALHO_LEGADO as u32).to_le_bytes());
+        bytes[48..52].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(ler_bytes(bytes.clone()), Err(e) if e == "tabela de textos fora do arquivo"));
+
+        bytes[48..52].fill(0);
+        bytes[80..84].copy_from_slice(&(CABECALHO_LEGADO as u32).to_le_bytes());
+        bytes[84..88].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(ler_bytes(bytes), Err(e) if e == "tabela de definições fora do arquivo"));
+    }
 
     fn blob_do_jogo() -> Option<Blob> {
         let jogo = std::env::var("BWMS_GAME")
@@ -617,6 +664,62 @@ mod teste {
     }
 
     /// Os dois layouts dão o mesmo blob: nomes, definições (o offset do corpo anda 12 B), corpo da função e percurso do bytecode.
+    #[test]
+    fn cabecalho_sem_corpo_nao_pode_ler_a_definicao_seguinte() {
+        let legado = blob_legado();
+        for bytes in [para_layout_25(&legado), legado] {
+            let mut b = ler_bytes(bytes).expect("blob de controle");
+            let off = b.defs[1].offset as usize;
+            for (flags, minimo) in [
+                (0, 13),
+                (FUNCAO_NATIVA, 5),
+                (FUNCAO_COM_RETORNO, 18),
+                (FUNCAO_COM_METODO_BASE, 17),
+                (FUNCAO_COM_OPERADOR, 17),
+                (FUNCAO_COM_CAST, 14),
+            ] {
+                por_u32(&mut b.bytes, off + 1, flags);
+                b.defs[1].tamanho = minimo;
+                assert!(b.funcao(1).is_ok(), "limite exato {flags}");
+                b.defs[1].tamanho -= 1;
+                assert!(b.funcao(1).is_err(), "leu além do registro de flags {flags}");
+            }
+        }
+    }
+
+    #[test]
+    fn listas_de_parametros_e_locais_cabem_inteiras_no_registro() {
+        let mut b = ler_bytes(blob_legado()).expect("blob de controle");
+        let off = b.bytes.len();
+        b.defs[1].offset = off as u32;
+        b.bytes.extend_from_slice(&[0; 25]);
+        for flags in [FUNCAO_COM_PARAMETROS, FUNCAO_COM_LOCAIS] {
+            por_u32(&mut b.bytes, off + 1, flags);
+            for largura in [4, 8] {
+                por_u32(&mut b.bytes, off + 13, 1);
+                b.defs[1].tamanho = 17 + largura;
+                assert!(b.funcao_com(1, largura as usize).is_ok());
+                b.defs[1].tamanho -= 1;
+                assert!(b.funcao_com(1, largura as usize).is_err(), "flags={flags} largura={largura}");
+                por_u32(&mut b.bytes, off + 13, u32::MAX);
+                assert!(b.funcao_com(1, largura as usize).is_err());
+                por_u32(&mut b.bytes, off + 13, 0);
+                b.defs[1].tamanho = 17;
+                assert!(b.funcao_com(1, largura as usize).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn recusa_operando_incompleto_no_fim_do_corpo() {
+        for instr in [&[6, 1, 2, 3, 4][..], &[51, 2, 0, 0, 0, b'a', b'b', 1][..]] {
+            assert!(percorrer(instr, instr.len()).is_ok());
+            for fim in 1..instr.len() {
+                assert!(percorrer(&instr[..fim], instr.len()).is_err(), "op={} tamanho={fim}", instr[0]);
+            }
+        }
+    }
+
     #[test]
     fn le_os_dois_layouts() {
         let legado = blob_legado();

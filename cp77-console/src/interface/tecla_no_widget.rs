@@ -65,7 +65,11 @@ unsafe fn c176c_disparar(widget: u64) {
         C176C_WIDGET.store(widget, Ordering::Relaxed);
         return;
     };
-    let trigger: C176TriggerFn = std::mem::transmute(crate::rebase(crate::jogo::interface::WIDGET_DISPARAR_EVENTO_VM));
+    let trigger = crate::rebase(crate::jogo::interface::WIDGET_DISPARAR_EVENTO_VM);
+    if trigger.is_null() {
+        return;
+    }
+    let trigger: C176TriggerFn = std::mem::transmute(trigger);
     let manager = (widget as *mut u8).add(0x50) as *mut c_void;
     let com = trigger(manager, crate::cname::cname(C176C_EVENTO_NOME), h.as_ptr()) & 1 != 0;
     let sem = trigger(manager, crate::cname::cname(C176C_CONTROLE_NOME), h.as_ptr()) & 1 != 0;
@@ -149,6 +153,11 @@ unsafe fn c176_entregar(ink: *mut c_void, tecla: u32, acao: u32) {
             return;
         }
     }
+    let ouvintes = crate::rebase(C176_OUVINTES_VM);
+    let disparar = crate::rebase(crate::jogo::interface::WIDGET_DISPARAR_EVENTO_VM);
+    if ouvintes.is_null() || disparar.is_null() {
+        return;
+    }
     let Some(mut widget) = super::c175_travar(base, INPUT_WIDGET) else {
         return;
     };
@@ -159,7 +168,7 @@ unsafe fn c176_entregar(ink: *mut c_void, tecla: u32, acao: u32) {
     }
     let nome = crate::cname::cname(C176_EVENTO_TECLA);
     let manager = (widget[0] as *mut u8).add(0x50) as *mut c_void;
-    let ouvintes: C176OuvintesFn = std::mem::transmute(crate::rebase(C176_OUVINTES_VM));
+    let ouvintes: C176OuvintesFn = std::mem::transmute(ouvintes);
     // Tela vanilla com foco não tem ouvinte: sai antes de alocar evento por tecla.
     if ouvintes(manager, nome).is_null() {
         C176_ENTREGAS_SEM_OUVINTE.fetch_add(1, Ordering::Relaxed);
@@ -176,7 +185,12 @@ unsafe fn c176_entregar(ink: *mut c_void, tecla: u32, acao: u32) {
     }
     let mut h = [0u64; 2];
     crate::rtti::make_handle(h.as_mut_ptr() as *mut c_void, evento);
-    let disparar: C176TriggerFn = std::mem::transmute(crate::rebase(crate::jogo::interface::WIDGET_DISPARAR_EVENTO_VM));
+    if h[0] == 0 || h[1] == 0 {
+        crate::jogo::objetos::soltar_handle(&mut h);
+        crate::jogo::objetos::soltar_handle(&mut widget);
+        return;
+    }
+    let disparar: C176TriggerFn = std::mem::transmute(disparar);
     let recebeu = disparar(manager, nome, h.as_ptr()) & 1 != 0;
     C176_ENTREGAS.fetch_add(1, Ordering::Relaxed);
     if recebeu {

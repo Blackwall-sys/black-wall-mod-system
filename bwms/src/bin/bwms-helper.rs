@@ -4,25 +4,144 @@
 //!   has     <bin> <substr>             -> exit 0 se um LC_LOAD_DYLIB contém <substr>, senão 1
 //!   info    <bin>                      -> lista os caminhos de LC_LOAD_DYLIB (1 por linha)
 //!   insert  <bin> <dylib>              -> adiciona um LC_LOAD_DYLIB (na padding do header)
+//!   same-build <atual> <backup>        -> exit 0 se a identidade Mach-O é a mesma, 1 se difere, 2 se ilegível
+//!   build-profile <binary>            -> loja, versão e SHA-256 do cache original
+//!   known-build <binary>              -> Steam ou GOG; exit 1 se não suportado, 2 se ilegível
+//!   check-script-cache <arquivo>      -> exit 0 se as tabelas e os corpos estão completos, 1 se inválido
 //!   natives <dylib> <.reds|pasta>...   -> lista as `native func` declaradas que o dylib não registra (exit 0 nenhuma, 1 alguma, 2 erro)
 //!   migrar  <jogo>                     -> leva os mods ligados da biblioteca antiga para a `Mods/` (exit 0 feito, 1 pendente, 2 erro)
+//!   frameworks <jogo>                  -> lista cópias de frameworks que conflitam com o BWMS
+//!   compile-scripts <jogo> <scc>       -> compila r6/scripts com as cópias em conflito isoladas
 //! Só `std`, o andador de comandos de carga, a conferência de natives e a migração do `bwms-primitives` (do projeto, zero-dep), sem CLT,
 //! roda no Mac liso. (codesign e xattr já são base.)
 
-use bwms_primitives::macho::{comandos_de_carga, LC_LOAD_DYLIB, LC_SEGMENT_64, TAMANHO_DO_CABECALHO};
-use bwms_primitives::native_registrada::{declaradas_em, registrada_em, registrada_no_jogo};
+use bwms_primitives::instalacao::classify::FrameworksIsolados;
+use bwms_primitives::macho::{comandos_de_carga, identidade_do_executavel, LC_LOAD_DYLIB, LC_SEGMENT_64, TAMANHO_DO_CABECALHO};
+use bwms_primitives::native_registrada::{declaradas_em, dono_e_nome_no_jogo, dono_e_nome_registrados};
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::exit;
+use std::process::{exit, Command, ExitStatus};
 
 fn rd_u32(d: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]])
 }
 
+fn conferir_cache_de_scripts(caminho: &Path) -> io::Result<()> {
+    let invalido = || io::Error::new(io::ErrorKind::InvalidData, "invalid or truncated redscript cache");
+    let arquivo = fs::File::open(caminho)?;
+    let tamanho = arquivo.metadata()?.len();
+    let mut leitor = BufReader::new(arquivo);
+    let mut cabecalho = [0; 116];
+    leitor.read_exact(&mut cabecalho[..104])?;
+    if &cabecalho[..4] != b"REDS" || rd_u32(&cabecalho, 4) != 14 {
+        return Err(invalido());
+    }
+    // O formato 2.5 adiciona uma tabela de 12 bytes por definição. O scc também grava o layout legado.
+    let tem_registros = rd_u32(&cabecalho, 8) & 2 != 0;
+    let inicio = if tem_registros {
+        leitor.read_exact(&mut cabecalho[104..])?;
+        116
+    } else {
+        104
+    };
+    let contagem = rd_u32(&cabecalho, 84);
+    if rd_u32(&cabecalho, 32) != inicio || contagem == 0
+        || (tem_registros && rd_u32(&cabecalho, 108) != contagem)
+    {
+        return Err(invalido());
+    }
+    let larguras = [1, 4, 4, 4, 20, 4, 12];
+    let n = if tem_registros { 7 } else { 6 };
+    for (i, largura) in larguras.into_iter().take(n).enumerate() {
+        let pos = 32 + i * 12;
+        let offset = rd_u32(&cabecalho, pos);
+        let quantidade = rd_u32(&cabecalho, pos + 4);
+        if (quantidade != 0 && offset < inicio) || u64::from(offset) + u64::from(quantidade) * largura > tamanho {
+            return Err(invalido());
+        }
+    }
+    leitor.seek(SeekFrom::Start(u64::from(rd_u32(&cabecalho, 80))))?;
+    let mut definicao = [0; 20];
+    for _ in 0..contagem {
+        leitor.read_exact(&mut definicao)?;
+        let offset = rd_u32(&definicao, 8);
+        let comprimento = rd_u32(&definicao, 12);
+        if (comprimento != 0 && offset < inicio) || u64::from(offset) + u64::from(comprimento) > tamanho {
+            return Err(invalido());
+        }
+    }
+    Ok(())
+}
+
 fn str_at(d: &[u8], s: usize) -> (&[u8], usize) {
     let end = d[s..].iter().position(|&b| b == 0).map(|p| s + p).unwrap_or(s);
     (&d[s..end], end)
+}
+
+fn ler_identidade(caminho: &Path) -> io::Result<(u32, [u8; 16])> {
+    let mut arquivo = fs::File::open(caminho)?;
+    let mut cabecalho = [0; TAMANHO_DO_CABECALHO];
+    arquivo.read_exact(&mut cabecalho)?;
+    let comandos = rd_u32(&cabecalho, 20) as usize;
+    // O cabeçalho dos executáveis do jogo tem poucos KiB. Limita a alocação
+    // antes de ler sizeofcmds de um backup possivelmente incompleto.
+    if comandos > 1024 * 1024 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "load commands are too large"));
+    }
+    let mut bytes = cabecalho.to_vec();
+    bytes.resize(TAMANHO_DO_CABECALHO + comandos, 0);
+    arquivo.read_exact(&mut bytes[TAMANHO_DO_CABECALHO..])?;
+    let identidade = identidade_do_executavel(&bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid Mach-O identity"))?;
+    let tamanho = arquivo.metadata()?.len();
+    let segmentos = bwms_primitives::enderecos::segmentos(&bytes)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid Mach-O segments"))?;
+    let tem_texto = segmentos.iter().any(|s| s.nome == "__TEXT" && s.tamanho_arquivo > bytes.len() as u64);
+    if !tem_texto || segmentos.iter().any(|s| s.arquivo.checked_add(s.tamanho_arquivo).is_none_or(|fim| fim > tamanho)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated Mach-O segments"));
+    }
+    Ok(identidade)
+}
+
+fn mesma_build(args: &[String]) -> i32 {
+    let [atual, backup] = args else {
+        eprintln!("usage: bwms-helper same-build <executable> <backup>");
+        return 2;
+    };
+    match (ler_identidade(Path::new(atual)), ler_identidade(Path::new(backup))) {
+        (Ok(a), Ok(b)) => i32::from(a != b),
+        (Err(e), _) => {
+            eprintln!("could not identify {atual}: {e}");
+            2
+        }
+        (_, Err(e)) => {
+            eprintln!("could not identify {backup}: {e}");
+            2
+        }
+    }
+}
+
+fn consultar_build(args: &[String], perfil: bool) -> i32 {
+    use bwms_primitives::macho::build_conhecida;
+    let [arquivo] = args else {
+        eprintln!("Uso: bwms-helper {} <executável>", if perfil { "build-profile" } else { "known-build" });
+        return 2;
+    };
+    match ler_identidade(Path::new(arquivo)).map(build_conhecida) {
+        Ok(Some(build)) if perfil => {
+            let digest: String = build.sha256_cache_original().iter().map(|byte| format!("{byte:02x}")).collect();
+            println!("{} {} {digest}", build.loja(), build.versao());
+        }
+        Ok(Some(build)) => println!("{}", build.loja()),
+        Ok(None) => return 1,
+        Err(e) => {
+            eprintln!("could not identify {arquivo}: {e}");
+            return 2;
+        }
+    }
+    0
 }
 
 /// Os `.reds` de `caminho`: o próprio arquivo, ou os da pasta em qualquer profundidade, como o `find <pasta> -name '*.reds'` (link de
@@ -77,7 +196,7 @@ fn natives(args: &[String]) -> i32 {
     let mut declaradas = BTreeSet::new();
     for arquivo in &arquivos {
         match fs::read(arquivo) {
-            Ok(texto) => declaradas.extend(declaradas_em(&String::from_utf8_lossy(&texto)).iter().map(|d| d.nome.to_owned())),
+            Ok(texto) => declaradas.extend(declaradas_em(&String::from_utf8_lossy(&texto)).iter().map(|d| (d.dono.map(str::to_owned), d.nome.to_owned()))),
             Err(e) => {
                 eprintln!("error reading {}: {e}", arquivo.display());
                 return 2;
@@ -85,16 +204,20 @@ fn natives(args: &[String]) -> i32 {
         }
     }
     let binarios = [binario];
-    let mut faltam: Vec<&String> = declaradas.iter().filter(|nome| !registrada_em(nome, &binarios)).collect();
+    let mut faltam: Vec<_> = declaradas.iter().filter(|(dono, nome)| !dono_e_nome_registrados(dono.as_deref(), nome, &binarios)).collect();
     // O que o dylib não registra pode ser native do próprio jogo que a ponte declara de novo: com `BWMS_JOGO=<executável>` (o instalador
     // passa o binário do jogo), ela conta como registrada. O executável só é lido nesse caso.
     if !faltam.is_empty() {
         if let Some(exe) = std::env::var_os("BWMS_JOGO").and_then(|p| fs::read(p).ok()) {
-            faltam.retain(|nome| !registrada_no_jogo(nome, &exe));
+            faltam.retain(|(dono, nome)| !dono_e_nome_no_jogo(dono.as_deref(), nome, &exe));
         }
     }
-    for nome in &faltam {
-        println!("{nome}");
+    for (dono, nome) in &faltam {
+        if let Some(dono) = dono {
+            println!("{dono}.{nome}");
+        } else {
+            println!("{nome}");
+        }
     }
     let nome_do_dylib = Path::new(dylib).file_name().map_or_else(|| dylib.into(), |n| n.to_string_lossy());
     eprintln!(
@@ -131,12 +254,66 @@ fn migrar(args: &[String]) -> i32 {
     }
 }
 
+struct FontesTemporarias(PathBuf);
+
+impl Drop for FontesTemporarias {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compilar_scripts(jogo: &Path, scc: &Path) -> io::Result<ExitStatus> {
+    let jogo = jogo.canonicalize()?;
+    let r6 = jogo.join("r6");
+    let scripts = r6.join("scripts");
+    let frameworks = FrameworksIsolados::detectar(&jogo);
+    let mut cmd = Command::new(scc);
+    cmd.env_clear().arg("-compile");
+    if !frameworks.ativo() {
+        return cmd.arg(scripts).status();
+    }
+
+    let mut lista = Vec::new();
+    for (fonte, _) in frameworks.fontes(&scripts).filter(|(p, _)| p.extension().is_some_and(|x| x == "reds")) {
+        let fonte = fonte.to_str().filter(|p| !p.contains(['\n', '\r'])).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "a script path cannot be represented in the compiler list")
+        })?;
+        lista.extend_from_slice(fonte.as_bytes());
+        lista.push(b'\n');
+    }
+    let red4 = jogo.join("red4ext");
+    let mut tentativa = 0u64;
+    let pasta = loop {
+        let caminho = red4.join(format!(".bwms-install-scripts-{}-{tentativa}", std::process::id()));
+        match fs::create_dir(&caminho) {
+            Ok(()) => break FontesTemporarias(caminho),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => tentativa += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let staging = pasta.0.join("scripts");
+    fs::create_dir(&staging)?;
+    fs::create_dir_all(r6.join("logs"))?;
+    for nome in ["cache", "config", "logs"] {
+        std::os::unix::fs::symlink(r6.join(nome), pasta.0.join(nome))?;
+    }
+    let caminhos = pasta.0.join("caminhos.txt");
+    fs::write(&caminhos, lista)?;
+    cmd.arg(staging).arg("-compilePathsFile").arg(caminhos).status()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
         eprintln!("usage: bwms-helper <has|info|insert> <binary> [substr|dylib]");
         eprintln!("       bwms-helper natives <dylib> <file.reds|folder>...");
         eprintln!("       bwms-helper migrar <game folder>");
+        eprintln!("       bwms-helper frameworks <game folder>");
+        eprintln!("       bwms-helper compile-scripts <game folder> <compiler>");
+        eprintln!("       bwms-helper same-build <executable> <backup>");
+        eprintln!("       bwms-helper known-build <executable>");
+        eprintln!("       bwms-helper build-profile <executable>");
+        eprintln!("       bwms-helper check-script-cache <file>");
         exit(2);
     }
     // `natives` lê o dylib e os `.reds` por conta própria e tem o 1 reservado para "native sem registro".
@@ -145,6 +322,45 @@ fn main() {
     }
     if args[1] == "migrar" {
         exit(migrar(&args[2..]));
+    }
+    if args[1] == "same-build" {
+        exit(mesma_build(&args[2..]));
+    }
+    if args[1] == "known-build" {
+        exit(consultar_build(&args[2..], false));
+    }
+    if args[1] == "build-profile" {
+        exit(consultar_build(&args[2..], true));
+    }
+    if args[1] == "check-script-cache" {
+        let [arquivo] = &args[2..] else {
+            eprintln!("usage: bwms-helper check-script-cache <file>");
+            exit(2);
+        };
+        if let Err(e) = conferir_cache_de_scripts(Path::new(arquivo)) {
+            eprintln!("{arquivo}: {e}");
+            exit(1);
+        }
+        return;
+    }
+    if args[1] == "compile-scripts" {
+        let [jogo, scc] = &args[2..] else {
+            eprintln!("usage: bwms-helper compile-scripts <game folder> <compiler>");
+            exit(2);
+        };
+        match compilar_scripts(Path::new(jogo), Path::new(scc)) {
+            Ok(status) => exit(status.code().unwrap_or(1)),
+            Err(e) => {
+                eprintln!("error compiling scripts: {e}");
+                exit(2);
+            }
+        }
+    }
+    if args[1] == "frameworks" {
+        for caminho in bwms_primitives::instalacao::classify::frameworks_em_conflito(Path::new(&args[2])) {
+            println!("{}", caminho.display());
+        }
+        return;
     }
     let cmd = args[1].as_str();
     let path = &args[2];

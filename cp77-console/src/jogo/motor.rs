@@ -48,7 +48,7 @@ pub(crate) unsafe fn screenshot(caminho: &str, modo: i32) -> bool {
         return false;
     }
     let mut cs = [0u8; 0x20];
-    crate::jogo::cstring::nova(cs.as_mut_ptr(), caminho);
+    if !crate::jogo::cstring::nova(cs.as_mut_ptr(), caminho) { return false; }
     let cb = CallbackVazio([0; 0x50]);
     let tirar: unsafe extern "C" fn(*mut c_void, i32, *const u8, *const CallbackVazio) = std::mem::transmute(f as usize);
     tirar(m, modo, cs.as_ptr(), &cb);

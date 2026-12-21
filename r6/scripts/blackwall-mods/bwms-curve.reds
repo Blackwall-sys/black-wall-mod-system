@@ -1,18 +1,3 @@
-// bwms-curve.reds — curvas de dados do jogo por propriedade de objeto, 2026-09-13.
-//
-// PARA QUE SERVE: ler e editar em runtime as curvas `curveData` que o jogo guarda nos objetos — exposição, luz do sol, névoa, curvas de avaliador — sem
-// arquivo novo. Um ponto é um tempo e um valor; a curva tem o tipo de interpolação e o de ligação entre segmentos.
-//
-// COMO CHEGA NA CURVA: neste build não existem classes de script pra curva. A curva é uma propriedade nativa (`curveData:Float`, `:Vector2`, `:Vector3`,
-// `:Vector4`, `:HDRColor`); `BwmsCurve.Of(objeto, n"nomeDaPropriedade")` aponta pra ela e as chamadas vão pelo nome. Propriedade inexistente ou de outro tipo
-// dá `IsValid() == false`, tamanho -1 e escrita recusada.
-//
-// TIPOS DE INTERPOLAÇÃO: 0 constante, 1 linear, 2 Bézier quadrática, 3 Bézier cúbica, 4 Hermite. LIGAÇÃO: 0 normal, 1 suave, 2 suave simétrica.
-//
-// USO: `let curva = BwmsCurve.Of(config, n"sunColor"); curva.SetSize(2); curva.SetPointHDRColor(1, 0.5, new HDRColor(1.0, 0.8, 0.6, 1.0));`
-//
-// `BwmsCurve` é uma classe só, com métodos por tipo de valor.
-
 public class BwmsCurve {
     private let m_owner: wref<IScriptable>;
     private let m_property: CName;
@@ -24,7 +9,6 @@ public class BwmsCurve {
         return curve;
     }
 
-    // 0 Float, 1 Vector2, 2 Vector3, 3 Vector4, 4 HDRColor; -1 sem curva.
     public func GetValueKind() -> Int32 {
         let owner: ref<IScriptable> = this.m_owner;
         let kind: Int32 = BwmsCurveKind(owner, this.m_property);
@@ -72,7 +56,6 @@ public class BwmsCurve {
         return ok;
     }
 
-    // Tempo do ponto; um valor gigante (1e30) fora da faixa.
     public func GetPoint(index: Int32) -> Float {
         let owner: ref<IScriptable> = this.m_owner;
         let point: Float = BwmsCurvePoint(owner, this.m_property, index);
@@ -85,7 +68,6 @@ public class BwmsCurve {
         return value;
     }
 
-    // Tempo e os 4 componentes de uma vez; componentes além do tipo são ignorados.
     public func SetPointComponents(index: Int32, point: Float, x: Float, y: Float, z: Float, w: Float) -> Bool {
         let owner: ref<IScriptable> = this.m_owner;
         let pointOk: Bool = BwmsCurveSetPoint(owner, this.m_property, index, point);

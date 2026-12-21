@@ -117,11 +117,12 @@ pub(crate) unsafe extern "C" fn tramp_visionmode_set_braindance_mode(_c: *mut c_
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let sys = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
     let modo = args.get(1).map(|(v, _)| *v as u32).unwrap_or(0);
-    let pronto = rtti::sane(sys)
+    let endereco = crate::rebase(VISIONMODE_SET_BRAINDANCE_VM);
+    let pronto = !endereco.is_null() && rtti::sane(sys)
         && crate::memoria::is_readable(sys as *const c_void, VISIONMODE_MUNDO_OFF + 8)
         && rd_u64(sys, VISIONMODE_MUNDO_OFF) != 0;
     if pronto {
-        let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(crate::rebase(VISIONMODE_SET_BRAINDANCE_VM));
+        let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(endereco);
         f(sys, modo);
     }
     crate::log_dev!("[visionmode] SetBraindanceMode(system={sys:p}, {modo}) -> {pronto}");

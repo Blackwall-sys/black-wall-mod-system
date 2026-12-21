@@ -77,7 +77,7 @@ pub(crate) unsafe extern "C" fn tramp_ping(_ctx: *mut c_void, _frame: *mut c_voi
 pub fn eventos_ativos() -> usize {
     let mut eventos: Vec<u64> = CALLBACKS.lock().map(|c| c.iter().map(|(ev, _, _, _)| *ev).collect()).unwrap_or_default();
     if let Ok(sc) = STATIC_CALLBACKS.lock() {
-        eventos.extend(sc.iter().map(|(ev, _, _)| *ev));
+        eventos.extend(sc.iter().map(|(ev, _, _, _)| *ev));
     }
     eventos.sort_unstable();
     eventos.dedup();
@@ -160,7 +160,7 @@ pub(crate) unsafe fn register_c118_natives(reg: &Registry, proto: *mut c_void) {
 }
 
 pub(crate) unsafe fn register_c122_natives(reg: &Registry, proto: *mut c_void) {
-    let ok = registro_de_prova!(register_argful_by_types(reg, proto, &["handle:IScriptable", "Uint64", "Uint64", "Bool"], "BwmsC122Anotar", "BwmsC122Anotar", corpo_de_prova!(tramp_c122_anotar)));
+    let ok = registro_de_prova!(register_argful_by_types(reg, proto, &["handle:CResource", "Uint64", "Uint64", "Bool"], "BwmsC122Anotar", "BwmsC122Anotar", corpo_de_prova!(tramp_c122_anotar)));
     crate::log_dev!("[reg] register_all: c122 BwmsC122Anotar={ok}");
 }
 
@@ -906,9 +906,9 @@ pub(crate) static C129_DESPACHOS: Mutex<Vec<(bool, bool, usize)>> = Mutex::new(V
 pub(crate) fn registrar_callback_estatico(evento: &str, classe: &str, funcao: &str) -> bool {
     let eh = cname(evento);
     let novo = STATIC_CALLBACKS.lock().is_ok_and(|mut sc| {
-        let dup = sc.iter().any(|(e, c, f)| *e == eh && c == classe && f == funcao);
+        let dup = sc.iter().any(|(e, c, f, _)| *e == eh && c == classe && f == funcao);
         if !dup {
-            sc.push((eh, classe.to_string(), funcao.to_string()));
+            sc.push((eh, classe.to_string(), funcao.to_string(), 0));
         }
         !dup
     });
@@ -958,8 +958,10 @@ pub(crate) fn es20_desligar_parte(entidade: u64, parte: u64) {
 struct Es22EstadoGuardado {
     entidade: u64,
     base: u64,
+    componente: [u64; 2],
     estado: Option<bwms_primitives::override_state::ComponentState>,
     parte: Option<u64>,
+    parte_direta: Option<u64>,
     parte_de_teste: u64,
     recurso: Option<DynamicAppearanceName>,
 }
@@ -967,13 +969,15 @@ struct Es22EstadoGuardado {
 static ES22_ESTADO_GUARDADO: Mutex<Option<Es22EstadoGuardado>> = Mutex::new(None);
 
 /// Guarda o estado do nome base e o `ResourceState` da parte de teste antes do setup do smoke; uma guarda nova troca a anterior.
-pub(crate) fn es22_guardar_estado(entidade: u64, base: u64, parte_de_teste: u64) -> bool {
+pub(crate) fn es22_guardar_estado(entidade: u64, base: u64, componente: [u64; 2], parte_de_teste: u64) -> bool {
     let recurso = ES22_RESOURCE_STATE.lock().ok().and_then(|g| g.iter().find(|(k, _)| *k == (entidade, parte_de_teste)).map(|(_, s)| s.clone()));
     let guardado = Es22EstadoGuardado {
         entidade,
         base,
+        componente,
         estado: es20_estado(entidade, base),
         parte: es22_parte_do_componente(entidade, base),
+        parte_direta: es22_parte_ligada_diretamente(entidade, base, componente),
         parte_de_teste,
         recurso,
     };
@@ -996,6 +1000,7 @@ pub(crate) fn es22_restaurar_estado() -> bool {
         }
     }
     es20_restaurar_parte(g.entidade, g.base, g.parte);
+    es22_restaurar_parte_direta(g.entidade, g.base, g.componente, g.parte_direta);
     match &g.recurso {
         Some(seletor) => es22_ligar_parte_seletor(g.entidade, g.parte_de_teste, seletor),
         None => es20_desligar_parte(g.entidade, g.parte_de_teste),
@@ -1058,6 +1063,7 @@ pub(crate) fn es22_esquecer(entidade: u64, nomes_base: &[u64], partes: &[u64]) {
     if let Ok(mut g) = ES22_COMPONENT_APPEARANCE.lock() {
         g.retain(|((e, n), _)| !(*e == entidade && nomes_base.contains(n)));
     }
+    es22_retirar_partes_diretas(entidade, |base, parte| nomes_base.contains(&base) && partes.contains(&parte));
     if let Ok(mut g) = ES22_RESOURCE_STATE.lock() {
         g.retain(|((e, p), _)| !(*e == entidade && partes.contains(p)));
     }
@@ -3642,10 +3648,14 @@ pub(crate) unsafe fn setor_teste_no_cozido(this: *mut c_void, hash: u64) {
         return;
     }
     let vt = crate::rebase(NO_MESH_COZIDO_VPTR_VM) as u64;
+    if vt == 0 {
+        return;
+    }
     let no_do_setup = |i: usize| (setups_ptr.add(i * 0x90 + 0x50) as *const u64).read_unaligned();
     let alvo = (0..setups).find(|&i| {
         let no = no_do_setup(i);
-        no >= 0x1_0000_0000 && no & 7 == 0 && (no as *const u64).read_unaligned() == vt && item_cozido_do_setup(no as *const u8, setups_ptr.add(i * 0x90), 0x21).is_ok()
+        crate::rtti::sane(no as *mut c_void) && crate::memoria::is_readable(no as *const c_void, 8)
+            && (no as *const u64).read_unaligned() == vt && item_cozido_do_setup(no as *const u8, setups_ptr.add(i * 0x90), 0x21).is_ok()
     });
     let Some(i0) = alvo else {
         if COZIDO_SETORES_VISTOS.fetch_add(1, Ordering::Relaxed) == 59 {
@@ -4728,10 +4738,10 @@ mod testes_de_eventos_ativos {
         assert_eq!(super::eventos_ativos(), base + 1, "2 ouvintes do mesmo evento são 1 evento");
         CALLBACKS.lock().expect("trava de CALLBACKS").retain(|(e, _, _, _)| *e != ev);
         assert_eq!(super::eventos_ativos(), base, "saída da tabela fora do UnregisterCallback desconta");
-        STATIC_CALLBACKS.lock().expect("trava de STATIC_CALLBACKS").push((ev, "BwmsTesteAtivos".to_string(), "OnEvento".to_string()));
+        STATIC_CALLBACKS.lock().expect("trava de STATIC_CALLBACKS").push((ev, "BwmsTesteAtivos".to_string(), "OnEvento".to_string(), 0));
         ativar_hooks_do_evento(ev);
         assert_eq!(super::eventos_ativos(), base + 1, "callback estático também é ouvinte");
-        STATIC_CALLBACKS.lock().expect("trava de STATIC_CALLBACKS").retain(|(e, _, _)| *e != ev);
+        STATIC_CALLBACKS.lock().expect("trava de STATIC_CALLBACKS").retain(|(e, _, _, _)| *e != ev);
         assert_eq!(super::eventos_ativos(), base);
     }
 }

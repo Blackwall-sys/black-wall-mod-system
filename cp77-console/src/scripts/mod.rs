@@ -13,3 +13,7 @@ pub(crate) mod carregador;
 
 pub(crate) mod compilacao_no_lancamento;
 
+pub(crate) mod configuracoes_de_mod;
+
+mod virtual_atelier;
+mod equipment_ex;

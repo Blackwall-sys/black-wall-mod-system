@@ -28,6 +28,7 @@ pub mod override_state;
 pub mod rdar;
 pub mod regex;
 pub mod restarget;
+pub mod slots_cabelo;
 pub mod tabelas;
 pub mod targets;
 pub mod tweaks;

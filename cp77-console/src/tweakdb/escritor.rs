@@ -357,14 +357,36 @@ pub(crate) fn bytes_do_texto(tipo: &str, v: &str) -> Option<Vec<u8>> {
     }
 }
 
+pub(crate) fn normalizar_cname_de_tweak(texto: &str) -> String {
+    let texto = texto.trim();
+    let texto = texto.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(texto);
+    bwms_primitives::tweaks::normalizar_para("CName", texto)
+}
+
+fn bytes_do_cname_registrado(texto: &str, registrar: impl FnOnce(&str) -> u64) -> Option<Vec<u8>> {
+    let nome = normalizar_cname_de_tweak(texto);
+    let hash = match nome.as_str() {
+        "" | "None" => 0u64,
+        nome => std::num::NonZeroU64::new(registrar(nome))?.get(),
+    };
+    Some(hash.to_le_bytes().to_vec())
+}
+
+/// O motor recupera o texto de `CName` para interpretar seletores de aparência com `!`. A conversão pura calcula apenas o hash.
+fn bytes_do_texto_vivo(tipo: &str, texto: &str) -> Option<Vec<u8>> {
+    match tipo {
+        "CName" => bytes_do_cname_registrado(texto, crate::cname::registrar_no_pool),
+        _ => bytes_do_texto(tipo, texto),
+    }
+}
+
 /// O elemento `texto` de um `array:<elem>` nos bytes do motor; o `String` é um `CString` montado pelo construtor do jogo.
 pub(crate) unsafe fn elemento_em_bytes(elem: &str, texto: &str) -> Option<Vec<u8>> {
     if elem == "String" {
         let mut cs = vec![0u8; 0x20];
-        crate::jogo::cstring::nova(cs.as_mut_ptr(), texto);
-        return Some(cs);
+        return crate::jogo::cstring::nova(cs.as_mut_ptr(), texto).then_some(cs);
     }
-    bytes_do_texto(elem, texto.trim())
+    bytes_do_texto_vivo(elem, texto.trim())
 }
 
 /// Dois elementos de `array:<elem>` iguais como o motor compara: `String` pelo texto (o `CString` guarda ponteiro), o resto byte a byte.
@@ -431,12 +453,13 @@ pub(crate) unsafe fn gravar_texto(id: u64, texto: &str) -> bool {
         };
     }
     // Formato explícito (`n"X"`, `t"X"`, `r"X"`, `l"X"`) antes de tirar aspas: sem a aspa do fim ele deixa de ser reconhecido.
-    let normal = bwms_primitives::tweaks::normalizar_para(&tipo, texto.trim());
+    let texto = texto.trim();
+    let normal = bwms_primitives::tweaks::normalizar_para(&tipo, texto);
     let v = normal.trim_matches('"');
     if tipo == "String" {
-        return gravar_string(id, string_de_lockey(texto.trim()).as_deref().unwrap_or(v));
+        return gravar_string(id, string_de_lockey(texto).as_deref().unwrap_or(v));
     }
-    let Some(mut dados) = bytes_do_texto(&tipo, v) else {
+    let Some(mut dados) = bytes_do_texto_vivo(&tipo, if tipo == "CName" { texto } else { v }) else {
         crate::log_dev!("[tweakdb] gravar_texto({id:#x}): '{v}' não serve pro tipo '{tipo}'");
         return false;
     };
@@ -492,10 +515,10 @@ unsafe fn criar_flat_com_padrao(t: *mut u8, id: u64, tipo: &str, texto: &str, pa
         carga_com_alocador_de(fonte, tam_fonte, tam, alinh, &bytes)?.to_vec()
     } else if tipo == "String" {
         let mut cs = vec![0u8; 0x20];
-        crate::jogo::cstring::nova(cs.as_mut_ptr(), texto.trim().trim_matches('"'));
-        cs
+        crate::jogo::cstring::nova(cs.as_mut_ptr(), texto.trim().trim_matches('"')).then_some(cs)?
     } else {
-        let mut d = bytes_do_texto(tipo, texto.trim().trim_matches('"'))?;
+        let texto = texto.trim();
+        let mut d = bytes_do_texto_vivo(tipo, if tipo == "CName" { texto } else { texto.trim_matches('"') })?;
         d.resize(d.len().max(8), 0);
         d
     };
@@ -521,7 +544,7 @@ pub(crate) unsafe fn gravar_string(id: u64, texto: &str) -> bool {
         return false;
     }
     let mut cs = [0u8; 0x20];
-    crate::jogo::cstring::nova(cs.as_mut_ptr(), texto);
+    if !crate::jogo::cstring::nova(cs.as_mut_ptr(), texto) { return false; }
     gravar_valor(id, id, &cs, 8).is_some()
 }
 
@@ -804,6 +827,48 @@ mod tests {
         assert_eq!(escalar_do_texto(lk, "l\"BwmsFmt\""), escalar_do_texto(lk, "BwmsFmt"));
         assert_eq!(escalar_do_texto(lk, "LocKey(\"BwmsFmt\")"), escalar_do_texto(lk, "BwmsFmt"));
         assert_eq!(escalar_do_texto(lk, "LocKey(48683)"), Some(48683));
+    }
+
+    #[test]
+    fn registra_o_nome_completo_da_variante_expandida_do_yaml() {
+        use bwms_primitives::{operacoes::{EditOp, Op}, tweaks};
+        let caminho = "void_Chainlink_Necklaces.yaml";
+        let yaml = "Items.yv_chainlink_necklace_01_${base_color}:\n  $base: Items.GenericOuterChestClothing\n  $instances:\n    - { base_color: black, icon: 01 }\n  entityName: yv_chainlink_necklace_01\n  appearanceName: yv_chainlink_necklace_01_!${base_color}\n  placementSlots:\n    - !append OutfitSlots.Neckwear\n";
+        let raiz = tweaks::template::expand(&tweaks::yaml::parse(yaml).unwrap()).unwrap();
+        let ops = tweaks::interpret_do_jogo(&raiz, caminho, false, tweaks::GAME_VERSION).unwrap();
+        let nome = ops.iter().find_map(|op| match op {
+            Op::Edit { flat, op: EditOp::Assign(nome) } if flat == "Items.yv_chainlink_necklace_01_black.appearanceName" => Some(nome),
+            _ => None,
+        }).expect("appearanceName expandido");
+        assert!(ops.iter().any(|op| matches!(op,
+            Op::Edit { flat, op: EditOp::Append(slot) }
+                if flat == "Items.yv_chainlink_necklace_01_black.placementSlots" && slot == "OutfitSlots.Neckwear"
+        )));
+
+        let mut pool = std::collections::HashMap::new();
+        let registrar = |nome: &str| {
+            let hash = crate::cname::cname(nome);
+            pool.insert(hash, nome.to_string());
+            hash
+        };
+        assert_eq!(nome, "yv_chainlink_necklace_01_!black");
+        let bytes = super::bytes_do_cname_registrado(nome, registrar).unwrap();
+        let hash = u64::from_le_bytes(bytes.try_into().unwrap());
+        let aparencia = crate::aparencia::DynamicAppearanceName::parse(&pool[&hash]);
+        assert_eq!(aparencia.variant, crate::cname::cname("black"));
+    }
+
+    #[test]
+    fn registro_do_cname_preserva_formatos_e_trata_falha_do_pool() {
+        let nome = "bwms_test_!black";
+        let esperado = Some(crate::cname::cname(nome).to_le_bytes().to_vec());
+        for texto in [nome, "\"bwms_test_!black\"", "n\"bwms_test_!black\"", "CName(\"bwms_test_!black\")"] {
+            assert_eq!(super::bytes_do_cname_registrado(texto, crate::cname::cname), esperado);
+        }
+        for texto in ["", "None", "n\"None\""] {
+            assert_eq!(super::bytes_do_cname_registrado(texto, |_| panic!("CName vazio não entra no pool")), Some(vec![0; 8]));
+        }
+        assert_eq!(super::bytes_do_cname_registrado(nome, |_| 0), None);
     }
 
     #[test]

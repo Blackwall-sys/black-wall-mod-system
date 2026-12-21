@@ -8,6 +8,8 @@
 //! O formato de vértice é o mesmo que o pipeline do overlay espera, então os três (splash,
 //! terminal e overlay) compartilham um pipeline e uma textura só.
 
+use super::glifos_chineses;
+
 /// Glifo de 7 colunas × 13 linhas com traço de 1 px, desenhado no projeto: um byte por linha, bit 6 =
 /// coluna da esquerda; índice = código ASCII − 32 (32..126). A métrica é essa por causa da MARCA: numa
 /// caixa de 5×7 as diagonais do desenho isométrico ganham degrau duplo e as quatro letras se fundem
@@ -133,7 +135,7 @@ pub(crate) const INICIO_TEXTO_ASCII: usize = 95;
 pub(crate) const INICIO_TEXTO_LATIN1: usize = INICIO_TEXTO_ASCII + 95;
 pub(crate) const CELULA_BRANCA: usize = INICIO_TEXTO_LATIN1 + 96;
 pub(crate) const ATLAS_L: usize = CELULA_L * (CELULA_BRANCA + 1);
-pub(crate) const ATLAS_A: usize = CELULA_A;
+pub(crate) const ATLAS_A: usize = CELULA_A * (1 + glifos_chineses::LINHAS);
 
 /// Um glifo escrito como grade legível: 13 linhas de 7 colunas, `#` aceso. Hex à mão é onde erro de
 /// pixel passa sem ninguém ver; em grade, dá pra revisar olhando.
@@ -326,38 +328,60 @@ pub(crate) fn celula_de_texto(c: char) -> usize {
     }
 }
 
-fn gravar_glifo(px: &mut [u8], celula: usize, glifo: &[u8; ALTURA_GLIFO]) {
+fn gravar_glifo(px: &mut [u8], x: usize, y: usize, glifo: &[u8; ALTURA_GLIFO]) {
     for (linha, bits) in glifo.iter().enumerate() {
         for coluna in 0..LARGURA_GLIFO {
             if bits & (1 << (LARGURA_GLIFO - 1 - coluna)) == 0 {
                 continue;
             }
-            let o = ((linha * ATLAS_L) + celula * CELULA_L + coluna) * 4;
-            px[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            px[(y + linha) * ATLAS_L + x + coluna] = 255;
         }
     }
 }
 
-/// RGBA8 direto: o shader faz `cor_do_vértice * textura`, então o atlas é branco com o alfa do glifo.
-pub(crate) fn montar_atlas() -> Vec<u8> {
-    let mut px = vec![0u8; ATLAS_L * ATLAS_A * 4];
-    for (i, glifo) in FONTE.iter().enumerate() {
-        gravar_glifo(&mut px, i, glifo);
-    }
-    for i in 0..95 {
-        let c = char::from_u32((PRIMEIRO_CODIGO + i) as u32).unwrap_or('?');
-        gravar_glifo(&mut px, INICIO_TEXTO_ASCII + i, &glifo_ascii_de_texto(c));
-    }
-    for i in 0..96u32 {
-        gravar_glifo(&mut px, INICIO_TEXTO_LATIN1 + i as usize, &glifo_latin1(0xA0 + i));
-    }
-    for linha in 0..ATLAS_A {
-        for coluna in 0..CELULA_L {
-            let o = ((linha * ATLAS_L) + CELULA_BRANCA * CELULA_L + coluna) * 4;
-            px[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+/// A primeira linha contém a marca, os glifos latinos e o branco das formas.
+pub(crate) fn mascara_latina() -> &'static [u8] {
+    static LATINA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    LATINA.get_or_init(|| {
+        let mut px = vec![0u8; ATLAS_L * CELULA_A];
+        for (i, glifo) in FONTE.iter().enumerate() {
+            gravar_glifo(&mut px, i * CELULA_L, 0, glifo);
         }
-    }
-    px
+        for i in 0..95 {
+            let c = char::from_u32((PRIMEIRO_CODIGO + i) as u32).unwrap_or('?');
+            gravar_glifo(&mut px, (INICIO_TEXTO_ASCII + i) * CELULA_L, 0, &glifo_ascii_de_texto(c));
+        }
+        for i in 0..96u32 {
+            gravar_glifo(&mut px, (INICIO_TEXTO_LATIN1 + i as usize) * CELULA_L, 0, &glifo_latin1(0xA0 + i));
+        }
+        for linha in 0..CELULA_A {
+            let inicio = linha * ATLAS_L + CELULA_BRANCA * CELULA_L;
+            px[inicio..inicio + CELULA_L].fill(255);
+        }
+        px
+    })
+}
+
+/// Cobertura do atlas completo, calculada na primeira vez que uma malha pede glifos chineses.
+pub(crate) fn mascara_do_atlas() -> &'static [u8] {
+    static ATLAS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    ATLAS.get_or_init(|| {
+        let mut px = vec![0u8; ATLAS_L * ATLAS_A];
+        let latina = mascara_latina();
+        px[..latina.len()].copy_from_slice(latina);
+        let pergunta = glifo_ascii_de_texto('?');
+        for i in glifos_chineses::rasterizar(&mut px) {
+            let (x, y) = glifos_chineses::posicao(i);
+            gravar_glifo(&mut px, x + 3, y, &pergunta);
+        }
+        px
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn montar_atlas() -> &'static [u8] {
+    static RGBA: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    RGBA.get_or_init(|| mascara_do_atlas().iter().flat_map(|&a| if a == 0 { [0; 4] } else { [255, 255, 255, a] }).collect())
 }
 
 /// Mesmo formato de vértice que o pipeline do overlay já espera: posição em pixels, uv, cor RGBA8.
@@ -400,6 +424,7 @@ pub(crate) fn recortar_poligono(pontos: &[[f32; 2]], r: [f32; 4]) -> Vec<[f32; 2
 pub(crate) struct Malha {
     pub(crate) vertices: Vec<Vertice>,
     pub(crate) indices: Vec<u16>,
+    pub(crate) usa_glifos_chineses: bool,
     /// Retângulo [x0, y0, x1, y1] fora do qual nada é desenhado. O splash nunca liga isto (`None` é o
     /// comportamento de sempre); o terminal liga dentro das áreas roláveis, pra o log não vazar por
     /// cima do resto.
@@ -477,6 +502,21 @@ impl Malha {
     }
 
     /// Escreve `texto` com o canto superior esquerdo em (x, y). `escala` multiplica o glifo de 7×13.
+    fn glifo_chines(&mut self, x: f32, y: f32, escala: f32, cor: [u8; 4], indice: usize) {
+        self.usa_glifos_chineses = true;
+        let (ax, ay) = glifos_chineses::posicao(indice);
+        let largura = glifos_chineses::LARGURA;
+        self.quad(
+            x,
+            y,
+            x + largura as f32 * escala,
+            y + ALTURA_GLIFO as f32 * escala,
+            [ax as f32 / ATLAS_L as f32, ay as f32 / ATLAS_A as f32,
+             (ax + largura) as f32 / ATLAS_L as f32, (ay + ALTURA_GLIFO) as f32 / ATLAS_A as f32],
+            cor,
+        );
+    }
+
     pub(crate) fn texto(&mut self, x: f32, y: f32, escala: f32, cor: [u8; 4], texto: &str) {
         let (mut cx, mut cy) = (x, y);
         let passo = CELULA_L as f32 * escala;
@@ -484,6 +524,13 @@ impl Malha {
             if c == '\n' {
                 cx = x;
                 cy += CELULA_A as f32 * escala;
+                continue;
+            }
+            if let Some(i) = glifos_chineses::indice(c) {
+                if i != 0 {
+                    self.glifo_chines(cx, cy, escala, cor, i);
+                }
+                cx += 2.0 * passo;
                 continue;
             }
             let codigo = c as usize;
@@ -515,7 +562,7 @@ impl Malha {
     }
 
     /// Texto corrido do terminal: usa as faixas de TEXTO do atlas (formas de texto e Latin-1), nunca
-    /// as células da marca. Um caractere fora do Latin-1 vira `?` e ocupa uma célula, como na referência.
+    /// as células da marca. Glifos chineses ocupam duas colunas. Um caractere ausente usa `?`.
     ///
     /// AVANÇO 7 e LINHA 13, não os 8/14 do splash: é a métrica da ProggyClean da referência do
     /// terminal (medido nela: 39 caracteres de título em ~273 px). Com 8 o texto sairia 14%
@@ -532,6 +579,13 @@ impl Malha {
             }
             // O `\r` de um fim de linha CRLF não ocupa lugar nem vira `?`, como na referência: o texto dos plugins chega cru.
             if c == '\r' {
+                continue;
+            }
+            if let Some(i) = glifos_chineses::indice(c) {
+                if i != 0 {
+                    self.glifo_chines(cx, cy, escala, cor, i);
+                }
+                cx += 2.0 * passo;
                 continue;
             }
             if c != ' ' {
@@ -553,9 +607,17 @@ impl Malha {
     }
 }
 
-/// Largura que `texto` ocupa — a fonte é monoespaçada, então é conta, não medição.
+pub(crate) fn colunas_do_caractere(c: char) -> usize {
+    if c == '\r' { 0 } else if glifos_chineses::indice(c).is_some() { 2 } else { 1 }
+}
+
+pub(crate) fn colunas_do_texto(texto: &str) -> usize {
+    texto.chars().map(colunas_do_caractere).sum()
+}
+
+/// Largura que `texto` ocupa, em colunas de uma ou duas unidades por caractere.
 pub(crate) fn largura_do_texto(texto: &str, escala: f32) -> f32 {
-    let maior = texto.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+    let maior = texto.lines().map(colunas_do_texto).max().unwrap_or(0);
     maior as f32 * CELULA_L as f32 * escala
 }
 pub(crate) fn altura_do_texto(texto: &str, escala: f32) -> f32 {
@@ -566,7 +628,7 @@ pub(crate) fn altura_do_texto(texto: &str, escala: f32) -> f32 {
 /// em múltiplo inteiro do pixel (em 0,72× o `nearest` come linhas inteiras do glifo), e sem o teto
 /// pela largura o layout depende da resolução — numa prévia de 1280 o subtítulo saiu com 1476 px.
 pub(crate) fn escala_que_cabe(texto: &str, largura_alvo: f32) -> f32 {
-    let colunas = texto.lines().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f32;
+    let colunas = texto.lines().map(colunas_do_texto).max().unwrap_or(1).max(1) as f32;
     (largura_alvo / (colunas * CELULA_L as f32)).floor().max(1.0)
 }
 
@@ -608,6 +670,28 @@ mod teste {
     }
 
     #[test]
+    fn glifos_chineses_usam_duas_colunas_e_tem_formas_distintas() {
+        let px = mascara_do_atlas();
+        let glifo = |c| {
+            let (x, y) = glifos_chineses::posicao(glifos_chineses::indice(c).expect("caractere no atlas"));
+            (y..y + ALTURA_GLIFO)
+                .flat_map(|l| px[l * ATLAS_L + x..l * ATLAS_L + x + glifos_chineses::LARGURA].iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let chin = glifo('简');
+        let outro = glifo('体');
+        assert!(chin.iter().filter(|&&x| x > 64).count() > 25);
+        assert!(outro.iter().filter(|&&x| x > 64).count() > 25);
+        assert_ne!(chin, outro);
+        assert!(glifo('，').into_iter().any(|x| x != 0));
+        assert!(glifo('\u{3000}').into_iter().all(|x| x == 0));
+        let mut m = Malha::default();
+        m.texto_de_terminal(0.0, 0.0, 1.0, [255; 4], "A简B");
+        assert_eq!(m.vertices[8].pos[0], 3.0 * LARGURA_GLIFO as f32);
+        assert_eq!(colunas_do_texto("A简B"), 4);
+    }
+
+    #[test]
     fn os_16_sinais_vazios_da_marca_tem_desenho_no_texto() {
         for c in "\"#$&+;<=>@[]^`{}".chars() {
             assert!(glifo_ascii_de_texto(c).iter().any(|b| *b != 0), "{c:?} continua vazio no texto");
@@ -637,15 +721,16 @@ mod teste {
         use crate::terminal::rasterizador_de_prova::*;
         let atlas = montar_atlas();
         let tex = Textura { largura: ATLAS_L, altura: ATLAS_A, rgba: &atlas, nitida: true };
-        let linhas: [String; 5] = [
+        let linhas: [String; 6] = [
             (0x20u8..0x50).map(|b| b as char).collect(),
             (0x50u8..0x7F).map(|b| b as char).collect(),
             (0xA0u32..0xD0).filter_map(char::from_u32).collect(),
             (0xD0u32..=0xFF).filter_map(char::from_u32).collect(),
             "não é à ação sessão inventário você ÇÃO É Ã — ⚠".to_string(),
+            "简体中文　模组：只显示问题，最新添加　Ação".to_string(),
         ];
         let escala = 3.0;
-        let (l, a) = (48 * CELULA_L * 3 + 20, 5 * CELULA_A * 3 + 30);
+        let (l, a) = (48 * CELULA_L * 3 + 20, linhas.len() * CELULA_A * 3 + 40);
         let mut m = Malha::default();
         for (i, t) in linhas.iter().enumerate() {
             m.texto_de_terminal(10.0, 10.0 + i as f32 * (CELULA_A as f32 * escala + 4.0), escala, [230, 230, 230, 255], t);

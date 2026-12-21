@@ -108,19 +108,24 @@ fn arquivo_de_ajustes() -> Option<std::path::PathBuf> {
 }
 
 /// Uma linha por informação, do jeito que a aba mostra.
-pub(crate) fn resumo() -> Vec<String> {
+pub(crate) fn resumo(idioma: crate::localizacao::IdiomaDaInterface) -> Vec<String> {
     let mut v = Vec::new();
     let aparelho = APARELHO.lock().map(|a| a.clone()).unwrap_or_default();
     v.push(format!(
-        "Headset: {}",
-        if aparelho.is_empty() { "conectado".to_string() } else { aparelho }
+        "{} {}",
+        idioma.texto("Headset:", "Headset:", "头显："),
+        if aparelho.is_empty() { idioma.texto("conectado", "connected", "已连接") } else { &aparelho }
     ));
     let (l, a) = (LARGURA.load(Ordering::Relaxed), ALTURA.load(Ordering::Relaxed));
     if l > 0 && a > 0 {
         let escala = ESCALA_DE_RENDER.load(Ordering::Relaxed);
-        v.push(format!("Por olho: {}x{} ({escala}% da tela do jogo)", l * escala / 100, a * escala / 100));
+        let dimensoes = format!("{}x{}", l * escala / 100, a * escala / 100);
+        let rotulo = idioma.texto("Por olho:", "Per eye:", "每眼：");
+        let referente = idioma.texto("da tela do jogo", "of the game display", "的游戏画面");
+        v.push(format!("{rotulo} {dimensoes} ({escala}% {referente})"));
     }
-    v.push(format!("Quadros entregues: {}", QUADROS_ENVIADOS.load(Ordering::Relaxed)));
+    let enviados = idioma.texto("Quadros entregues:", "Frames delivered:", "已发送帧数：");
+    v.push(format!("{enviados} {}", QUADROS_ENVIADOS.load(Ordering::Relaxed)));
     v
 }
 
@@ -155,7 +160,7 @@ mod teste {
         LARGURA.store(2000, Ordering::Relaxed);
         ALTURA.store(1000, Ordering::Relaxed);
         ESCALA_DE_RENDER.store(80, Ordering::Relaxed);
-        let linhas = resumo();
+        let linhas = resumo(crate::localizacao::IdiomaDaInterface::Portugues);
         assert!(linhas.iter().any(|l| l.contains("1600x800")), "escala não aplicada: {linhas:?}");
         ESCALA_DE_RENDER.store(100, Ordering::Relaxed);
         LARGURA.store(0, Ordering::Relaxed);

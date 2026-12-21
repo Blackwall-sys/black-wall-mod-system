@@ -533,7 +533,7 @@ pub(crate) unsafe extern "C" fn bwms_igamesystem_onworldattached_hook(this: *mut
     static IGS_OWA_FIRES_DONE: AtomicU64 = AtomicU64::new(0);
     let has_static = STATIC_CALLBACKS
         .lock()
-        .map(|sc| sc.iter().any(|(ev, _, _)| *ev == cname("Session/BeforeStart")))
+        .map(|sc| sc.iter().any(|(ev, _, _, _)| *ev == cname("Session/BeforeStart")))
         .unwrap_or(false);
     // Reserva do `Session/BeforeStart`: desliga na 1ª entrega do `OnWorldAttached` do `game::CallbackSystem` e cede ao dele no mesmo mundo
     // (`inicio::sessao_do_jogo`).
@@ -1320,8 +1320,7 @@ pub(crate) unsafe extern "C" fn tramp_journal_tree_class_name(_c: *mut c_void, f
 #[cfg(feature = "devtools")]
 pub(crate) unsafe extern "C" fn tramp_journal_mover_got_ok(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let _ = rtti::read_params_consuming(current_native_func(), frame);
-    let got = crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64;
-    let ok = crate::memoria::is_readable(got as *const c_void, 8) && got.read_unaligned() == crate::rebase(JOURNAL_ENTRY_MOVER_VM) as u64;
+    let ok = crate::jogo::listas::mover_conferido(JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM).is_some();
     write_bool_ret(out, ok);
 }
 
@@ -1383,8 +1382,7 @@ pub(crate) unsafe fn journal_teste_inserir(jm: *mut c_void) -> i32 {
     if journal_filho_por_id(pasta, JOURNAL_TESTE_ID).is_some() {
         return -3;
     }
-    let mover = (crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64).read_unaligned();
-    if mover != crate::rebase(JOURNAL_ENTRY_MOVER_VM) as u64 {
+    if crate::jogo::listas::mover_conferido(JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM).is_none() {
         return -4;
     }
     let vt = (jm as *const u64).read_unaligned();
@@ -1425,9 +1423,14 @@ pub(crate) unsafe fn journal_teste_desfazer(jm: *mut c_void) -> i32 {
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn journal_desanexar(jm: *mut c_void, tree: *mut c_void, pasta: *mut c_void, dono: *mut [u64; 2]) -> i32 {
     let vt = (jm as *const u64).read_unaligned();
-    let unregister: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(((vt + 0x1e8) as *const u64).read_unaligned() as usize);
+    let unregister = ((vt + 0x1e8) as *const u64).read_unaligned() as usize;
+    let remove = crate::rebase(JOURNALTREE_PAI_REMOVE_VM);
+    if unregister == 0 || remove.is_null() {
+        return -10;
+    }
+    let unregister: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(unregister);
+    let remove: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(remove);
     unregister(jm, dono);
-    let remove: unsafe extern "C" fn(*mut c_void, *mut [u64; 2]) = std::mem::transmute(crate::rebase(JOURNALTREE_PAI_REMOVE_VM));
     remove(tree, dono);
     let arr = (pasta as *mut u8).add(JOURNAL_CONTAINER_ENTRIES_OFF);
     journal_trava(pasta);
@@ -1509,8 +1512,7 @@ pub(crate) unsafe fn journal_mescla_inserir(jm: *mut c_void, res: *mut c_void) -
     if journal_filho_por_id(pasta, JOURNAL_MESCLA_TESTE_ID).is_some() {
         return -6;
     }
-    let mover = (crate::rebase(JOURNAL_ENTRY_MOVER_GOT_VM) as *const u64).read_unaligned();
-    if mover != crate::rebase(JOURNAL_ENTRY_MOVER_VM) as u64 {
+    if crate::jogo::listas::mover_conferido(JOURNAL_ENTRY_MOVER_GOT_VM, JOURNAL_ENTRY_MOVER_VM).is_none() {
         return -9;
     }
     let vt = (jm as *const u64).read_unaligned();
@@ -1837,7 +1839,7 @@ pub(crate) unsafe extern "C" fn tramp_mappin_mod_register_at(_c: *mut c_void, fr
     let posicao = [eixo(2), eixo(3), eixo(4)];
     let poi = args.get(5).map_or(0, |(v, _)| *v as u32);
     let r = if posicao.iter().all(|c| c.is_finite()) {
-        crate::missoes_e_mapa::mappin_de_mod_registrar(busca_do_codigo(if poi != 0 { 10 } else { 0 }), sys, hash, Some(posicao), [0, 0])
+        crate::missoes_e_mapa::mappin_de_mod_registrar(busca_do_codigo(if poi != 0 { 10 } else { 0 }), sys, hash, Some(posicao), [0, 0], 0)
     } else {
         -4
     };
@@ -2826,15 +2828,21 @@ pub(crate) const GRAPHNODE_MOVER_VM: u64 = 0x1_0494_a470;
 
 /// Garante 1 posição livre no `DynArray<Handle>` em `base+off` pelo reserve do motor (`tam + 1`; mover conferido no GOT, nulo com o array vazio).
 pub(crate) unsafe fn handles_folga(base: *const u8, off: usize, got_vm: u64, mover_vm: u64) -> bool {
-    let (_, cap, tam) = handles_arr_em(base, off);
+    let (ptr, cap, tam) = handles_arr_em(base, off);
     if tam < cap {
-        return true;
+        return !ptr.is_null();
     }
-    let mover = (crate::rebase(got_vm) as *const u64).read_unaligned();
-    if mover != crate::rebase(mover_vm) as u64 {
+    if tam > cap {
         return false;
     }
-    crate::jogo::listas::reservar(base.add(off) as *mut c_void, tam + 1, 0x10, 8, if tam == 0 { std::ptr::null() } else { mover as *const c_void });
+    let Some(alvo) = tam.checked_add(1) else { return false };
+    let mover = if tam == 0 {
+        std::ptr::null()
+    } else {
+        let Some(mover) = crate::jogo::listas::mover_conferido(got_vm, mover_vm) else { return false };
+        mover
+    };
+    crate::jogo::listas::reservar(base.add(off) as *mut c_void, alvo, 0x10, 8, mover);
     let (ptr, cap_nova, _) = handles_arr_em(base, off);
     !ptr.is_null() && cap_nova > tam
 }
@@ -2932,13 +2940,14 @@ pub(crate) unsafe fn fase_socket_resolve(ctx: &PatchCtx, no: *const u8, tipo: u6
         }
         return Ok(s);
     }
-    if !handles_folga(no, GRAPHNODE_SOCKETS_OFF, GRAPHSOCKET_MOVER_GOT_VM, GRAPHSOCKET_MOVER_VM) {
+    let endereco = crate::rebase(SOCKET_SET_OWNER_VM);
+    if endereco.is_null() || !handles_folga(no, GRAPHNODE_SOCKETS_OFF, GRAPHSOCKET_MOVER_GOT_VM, GRAPHSOCKET_MOVER_VM) {
         return Err(-4);
     }
     let (s, mut dono) = patch_objeto_novo(ctx.cls_socket, QUESTSOCKET_VPTR_VM)?;
     (s.add(QUESTSOCKET_NOME_OFF) as *mut u64).write_unaligned(h);
     inteiro_grava(s, QUESTSOCKET_TIPO_OFF, ctx.tipo_largura, tipo);
-    let set_owner: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(SOCKET_SET_OWNER_VM));
+    let set_owner: unsafe extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
     set_owner(s as *mut c_void, no as *mut c_void);
     let (_, _, tam) = handles_arr_em(no, GRAPHNODE_SOCKETS_OFF);
     handle_strong_soma(&dono, 1);
@@ -2971,11 +2980,10 @@ pub(crate) unsafe fn factmanager_de(sys: *const c_void) -> *mut c_void {
         return std::ptr::null_mut();
     }
     let vt = rd_u64(fm, 0) as *const c_void;
-    let ok = !vt.is_null()
+    let rotinas = [FACT_GET_VM, FACT_SET_VM, FACT_REMOVER_VM].map(crate::rebase);
+    let ok = rotinas.iter().all(|p| !p.is_null())
         && crate::memoria::is_readable(vt, 0x50)
-        && rd_u64(vt, 0x18) == crate::rebase(FACT_GET_VM) as u64
-        && rd_u64(vt, 0x20) == crate::rebase(FACT_SET_VM) as u64
-        && rd_u64(vt, 0x48) == crate::rebase(FACT_REMOVER_VM) as u64;
+        && [0x18, 0x20, 0x48].into_iter().zip(rotinas).all(|(slot, endereco)| rd_u64(vt, slot) == endereco as u64);
     if ok { fm } else { std::ptr::null_mut() }
 }
 
@@ -2985,7 +2993,11 @@ pub(crate) unsafe fn fact_ler(sys: *const c_void, fact: u32) -> Option<i32> {
     if fm.is_null() {
         return None;
     }
-    let f: extern "C" fn(*mut c_void, u32, u32) -> i32 = std::mem::transmute(crate::rebase(FACT_GET_VM));
+    let endereco = crate::rebase(FACT_GET_VM);
+    if endereco.is_null() {
+        return None;
+    }
+    let f: extern "C" fn(*mut c_void, u32, u32) -> i32 = std::mem::transmute(endereco);
     Some(f(fm, FACTS_STORE_NOMEADO, fact))
 }
 
@@ -3082,8 +3094,10 @@ pub(crate) unsafe fn recurso_da_busca(b: &BuscaCozida, sys: *mut c_void) -> *mut
 
 /// Registra um mappin de mod na busca `b`, na `posicao` dada (7d-2b-2b: a do nó do NodeRef) ou, sem ela, na do 1º elemento cozido + 1 m em Z (7d-2a), com
 /// o Handle `volume` (7e-3c; `[0, 0]` sem volume) cujo strong passa pra tabela — em recusa ele é solto aqui. 1 = ok; -1 sem o hook; -2 sem recurso ou
-/// elemento; -3 o hash já existe no recurso ou na tabela; -9 trava.
-pub(crate) unsafe fn mappin_de_mod_registrar(b: &BuscaCozida, sys: *mut c_void, hash: u32, posicao_dada: Option<[f32; 3]>, volume: [u64; 2]) -> i32 {
+/// elemento; -3 o hash já existe no recurso ou na tabela; -4 posição inválida; -9 trava. O NodeRef original identifica a entidade do POI.
+pub(crate) unsafe fn mappin_de_mod_registrar(
+    b: &BuscaCozida, sys: *mut c_void, hash: u32, posicao_dada: Option<[f32; 3]>, volume: [u64; 2], noderef: u64,
+) -> i32 {
     let recusa = |codigo: i32| {
         if volume[0] != 0 {
             let mut v = volume;
@@ -3096,23 +3110,32 @@ pub(crate) unsafe fn mappin_de_mod_registrar(b: &BuscaCozida, sys: *mut c_void, 
         return recusa(-1);
     }
     let res = recurso_da_busca(b, sys);
-    let Some((ptr, _, tam)) = cookeddata_de(res) else { return recusa(-2) };
-    if ptr.is_null() || tam == 0 || !crate::memoria::is_readable(ptr as *const c_void, 0x20) {
+    let Some((ptr, cap, tam)) = cookeddata_de(res) else { return recusa(-2) };
+    if tam > cap || (tam > 0 && (ptr.is_null() || !crate::memoria::is_readable(ptr.cast(), tam as usize * 0x20))) {
         return recusa(-2);
+    }
+    let posicao = match posicao_dada {
+        Some(posicao) => posicao,
+        None if tam == 0 => return recusa(-2),
+        None => {
+            let p = ptr.add(b.posicao_off) as *const f32;
+            [p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned() + 1.0]
+        }
+    };
+    if !posicao.iter().all(|eixo| eixo.is_finite()) {
+        return recusa(-4);
     }
     let f: MappinBuscaFn = std::mem::transmute(orig);
     if !f(res, hash).is_null() {
         return recusa(-3);
     }
-    let p = ptr.add(b.posicao_off) as *const f32;
-    let posicao = posicao_dada.unwrap_or([p.read_unaligned(), p.add(1).read_unaligned(), p.add(2).read_unaligned() + 1.0]);
     let poi = std::ptr::eq(b, &BUSCA_POI);
     let Ok(mut t) = MAPPINS_DE_MOD.lock() else { return recusa(-9) };
     if t.iter().any(|m| m.hash == hash && m.poi == poi) {
         drop(t);
         return recusa(-3);
     }
-    t.push(MappinDeMod { hash, posicao, poi, volume });
+    t.push(MappinDeMod { hash, posicao, poi, volume, noderef });
     MAPPIN_MODS.fetch_add(1, Ordering::Relaxed);
     crate::veredito_dev!(
         "[mappin-mod] registrado hash {hash:#x} {} na posição {posicao:?}, volume {}",
@@ -3150,8 +3173,12 @@ pub(crate) unsafe extern "C" fn a34_start(root: u64, ctx: u64, recurso: u64) -> 
     {
         let teste = A34_RECURSO_TESTE.load(Ordering::Relaxed);
         if teste != 0 && res == teste {
-            let filho: unsafe extern "C" fn(u64, u64) -> u64 = std::mem::transmute(crate::rebase(A34_FILHO_DO_RECURSO_VM));
-            if filho(root, res) == 0 {
+            let endereco = crate::rebase(A34_FILHO_DO_RECURSO_VM);
+            let valido = !endereco.is_null() && {
+                let filho: unsafe extern "C" fn(u64, u64) -> u64 = std::mem::transmute(endereco);
+                filho(root, res) != 0
+            };
+            if !valido {
                 A34_RECUSADAS.fetch_add(1, Ordering::Relaxed);
                 return 0;
             }
@@ -3298,7 +3325,7 @@ pub(crate) unsafe fn busca_cozida(b: &BuscaCozida, res: *mut c_void, hash: u32) 
         return r;
     }
     let faltas = b.faltas.fetch_add(1, Ordering::Relaxed);
-    let empurrado = mappin_de_mod_empurrar(b, res, hash);
+    let empurrado = mappin_de_mod_empurrar(b, res, hash, f);
     if !empurrado.is_null() {
         return empurrado;
     }
@@ -3324,8 +3351,8 @@ pub(crate) unsafe extern "C" fn poi_busca_replacement(res: *mut c_void, hash: u3
 
 // Parte 7d-1 (2026-09-12): folga nos `cookedData` na carga do mundo. Hook no slot 48 do `MappinSystem` (`OnStreamingWorldLoaded`,
 // `0x1030fb9f0`, `(this, worldRuntimeScene*)`): depois da original, os `cookedData` de mappin (`+0x58`) e de POI (`+0x68`) sem folga ganham
-// `max(2 × mappins de mod, tamanho / 2)` pelo reserve do motor, com os movers conferidos no GOT. Assim o PushBack da 7d não realoca ponteiro já entregue
-// pela busca. Marcador `~/.bwms-hook-mappin-reserva`.
+// uma reserva calculada pelos mappins registrados e pendentes, com os movers conferidos no GOT. O PushBack não realoca ponteiros já
+// entregues pela busca. Marcador `~/.bwms-hook-mappin-reserva`.
 pub(crate) const MAPPINSYSTEM_MUNDO_CARREGADO_VM: u64 = 0x1_030f_b9f0;
 
 pub(crate) const COOKEDMAPPIN_MOVER_GOT_VM: u64 = 0x1_077a_88a0;
@@ -3338,43 +3365,59 @@ pub(crate) const COOKEDPOI_MOVER_VM: u64 = 0x1_0310_adf0;
 
 pub(crate) static ORIG_MAPPIN_MUNDO: AtomicU64 = AtomicU64::new(0);
 
-/// Mappins de mod coletados (a folga da reserva conta 2 por mappin).
+/// Mappins de mod já registrados. A reserva soma também os pins ainda pendentes.
 pub(crate) static MAPPIN_MODS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) type MundoCarregadoFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
 /// Dá folga ao `cookedData` (elementos de 0x20 B) do recurso: `(tamanho, capacidade antes, capacidade depois, 1º elemento igual depois, busca do 1º hash
 /// devolve o mesmo elemento)`; `None` se o recurso, o array ou o mover não conferem.
-pub(crate) unsafe fn cookeddata_folga(res: *mut c_void, got_vm: u64, mover_vm: u64, busca: &BuscaCozida, busca_vm: u64) -> Option<(u32, u32, u32, bool, bool)> {
-    if res.is_null() || !crate::memoria::is_readable(res as *const c_void, 0x50) {
+unsafe fn cookeddata_folga(
+    res: *mut c_void,
+    vagas: u64,
+    busca: &BuscaCozida,
+    busca_vm: u64,
+    resolver_mover: impl FnOnce() -> Option<*const c_void>,
+    reservar: impl FnOnce(*mut c_void, u32, *const c_void),
+) -> Option<(u32, u32, u32, bool, bool)> {
+    let (ptr0, cap0, tam) = cookeddata_de(res)?;
+    if tam > cap0 || (cap0 > 0 && ptr0.is_null()) {
         return None;
     }
-    let arr = (res as *mut u8).add(0x40);
-    let ptr0 = (arr as *const u64).read_unaligned() as *const u8;
-    let cap0 = (arr.add(0x08) as *const u32).read_unaligned();
-    let tam = (arr.add(0x0C) as *const u32).read_unaligned();
-    if ptr0.is_null() || tam == 0 || tam > cap0 || !crate::memoria::is_readable(ptr0 as *const c_void, tam as usize * 0x20) {
+    let vagas = u32::try_from(vagas.max(1)).ok()?;
+    let minimo = tam.checked_add(vagas)?;
+    let arr = (res as *mut u8).add(0x40).cast();
+    if tam == 0 {
+        if cap0 < minimo {
+            // O reserve do motor aceita mover nulo em listas sem elementos.
+            reservar(arr, minimo, std::ptr::null());
+        }
+        let (ptr, cap, tamanho) = cookeddata_de(res)?;
+        return (tamanho == 0 && cap >= minimo && !ptr.is_null()).then_some((0, cap0, cap, true, true));
+    }
+    if !crate::memoria::is_readable(ptr0.cast(), tam as usize * 0x20) {
         return None;
     }
-    let mover = (crate::rebase(got_vm) as *const u64).read_unaligned();
-    if mover != crate::rebase(mover_vm) as u64 {
+    let orig = busca.orig.load(Ordering::Relaxed);
+    let original = if orig == 0 { crate::rebase(busca_vm) as u64 } else { orig };
+    if original == 0 {
         return None;
     }
     let mut primeiro = [0u8; 0x20];
     std::ptr::copy_nonoverlapping(ptr0, primeiro.as_mut_ptr(), 0x20);
-    if tam == cap0 {
-        let extra = ((2 * MAPPIN_MODS.load(Ordering::Relaxed)) as u32).max(tam / 2).max(1);
-        crate::jogo::listas::reservar(arr as *mut c_void, tam + extra, 0x20, 8, mover as *const c_void);
+    if cap0 < minimo {
+        let alvo = tam.checked_add(vagas.max(tam / 2))?;
+        reservar(arr, alvo, resolver_mover()?);
     }
-    let ptr1 = (arr as *const u64).read_unaligned() as *const u8;
-    let cap1 = (arr.add(0x08) as *const u32).read_unaligned();
-    let tam1 = (arr.add(0x0C) as *const u32).read_unaligned();
-    let igual = !ptr1.is_null() && tam1 == tam && std::slice::from_raw_parts(ptr1, 0x20) == &primeiro[..];
+    let (ptr1, cap1, tam1) = cookeddata_de(res)?;
+    if tam1 != tam || cap1 < minimo || !crate::memoria::is_readable(ptr1.cast(), 0x20) {
+        return None;
+    }
+    let igual = std::slice::from_raw_parts(ptr1, 0x20) == &primeiro[..];
     let hash = (primeiro.as_ptr() as *const u32).read_unaligned();
-    let orig = busca.orig.load(Ordering::Relaxed);
-    let f: MappinBuscaFn = std::mem::transmute(if orig == 0 { crate::rebase(busca_vm) as u64 } else { orig });
+    let f: MappinBuscaFn = std::mem::transmute(original);
     let e = f(res, hash);
-    let achou = !e.is_null() && std::slice::from_raw_parts(e, 0x20) == &primeiro[..];
+    let achou = crate::memoria::is_readable(e.cast(), 0x20) && std::slice::from_raw_parts(e, 0x20) == &primeiro[..];
     Some((tam, cap0, cap1, igual, achou))
 }
 
@@ -3387,16 +3430,142 @@ pub(crate) unsafe extern "C" fn mappin_mundo_carregado_replacement(sys: *mut c_v
     if sys.is_null() || !crate::memoria::is_readable(sys as *const c_void, 0x70) {
         return;
     }
-    MAPPIN_SISTEMA.store(sys as usize, Ordering::Relaxed);
     let res_m = ((sys as *const u8).add(BUSCA_MAPPIN.recurso_off) as *const u64).read_unaligned() as *mut c_void;
     let res_p = ((sys as *const u8).add(BUSCA_POI.recurso_off) as *const u64).read_unaligned() as *mut c_void;
-    let m = cookeddata_folga(res_m, COOKEDMAPPIN_MOVER_GOT_VM, COOKEDMAPPIN_MOVER_VM, &BUSCA_MAPPIN, MAPPIN_BUSCA_VM);
-    let p = cookeddata_folga(res_p, COOKEDPOI_MOVER_GOT_VM, COOKEDPOI_MOVER_VM, &BUSCA_POI, POI_BUSCA_VM);
+    let reservar = |arr, cap, mover| {
+        crate::jogo::listas::reservar(arr, cap, 0x20, 8, mover);
+    };
+    let pendentes = PINS_DE_MOD.try_lock().map_or(0, |fila| fila.len() as u64);
+    let registrados = MAPPIN_MODS.load(Ordering::Relaxed);
+    let vagas = registrados.saturating_add(pendentes).saturating_mul(2);
+    let m = cookeddata_folga(
+        res_m, vagas, &BUSCA_MAPPIN, MAPPIN_BUSCA_VM,
+        || crate::jogo::listas::mover_conferido(COOKEDMAPPIN_MOVER_GOT_VM, COOKEDMAPPIN_MOVER_VM),
+        reservar,
+    );
+    let p = cookeddata_folga(
+        res_p, vagas, &BUSCA_POI, POI_BUSCA_VM,
+        || crate::jogo::listas::mover_conferido(COOKEDPOI_MOVER_GOT_VM, COOKEDPOI_MOVER_VM),
+        reservar,
+    );
+    MAPPIN_SISTEMA.store(sys as usize, Ordering::Release);
     let texto = |x: Option<(u32, u32, u32, bool, bool)>| {
-        x.map_or("sem recurso, array ou mover".to_string(), |(t, a, b, i, h)| format!("tam {t} cap {a} → {b}, 1º elemento igual={i}, busca do 1º hash={h}"))
+        match x {
+            None => "sem recurso, array ou mover".to_string(),
+            Some((0, a, b, _, _)) => format!("lista vazia, cap {a} → {b}"),
+            Some((t, a, b, i, h)) => format!("tam {t} cap {a} → {b}, 1º elemento igual={i}, busca do 1º hash={h}"),
+        }
     };
     let certo = |x: Option<(u32, u32, u32, bool, bool)>| x.map_or(false, |(t, _, b, i, h)| b > t && i && h);
     crate::veredito_dev!("[mappin-reserva] VEREDITO mappin: {}; POI: {}; reserva-ok={}", texto(m), texto(p), certo(m) && certo(p));
+}
+
+#[cfg(test)]
+#[test]
+fn primeiro_marcador_com_posicao_explicita_em_recurso_vazio() {
+    let _serie = crate::tipos_do_motor::TESTES_DE_CALLBACKS_EM_SERIE.lock().expect("teste serial");
+
+    unsafe extern "C" fn buscar(res: *mut c_void, hash: u32) -> *const u8 {
+        if let Some((ptr, _, 1)) = cookeddata_de(res) {
+            if ptr.cast::<u32>().read_unaligned() == hash {
+                return ptr;
+            }
+        }
+        std::ptr::null()
+    }
+
+    for (busca, hash, poi, noderef) in [
+        (&BUSCA_MAPPIN, 0x42574d01, false, 0x1234_5678_90ab_cdef),
+        (&BUSCA_POI, 0x42574d02, true, 0x1234_5678_90ab_cdef),
+        (&BUSCA_POI, 0x42574d03, true, 0),
+    ] {
+        let mut recurso = [0u64; 0x50 / 8];
+        let mut sistema = [0u64; 0x70 / 8];
+        let mut elementos = Vec::new();
+        let res = recurso.as_mut_ptr().cast();
+        let sys = sistema.as_mut_ptr().cast();
+        sistema[busca.recurso_off / 8] = recurso.as_mut_ptr() as u64;
+        let orig = busca.orig.swap(buscar as *const () as usize as u64, Ordering::AcqRel);
+        let posicao = [1.25, -2.5, 3.75];
+        let (sem_posicao, reserva, invalido, com_posicao, encontrado, duplicado) = unsafe {
+            let sem_posicao = mappin_de_mod_registrar(busca, sys, hash, None, [0, 0], noderef);
+            let reserva = cookeddata_folga(res, 0, busca, 0, || panic!("lista vazia não exige mover"), |arr, cap, mover| {
+                assert!(mover.is_null());
+                elementos.resize(cap as usize * 4, 0u64);
+                arr.cast::<u64>().write_unaligned(elementos.as_mut_ptr() as u64);
+                arr.cast::<u64>().add(1).write_unaligned(u64::from(cap));
+            });
+            let invalido = mappin_de_mod_registrar(busca, sys, hash, Some([f32::INFINITY, 0.0, 0.0]), [0, 0], noderef);
+            let com_posicao = mappin_de_mod_registrar(busca, sys, hash, Some(posicao), [0, 0], noderef);
+            let encontrado = busca_cozida(busca, res, hash);
+            assert_eq!(mappin_de_mod_empurrar(busca, res, hash, buscar), encontrado);
+            let duplicado = mappin_de_mod_registrar(busca, sys, hash, Some(posicao), [0, 0], noderef);
+            (sem_posicao, reserva, invalido, com_posicao, encontrado, duplicado)
+        };
+        busca.orig.store(orig, Ordering::Release);
+        MAPPINS_DE_MOD.lock().expect("registro de teste").retain(|p| p.hash != hash || p.poi != poi);
+        if com_posicao == 1 {
+            MAPPIN_MODS.fetch_sub(1, Ordering::Relaxed);
+        }
+
+        assert_eq!(sem_posicao, -2);
+        assert!(matches!(reserva, Some((0, 0, cap, true, true)) if cap > 0));
+        assert_eq!(invalido, -4);
+        assert_eq!(com_posicao, 1);
+        assert_eq!(encontrado, elementos.as_ptr().cast());
+        assert_eq!(unsafe { f32x3(encontrado, busca.posicao_off) }, posicao);
+        if poi {
+            assert_eq!(unsafe { encontrado.add(POI_ELEMENTO_ENTIDADE_OFF).cast::<u64>().read_unaligned() }, noderef);
+        }
+        assert_eq!(unsafe { cookeddata_de(res) }.map(|(_, _, tam)| tam), Some(1));
+        assert_eq!(duplicado, -3);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reserva_cresce_quando_a_folga_existe_mas_e_menor_que_a_demanda() {
+    unsafe extern "C" fn buscar(res: *mut c_void, hash: u32) -> *const u8 {
+        let Some((ptr, _, tam)) = cookeddata_de(res) else { return std::ptr::null() };
+        (0..tam as usize).map(|i| ptr.add(i * 0x20))
+            .find(|e| e.cast::<u32>().read_unaligned() == hash)
+            .unwrap_or(std::ptr::null_mut())
+    }
+
+    let mut memoria = Vec::from([0x1001u64, 7, 8, 9, 0x1002, 10, 11, 12, 0, 0, 0, 0]);
+    let dados_originais = memoria[..8].to_vec();
+    let mut recurso = [0u64; 0x50 / 8];
+    recurso[0x40 / 8] = memoria.as_mut_ptr() as u64;
+    recurso[0x48 / 8] = (2u64 << 32) | 3;
+    let res = recurso.as_mut_ptr().cast();
+    let busca = BuscaCozida {
+        nome: "teste-reserva",
+        orig: AtomicU64::new(buscar as *const () as usize as u64),
+        buscas: AtomicU64::new(0),
+        faltas: AtomicU64::new(0),
+        injetadas: AtomicU64::new(0),
+        teste: std::sync::Mutex::new(Vec::new()),
+        recurso_off: 0x58,
+        posicao_off: 0x04,
+    };
+    let mover = std::ptr::dangling::<c_void>();
+    let r = unsafe {
+        cookeddata_folga(res, 4, &busca, 0, || Some(mover), |arr, cap, mov| {
+            assert_eq!(mov, mover);
+            assert_eq!(cap, 6);
+            memoria.resize(cap as usize * 4, 0);
+            arr.cast::<u64>().write_unaligned(memoria.as_mut_ptr() as u64);
+            arr.cast::<u64>().add(1).write_unaligned((2u64 << 32) | u64::from(cap));
+        })
+    };
+    assert_eq!(r, Some((2, 3, 6, true, true)));
+    assert_eq!(&memoria[..8], dados_originais.as_slice());
+    let mesmo_buffer = memoria.as_ptr();
+    let r = unsafe {
+        cookeddata_folga(res, 4, &busca, 0, || panic!("já há espaço"), |_, _, _| panic!("já há espaço"))
+    };
+    assert_eq!(r, Some((2, 6, 6, true, true)));
+    assert_eq!(memoria.as_ptr(), mesmo_buffer);
 }
 
 /// Journal de mod, 7e-5: com tabela de journal de mod, os hooks da busca de mappin, da busca de POI e da reserva entram sem marcador — os pins das entradas
@@ -3429,17 +3598,19 @@ pub(crate) unsafe fn instalar_hooks_de_pins_de_mod() {
 // Parte 7d-2a (2026-09-12): mappins de mod. Quando a busca não acha um hash registrado, o elemento
 // cozido é montado e entra no fim do `cookedData` do recurso — só dentro da folga reservada na carga do mundo (7d-1), pra não realocar ponteiro já
 // entregue — e a busca devolve o elemento dentro do array; dali em diante a própria busca do motor acha o hash. Elemento de mappin: hash `@0`, posição
-// `@0x04`, volume (Handle) `@0x10`; de POI: hash `@0`, `entityID` `@0x08` nulo, posição `@0x10`.
+// `@0x04`, volume (Handle) `@0x10`; de POI: hash `@0`, `entityID` `@0x08`, posição `@0x10`.
 // Parte 7e-3c (2026-09-12): o mappin de mod pode trazer o Handle de um `gamemappinsOutlineMappinVolume` (1 strong da tabela). Ao empurrar, a cópia do
 // elemento soma 1 no strong (o array do motor solta ao descarregar o recurso); ao retirar, a cópia do array é descontada e a da tabela é solta pela
 // sequência do motor, que destrói o objeto pelo allocator da classe (ele vem do `CreateInstance` real).
 pub(crate) const MAPPIN_ELEMENTO_VOLUME_OFF: usize = 0x10;
+const POI_ELEMENTO_ENTIDADE_OFF: usize = 0x08;
 
 pub(crate) struct MappinDeMod {
     pub(crate) hash: u32,
     pub(crate) posicao: [f32; 3],
     pub(crate) poi: bool,
     pub(crate) volume: [u64; 2],
+    noderef: u64,
 }
 
 pub(crate) static MAPPINS_DE_MOD: std::sync::Mutex<Vec<MappinDeMod>> = std::sync::Mutex::new(Vec::new());
@@ -3454,10 +3625,15 @@ pub(crate) unsafe fn cookeddata_de(res: *mut c_void) -> Option<(*mut u8, u32, u3
 }
 
 /// Empurra no fim do `cookedData` o mappin de mod desse hash, se ele estiver registrado e couber na folga; devolve o elemento no array ou nulo.
-pub(crate) unsafe fn mappin_de_mod_empurrar(b: &BuscaCozida, res: *mut c_void, hash: u32) -> *const u8 {
+pub(crate) unsafe fn mappin_de_mod_empurrar(b: &BuscaCozida, res: *mut c_void, hash: u32, buscar: MappinBuscaFn) -> *const u8 {
     let poi = std::ptr::eq(b, &BUSCA_POI);
     let Ok(t) = MAPPINS_DE_MOD.try_lock() else { return std::ptr::null() };
     let Some(m) = t.iter().find(|m| m.hash == hash && m.poi == poi) else { return std::ptr::null() };
+    // Duas buscas podem ter falhado antes de uma delas anexar o pin.
+    let existente = buscar(res, hash);
+    if !existente.is_null() {
+        return existente;
+    }
     let Some((ptr, cap, tam)) = cookeddata_de(res) else { return std::ptr::null() };
     if ptr.is_null() || tam >= cap || !crate::memoria::is_readable(ptr.add(tam as usize * 0x20) as *const c_void, 0x20) {
         crate::veredito_dev!("[mappin-mod] sem folga no cookedData ({tam}/{cap}) pro hash {hash:#x}");
@@ -3470,7 +3646,9 @@ pub(crate) unsafe fn mappin_de_mod_empurrar(b: &BuscaCozida, res: *mut c_void, h
     for (k, v) in m.posicao.iter().enumerate() {
         p.add(k).write_unaligned(*v);
     }
-    if !poi && m.volume[0] != 0 {
+    if poi {
+        e.add(POI_ELEMENTO_ENTIDADE_OFF).cast::<u64>().write_unaligned(m.noderef);
+    } else if m.volume[0] != 0 {
         handle_strong_soma(&m.volume, 1);
         (e.add(MAPPIN_ELEMENTO_VOLUME_OFF) as *mut u64).write_unaligned(m.volume[0]);
         (e.add(MAPPIN_ELEMENTO_VOLUME_OFF + 8) as *mut u64).write_unaligned(m.volume[1]);

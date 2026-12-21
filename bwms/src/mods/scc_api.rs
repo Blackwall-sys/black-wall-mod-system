@@ -3,7 +3,7 @@
 //! dylib registra — no jogo, uma native declarada sem registro derruba o bind dos scripts com SIGTRAP, sem dizer qual `.reds` foi.
 
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 extern "C" {
     fn dlopen(caminho: *const c_char, modo: i32) -> *mut c_void;
@@ -28,7 +28,7 @@ pub struct Definicao {
     pub nome: String,
     pub dono: String,
     pub arquivo: String,
-    pub linha: usize,
+    pub linha: Option<usize>,
 }
 
 unsafe fn simbolo<T: Copy>(lib: *mut c_void, nome: &str) -> Result<T, String> {
@@ -47,9 +47,9 @@ unsafe fn texto(s: StrWithLen) -> String {
     String::from_utf8_lossy(std::slice::from_raw_parts(s.str as *const u8, s.len)).into_owned()
 }
 
-/// Compila `r6/scripts` (e `extra`, se houver) com o cache vanilla de `r6` e saída em `saida` — o cache do jogo não é tocado — e devolve as
+/// Compila as fontes indicadas com o cache vanilla de `r6` e saída em `saida`, e devolve as
 /// definições. `Err` com o texto do erro de compilação.
-pub fn definicoes(lib: &Path, r6: &Path, extra: Option<&Path>, saida: &Path) -> Result<Vec<Definicao>, String> {
+pub fn definicoes(lib: &Path, r6: &Path, fontes: &[PathBuf], saida: &Path) -> Result<Vec<Definicao>, String> {
     unsafe {
         let caminho = CString::new(lib.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         let h = dlopen(caminho.as_ptr(), RTLD_NOW);
@@ -90,9 +90,9 @@ pub fn definicoes(lib: &Path, r6: &Path, extra: Option<&Path>, saida: &Path) -> 
         let config = novo(r6c.as_ptr());
         let saida_c = CString::new(saida.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
         saida_em(config, saida_c.as_ptr());
-        if let Some(extra) = extra {
-            let extra_c = CString::new(extra.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
-            mais_caminho(config, extra_c.as_ptr());
+        for fonte in fontes {
+            let caminho = CString::new(fonte.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+            mais_caminho(config, caminho.as_ptr());
         }
         sem_popup(config);
         let resultado = compilar(config);
@@ -117,7 +117,7 @@ pub fn definicoes(lib: &Path, r6: &Path, extra: Option<&Path>, saida: &Path) -> 
                 nome: texto(nome(saida_ok, r)),
                 dono: texto(dono(saida_ok, r)),
                 arquivo: texto(arquivo(saida_ok, r)),
-                linha: linha(saida_ok, r),
+                linha: linha(saida_ok, r).checked_add(1),
             });
         }
         soltar(resultado);
@@ -131,11 +131,17 @@ pub fn natives_sem_registro(defs: &[Definicao], binarios: &[Vec<u8>]) -> Vec<Str
     let mut vistas = std::collections::BTreeSet::new();
     defs.iter()
         .filter(|d| d.tipo == FUNCAO && d.native && !d.arquivo.is_empty())
-        .filter(|d| !bwms_primitives::native_registrada::registrada_em(&d.nome, binarios))
+        .filter(|d| {
+            let dono = d.dono.rsplit('.').next().filter(|c| !c.is_empty());
+            !bwms_primitives::native_registrada::dono_e_nome_registrados(dono, &d.nome, binarios)
+        })
         .filter(|d| vistas.insert((d.dono.clone(), d.nome.clone())))
         .map(|d| {
             let dono = if d.dono.is_empty() { String::new() } else { format!("{}.", d.dono) };
-            format!("{}:{} {dono}{}", d.arquivo, d.linha, d.nome)
+            match d.linha {
+                Some(linha) => format!("{}:{linha} {dono}{}", d.arquivo, d.nome),
+                None => format!("{} {dono}{}", d.arquivo, d.nome),
+            }
         })
         .collect()
 }
@@ -145,7 +151,7 @@ mod tests {
     use super::*;
 
     fn def(nome: &str, native: bool, arquivo: &str) -> Definicao {
-        Definicao { tipo: FUNCAO, native, nome: nome.into(), dono: String::new(), arquivo: arquivo.into(), linha: 3 }
+        Definicao { tipo: FUNCAO, native, nome: nome.into(), dono: String::new(), arquivo: arquivo.into(), linha: Some(3) }
     }
 
     #[test]

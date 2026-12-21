@@ -29,82 +29,185 @@ pub fn registrada_no_jogo(nome: &str, jogo: &[u8]) -> bool {
     jogo.windows(alvo.len()).any(|w| w[1] == alvo[1] && w == alvo.as_slice())
 }
 
+/// Para métodos, o nome da classe e o do método devem estar no mesmo binário.
+pub fn dono_e_nome_registrados(dono: Option<&str>, nome: &str, binarios: &[Vec<u8>]) -> bool {
+    binarios.iter().any(|b| {
+        let binario = std::slice::from_ref(b);
+        dono.map_or(true, |classe| registrada_em(classe, binario)) && registrada_em(nome, binario)
+    })
+}
+
+pub fn dono_e_nome_no_jogo(dono: Option<&str>, nome: &str, jogo: &[u8]) -> bool {
+    dono.map_or(true, |classe| registrada_no_jogo(classe, jogo)) && registrada_no_jogo(nome, jogo)
+}
+
 /// Uma `native func` que o texto de um `.reds` declara.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeDeclarada<'a> {
     /// A linha da declaração; a primeira do arquivo é 1.
     pub linha: usize,
-    /// Na declaração indentada, a classe declarada na coluna 0 que a contém; na da coluna 0, `None` (função global).
+    /// A classe da anotação `@addMethod` ou a classe que contém o método. Uma função global tem `None`.
     pub dono: Option<&'a str>,
     pub nome: &'a str,
 }
 
-/// O resto da linha de `.reds` depois de `native func`, quando a linha declara uma native global: só espaço antes
-/// (`^[[:space:]]*native func`) ou modificadores em minúscula desde a coluna 0 (`^([a-z]+ )+native func`, o `public static native func`).
-/// Comentário de linha não casa (começa com `/`). Método `native` indentado com modificador (`    public native func GetTags`) fica de
-/// fora: o nome curto de método casaria como substring em quase qualquer binário, e a checagem por bytes não diria nada dele.
-fn depois_de_native_func(linha: &str) -> Option<&str> {
-    const DECLARA: &str = "native func";
-    if let Some(resto) = linha.trim_start_matches([' ', '\t', '\r', '\x0b', '\x0c']).strip_prefix(DECLARA) {
-        return Some(resto);
-    }
-    let mut s = linha;
-    loop {
-        let palavra = s.len() - s.trim_start_matches(|c: char| c.is_ascii_lowercase()).len();
-        if palavra == 0 {
-            return None;
-        }
-        s = s[palavra..].strip_prefix(' ')?;
-        if let Some(resto) = s.strip_prefix(DECLARA) {
-            return Some(resto);
-        }
-    }
-}
-
-/// O identificador no começo de `texto` (letra, dígito ou `_`); vazio quando não há.
 fn identificador(texto: &str) -> &str {
     let fim = texto.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(texto.len());
     &texto[..fim]
 }
 
-/// O nome da classe que a linha declara na coluna 0: `class Nome` depois de modificadores em minúscula (`public native class Nome`).
-fn classe_declarada(linha: &str) -> Option<&str> {
-    let mut s = linha;
-    loop {
-        if let Some(resto) = s.strip_prefix("class ") {
-            let nome = identificador(resto.trim_start_matches(' '));
-            return (!nome.is_empty()).then_some(nome);
+fn tamanho_do_comentario(bytes: &[u8]) -> usize {
+    let mut i = 2;
+    let mut abertos = 1;
+    while i < bytes.len() && abertos != 0 {
+        match &bytes[i..] {
+            [b'/', b'*', ..] => { abertos += 1; i += 2; }
+            [b'*', b'/', ..] => { abertos -= 1; i += 2; }
+            _ => i += 1,
         }
-        let palavra = s.len() - s.trim_start_matches(|c: char| c.is_ascii_lowercase()).len();
-        if palavra == 0 {
-            return None;
-        }
-        s = s[palavra..].strip_prefix(' ')?;
     }
+    i
 }
 
-/// Cada `native func` que o texto de um `.reds` declara (ver [`depois_de_native_func`]), na ordem do arquivo. O dono de uma declaração
-/// indentada é a última classe declarada na coluna 0 antes dela, até uma linha que começa com `}` na coluna 0.
+fn tamanho_do_literal(texto: &str) -> usize {
+    enum Contexto {
+        Texto { aspas: u8, interpolado: bool },
+        Expressao(usize),
+    }
+
+    let bytes = texto.as_bytes();
+    let interpolado = bytes[0] == b's';
+    let mut i = usize::from(interpolado);
+    let mut contextos = vec![Contexto::Texto { aspas: bytes[i], interpolado }];
+    i += 1;
+    while let Some(contexto) = contextos.last_mut() {
+        if i == bytes.len() {
+            break;
+        }
+        match contexto {
+            Contexto::Texto { aspas, interpolado } => match &bytes[i..] {
+                [b'\\', b'(', ..] if *interpolado => {
+                    contextos.push(Contexto::Expressao(1));
+                    i += 2;
+                }
+                [b'\\', _, ..] => i += 2,
+                [atual, ..] if atual == aspas => { contextos.pop(); i += 1; }
+                _ => i += 1,
+            },
+            Contexto::Expressao(parenteses) => match &bytes[i..] {
+                [b'(', ..] => { *parenteses += 1; i += 1; }
+                [b')', ..] => {
+                    *parenteses -= 1;
+                    if *parenteses == 0 {
+                        contextos.pop();
+                    }
+                    i += 1;
+                }
+                [b'/', b'/', ..] => {
+                    i += bytes[i..].iter().position(|&b| b == b'\n').unwrap_or(bytes.len() - i);
+                }
+                [b'/', b'*', ..] => i += tamanho_do_comentario(&bytes[i..]),
+                [b's', b'"', ..] => {
+                    contextos.push(Contexto::Texto { aspas: b'"', interpolado: true });
+                    i += 2;
+                }
+                [aspas @ (b'"' | b'\''), ..] => {
+                    contextos.push(Contexto::Texto { aspas: *aspas, interpolado: false });
+                    i += 1;
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    i
+}
+
+fn lexemas(mut texto: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut linha = 1;
+    std::iter::from_fn(move || loop {
+        let primeiro = texto.chars().next()?;
+        let espaco = texto.len() - texto.trim_start().len();
+        let (tamanho, ignorar) = if espaco != 0 {
+            (espaco, true)
+        } else if texto.starts_with("//") {
+            (texto.find('\n').unwrap_or(texto.len()), true)
+        } else if texto.starts_with("/*") {
+            (tamanho_do_comentario(texto.as_bytes()), true)
+        } else if matches!(primeiro, '"' | '\'') || texto.starts_with("s\"") {
+            (tamanho_do_literal(texto), false)
+        } else {
+            (identificador(texto).len().max(primeiro.len_utf8()), false)
+        };
+        let linha_do_lexema = linha;
+        let (lexema, resto) = texto.split_at(tamanho);
+        linha += lexema.bytes().filter(|&b| b == b'\n').count();
+        texto = resto;
+        if !ignorar {
+            return Some((lexema, linha_do_lexema));
+        }
+    })
+}
+
+fn nome_valido(lexema: &str) -> bool {
+    lexema.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+}
+
+/// Lê declarações nativas globais, da classe ou de um método acrescentado por
+/// anotação. O compilador aceita espaços e comentários entre os lexemas.
 pub fn declaradas_em(texto: &str) -> Vec<NativeDeclarada<'_>> {
+    let mut tokens = lexemas(texto).peekable();
     let mut dono = None;
+    let mut extensao = None;
+    let mut profundidade = 0usize;
+    let mut linha_da_native = None;
     let mut achadas = Vec::new();
-    for (i, linha) in texto.lines().enumerate() {
-        if let Some(classe) = classe_declarada(linha) {
-            dono = Some(classe);
-        } else if linha.starts_with('}') {
-            dono = None;
+    while let Some((lexema, linha)) = tokens.next() {
+        match lexema {
+            "{" => {
+                profundidade += 1;
+                extensao = None;
+                linha_da_native = None;
+            }
+            "}" => {
+                profundidade = profundidade.saturating_sub(1);
+                if profundidade == 0 {
+                    dono = None;
+                }
+                linha_da_native = None;
+            }
+            _ if profundidade > usize::from(dono.is_some()) => {}
+            "@" if tokens.next_if(|&(t, _)| t == "addMethod").is_some() => {
+                extensao = None;
+                if tokens.next_if(|&(t, _)| t == "(").is_some() {
+                    let alvo = tokens.next_if(|&(t, _)| nome_valido(t));
+                    if tokens.next_if(|&(t, _)| t == ")").is_some() {
+                        extensao = alvo.map(|(nome, _)| nome);
+                    }
+                }
+                linha_da_native = None;
+            }
+            "class" | "struct" if profundidade == 0 => {
+                dono = tokens.next_if(|&(t, _)| nome_valido(t)).map(|(nome, _)| nome);
+                extensao = None;
+                linha_da_native = None;
+            }
+            "native" => linha_da_native = Some(linha),
+            "public" | "protected" | "private" | "abstract" | "static" | "final" | "const" |
+            "exec" | "cb" | "out" | "opt" | "quest" | "importonly" | "persistent" => {}
+            "func" => {
+                let classe = extensao.take().or(dono);
+                if let Some(linha) = linha_da_native.take() {
+                    if let Some((nome, _)) = tokens.next_if(|&(t, _)| nome_valido(t)) {
+                        achadas.push(NativeDeclarada { linha, dono: classe, nome });
+                    }
+                }
+            }
+            "let" | "enum" | ";" => {
+                extensao = None;
+                linha_da_native = None;
+            }
+            _ => linha_da_native = None,
         }
-        let Some(resto) = depois_de_native_func(linha) else { continue };
-        let depois_do_espaco = resto.trim_start_matches([' ', '\t']);
-        if depois_do_espaco.len() == resto.len() {
-            continue;
-        }
-        let nome = identificador(depois_do_espaco);
-        if nome.is_empty() {
-            continue;
-        }
-        let indentada = linha.starts_with([' ', '\t']);
-        achadas.push(NativeDeclarada { linha: i + 1, dono: if indentada { dono } else { None }, nome });
     }
     achadas
 }
@@ -146,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn declaradas_pela_regra_de_linha() {
+    fn declaradas_com_modificadores_e_espacos() {
         let texto = "native func BwmsGlobal() -> Bool\n\
                      \x20 native func BwmsIndentado(x: Int32)\n\
                      \tnative func BwmsTab()\n\
@@ -156,19 +259,37 @@ mod tests {
                      // native func BwmsComentada()\n\
                      //native func BwmsComentada2()\n\
                      @addMethod(X) public native func BwmsAnotada()\n\
-                     Public native func BwmsMaiuscula()\n\
                      public  native func BwmsDoisEspacosAntes()\n\
                      func BwmsNaoNative()\n\
                      native funcBwmsColado()\n\
                      native func (\n\
                      native func BwmsCrlf()\r\n";
-        assert_eq!(nomes(texto), ["BwmsGlobal", "BwmsIndentado", "BwmsTab", "BwmsEstatica", "BwmsPublica", "BwmsCrlf"]);
+        assert_eq!(nomes(texto), [
+            "BwmsGlobal", "BwmsIndentado", "BwmsTab", "BwmsEstatica", "BwmsPublica",
+            "MetodoDeClasse", "BwmsAnotada", "BwmsDoisEspacosAntes", "BwmsCrlf",
+        ]);
     }
 
     #[test]
     fn espaco_a_mais_antes_do_nome_ainda_e_o_nome() {
         // Espaço a mais ou tab depois de `func` é redscript válido: o nome é o identificador que vem depois, nunca o resto da linha.
         assert_eq!(nomes("native func  BwmsDois()\nnative func\tBwmsTab()"), ["BwmsDois", "BwmsTab"]);
+    }
+
+    #[test]
+    fn add_method_preserva_dono_com_ou_sem_quebra_de_linha() {
+        let texto = "@addMethod(inkActionName) public native func MetodoSemRegistro()\n\
+                     @addMethod(inkUserData)\n\
+                     // O método abaixo pertence à classe da anotação.\n\
+                     public native func GetWorldWidgetComponent()\n\
+                     @addMethod(OutroAlvo)\n\
+                     public func MetodoRedscript() {}\n\
+                     native func Global()";
+        assert_eq!(declaradas_em(texto), [
+            NativeDeclarada { linha: 1, dono: Some("inkActionName"), nome: "MetodoSemRegistro" },
+            NativeDeclarada { linha: 4, dono: Some("inkUserData"), nome: "GetWorldWidgetComponent" },
+            NativeDeclarada { linha: 7, dono: None, nome: "Global" },
+        ]);
     }
 
     #[test]
@@ -189,9 +310,46 @@ mod tests {
                 NativeDeclarada { linha: 3, dono: None, nome: "NaoRegistrada" },
                 NativeDeclarada { linha: 5, dono: Some("Cliente"), nome: "Conectar" },
                 NativeDeclarada { linha: 7, dono: None, nome: "DepoisDaClasse" },
-                NativeDeclarada { linha: 9, dono: Some("Uma"), nome: "NaUma" },
+                NativeDeclarada { linha: 9, dono: None, nome: "NaUma" },
                 NativeDeclarada { linha: 10, dono: None, nome: "Global" },
             ]
         );
+    }
+
+    #[test]
+    fn le_comentarios_e_quebras_como_o_compilador() {
+        let texto = concat!(
+            "/*\n",
+            "native func Comentada()\n",
+            "*/ /* comentário /* aninhado */ native func OutraComentada() */ public  native\tfunc Global()\n",
+            "public class Dono {\n",
+            "public /* comentário */ native\n",
+            "func Metodo()\n",
+            "func Outro() { let texto = s\"\\(StrLen(\"/* native func Fantasma() */\"))\"; }\n",
+            "}\n",
+            "@addMethod(Dono)\n",
+            "/* comentário antes do método */\n",
+            "native\n",
+            "func Extensao()\n",
+        );
+        assert_eq!(declaradas_em(texto), [
+            NativeDeclarada { linha: 3, dono: None, nome: "Global" },
+            NativeDeclarada { linha: 5, dono: Some("Dono"), nome: "Metodo" },
+            NativeDeclarada { linha: 11, dono: Some("Dono"), nome: "Extensao" },
+        ]);
+    }
+
+    #[test]
+    fn metodos_do_mod_settings_usam_o_dono_na_conferencia() {
+        let fontes = "public native class ModSettings extends IScriptable {\r\n    public native static func GetInstance() -> ref<ModSettings>;\r\n    public static native func AcceptChanges();\r\n}\r\n";
+        let metodos = declaradas_em(fontes);
+        assert_eq!(metodos.iter().map(|m| (m.dono, m.nome)).collect::<Vec<_>>(), [
+            (Some("ModSettings"), "GetInstance"),
+            (Some("ModSettings"), "AcceptChanges"),
+        ]);
+        let outros = vec![b"ConfigManagerGetInstance".to_vec(), b"ModSettings".to_vec()];
+        assert!(!dono_e_nome_registrados(Some("ModSettings"), "GetInstance", &outros));
+        assert!(!dono_e_nome_no_jogo(Some("ModSettings"), "GetInstance", b"\0ConfigManager\0GetInstance\0"));
+        assert!(dono_e_nome_registrados(Some("ModSettings"), "GetInstance", &[b"ModSettingsGetInstance".to_vec()]));
     }
 }

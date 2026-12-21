@@ -32,6 +32,16 @@ impl Default for ConfigDeBoot {
     }
 }
 
+impl ConfigDeBoot {
+    pub(crate) fn modo(self) -> u32 {
+        match (self.pular_intro, self.continuar_automatico) {
+            (false, _) => 0,
+            (true, false) => 1,
+            (true, true) => 2,
+        }
+    }
+}
+
 /// O texto que o instalador grava. Também é o que documenta as opções pro usuário — não existe outro
 /// lugar onde ele descubra que elas existem.
 pub(crate) const MODELO: &str = "\
@@ -46,6 +56,9 @@ splash = true
 
 # Carrega o último save sozinho, sem passar pelo menu principal.
 continuar_automatico = true
+
+# Atalho do console. Sem esta opção: crase ou F1.
+# atalho_terminal = \"F8\"
 ";
 
 fn arquivo() -> Option<std::path::PathBuf> {
@@ -133,12 +146,29 @@ pub(crate) fn ler_bool(chave: &str) -> Option<bool> {
 
 /// Grava `chave = <valor_toml>` no `bwms.toml` do jogo (cria o arquivo se não existe). Escreve num temporário e troca, para um erro no
 /// meio não deixar o arquivo do usuário pela metade.
-fn gravar(chave: &str, valor_toml: &str, comentario: &str) -> std::io::Result<()> {
+fn editar(alterar: impl FnOnce(&str) -> String) -> std::io::Result<()> {
     let caminho = arquivo().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "pasta do BWMS não encontrada"))?;
-    let atual = std::fs::read_to_string(&caminho).unwrap_or_default();
+    editar_no_caminho(&caminho, alterar)
+}
+
+fn editar_no_caminho(caminho: &std::path::Path, alterar: impl FnOnce(&str) -> String) -> std::io::Result<()> {
+    static ESCRITA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _trava = ESCRITA.lock().unwrap_or_else(|e| e.into_inner());
+    let atual = match std::fs::read_to_string(caminho) {
+        Ok(txt) => txt,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => MODELO.into(),
+        Err(e) => return Err(e),
+    };
     let temporario = caminho.with_extension("toml.gravando");
-    std::fs::write(&temporario, com_chave(&atual, chave, valor_toml, comentario))?;
-    std::fs::rename(&temporario, &caminho)
+    let resultado = std::fs::write(&temporario, alterar(&atual)).and_then(|()| std::fs::rename(&temporario, caminho));
+    if resultado.is_err() {
+        let _ = std::fs::remove_file(&temporario);
+    }
+    resultado
+}
+
+fn gravar(chave: &str, valor_toml: &str, comentario: &str) -> std::io::Result<()> {
+    editar(|atual| com_chave(atual, chave, valor_toml, comentario))
 }
 
 /// Grava `chave = "valor"` (texto entre aspas).
@@ -149,6 +179,18 @@ pub(crate) fn gravar_texto(chave: &str, valor: &str, comentario: &str) -> std::i
 /// Grava `chave = true/false`.
 pub(crate) fn gravar_bool(chave: &str, valor: bool, comentario: &str) -> std::io::Result<()> {
     gravar(chave, if valor { "true" } else { "false" }, comentario)
+}
+
+fn com_modo_de_boot(txt: &str, modo: u32) -> String {
+    let txt = com_chave(txt, "pular_intro", if modo == 0 { "false" } else { "true" }, "Pula os logos de abertura e a tela APERTE ESPAÇO.");
+    com_chave(&txt, "continuar_automatico", if modo == 2 { "true" } else { "false" }, "Carrega o último save sozinho.")
+}
+
+pub(crate) fn gravar_modo_de_boot(modo: u32) -> std::io::Result<()> {
+    if modo > 2 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "modo de boot inválido"));
+    }
+    editar(|txt| com_modo_de_boot(txt, modo))
 }
 
 /// Marcador do home (`~/.bwms-<nome>`): no dev vale por cima do TOML, pra ligar uma peça num boot de teste sem editar arquivo no
@@ -192,6 +234,31 @@ pub(crate) fn config() -> ConfigDeBoot {
 #[cfg(test)]
 mod teste {
     use super::*;
+
+    #[test]
+    fn modos_do_boot_gravam_o_par_sem_apagar_o_resto() {
+        let raiz = std::env::temp_dir().join(format!("bwms-modos-do-boot-{}", std::process::id()));
+        std::fs::create_dir_all(&raiz).expect("criar pasta de teste");
+        let caminho = raiz.join("bwms.toml");
+        let original = "# comentário\npular_intro = false\ncontinuar_automatico = true\nsplash = false\n";
+        std::fs::write(&caminho, original).expect("criar configuração");
+        assert_eq!(ConfigDeBoot { pular_intro: false, ..ConfigDeBoot::default() }.modo(), 0);
+        for (modo, par) in [(2, (true, true)), (1, (true, false)), (0, (false, false))] {
+            editar_no_caminho(&caminho, |txt| com_modo_de_boot(txt, modo)).expect("gravar modo");
+            let texto = std::fs::read_to_string(&caminho).expect("ler modo");
+            let pula = bool_do_toml(&texto, "pular_intro");
+            let continua = bool_do_toml(&texto, "continuar_automatico");
+            assert_eq!((pula, continua), (Some(par.0), Some(par.1)));
+            assert_eq!(ConfigDeBoot { pular_intro: par.0, continuar_automatico: par.1, splash: false }.modo(), modo);
+            assert_eq!(bool_do_toml(&texto, "splash"), Some(false));
+            assert!(texto.starts_with("# comentário\n"));
+        }
+        std::fs::write(&caminho, [0xff]).expect("simular configuração ilegível");
+        assert!(editar_no_caminho(&caminho, |txt| com_modo_de_boot(txt, 2)).is_err());
+        assert_eq!(std::fs::read(&caminho).expect("ler bytes preservados"), [0xff]);
+        assert!(!caminho.with_extension("toml.gravando").exists());
+        std::fs::remove_dir_all(raiz).expect("limpar pasta de teste");
+    }
 
     #[test]
     fn le_os_tres_campos_e_ignora_comentario() {

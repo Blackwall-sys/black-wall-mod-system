@@ -263,12 +263,19 @@ fn write_report_file(text: &str) -> bool {
 
 /// Valor da linha "Game build:" pela detecção do `game_build` (prólogo do executor), a mesma que decide o gate do `on_load`.
 fn build_line() -> String {
-    build_line_de(crate::game_build()).to_string()
+    let build = crate::game_build();
+    if build == crate::GameBuild::Unknown {
+        if let Some(perfil) = crate::perfil_da_build() {
+            return format!("{} {} — supported: no (BWMS did not activate)", perfil.loja(), perfil.versao());
+        }
+    }
+    build_line_de(build).to_string()
 }
 
 fn build_line_de(b: crate::GameBuild) -> &'static str {
     match b {
         crate::GameBuild::Steam => "Steam 2.5.0 — supported: yes",
+        crate::GameBuild::Steam251 => "Steam 2.5.1 — supported: yes",
         crate::GameBuild::Gog => "GOG 2.5.0 — supported: yes",
         crate::GameBuild::Unknown => "not Steam or GOG 2.5.0 — supported: no (BWMS did not activate)",
     }

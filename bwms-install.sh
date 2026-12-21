@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bwms-install.sh — installs the Black Wall Mod System: makes Cyberpunk 2077 load
-# the bwms dylib (adds an LC_LOAD_DYLIB and re-signs the .app PRESERVING CDPR's
-# entitlements). Uses only BASE macOS tools (codesign, xattr) + the native
+# the bwms dylib (adds an LC_LOAD_DYLIB and signs the .app ad-hoc with the
+# entitlements BWMS requires). Uses only BASE macOS tools (codesign, xattr) + the native
 # bwms-helper — ZERO Xcode/Python. Backup + reversible.
 #
 # Usage:  ./bwms-install.sh "/path/to/Cyberpunk 2077"            (install)
@@ -12,8 +12,15 @@ GAME_DIR="${2:-${1:-$HOME/Library/Application Support/Steam/steamapps/common/Cyb
 [ "${1:-}" = "--restore" ] && MODE=restore || MODE=install
 APP="$GAME_DIR/Cyberpunk2077.app"
 BIN="$APP/Contents/MacOS/Cyberpunk2077"
+CACHE="$GAME_DIR/r6/cache/final.redscripts"
 RED4="$GAME_DIR/red4ext"
 BAK="$RED4/Cyberpunk2077-original.bin"   # OUTSIDE the .app bundle (else it breaks the seal)
+# The store's seal of the bundle, kept next to the binary backup: the backup binary carries the store's own signature, and that signature
+# validates against the seal it was shipped with. Restore verifies the bundle after putting both back.
+SELO="$APP/Contents/_CodeSignature/CodeResources"
+BAK_SELO="$RED4/Cyberpunk2077-original-CodeResources"
+LIB_APP_LEGADA="$APP/Contents/MacOS/libcp77_console.dylib"
+REPOSTO=""
 ENT="$RED4/_bwms_entitlements.plist"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DYLIB_SRC="${BWMS_DYLIB_SRC:-$HERE/libcp77_console.dylib}"
@@ -27,13 +34,26 @@ HELPER="${BWMS_HELPER:-$HERE/bwms-helper}"
 
 [ -f "$BIN" ] || { echo "error: binary not found at $BIN"; exit 1; }
 
-# Bundle id read ONCE from the .app's own Info.plist — authoritative for whatever store this
-# install is (Steam/GOG/Epic). Reused by the GOG preflight, the defaults bake (5b) and the GOG
-# warning below, instead of re-reading it three times.
+# Read the installed app's bundle id once for the store checks and macOS startup preferences.
 BUNDLE_ID="$(defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
 # The native offsets in the bwms dylib only cover the supported build. On the supported build,
 # CFBundleShortVersionString is "2.5.0".
-SUPPORTED_VER="2.5.0"
+SUPPORTED_VER="Steam 2.5.0/2.5.1, GOG 2.5.0"
+SHA_EXECUTAVEL_GOG_250="aadfdbdf145d6b7bc67f0898b4718d00816d84f0e6f1b7bf1057e04522b3f9ce"
+
+validar_backup_do_executavel() {
+  [ -f "$BAK" ] || { echo "No executable backup found. Use Steam's Verify integrity or GOG Galaxy's Repair."; return 1; }
+  "$HELPER" same-build "$BIN" "$BAK"
+  case $? in
+    0) ;;
+    1) echo "The executable backup belongs to a different build. Use Steam's Verify integrity or GOG Galaxy's Repair."; return 1 ;;
+    *) echo "Could not verify the executable backup. Use the complete BWMS kit or repair the game through the launcher."; return 1 ;;
+  esac
+  if "$HELPER" has "$BAK" libcp77_console.dylib; then
+    echo "The executable backup contains BWMS."
+    return 1
+  fi
+}
 
 # GOG Galaxy running: it verifies/repairs the game on launch and puts the ORIGINAL binary back,
 # silently undoing this install. Steam does not do that, which is why only GOG users saw "it worked
@@ -46,94 +66,93 @@ if [ "$MODE" = install ] && { pgrep -x "GOG Galaxy" >/dev/null 2>&1 || pgrep -f 
   echo
 fi
 
-# ---------------------------------------------------------------- build fingerprint gate
-# Why this exists: a 2026-09-04 crash report (BWMS 0.1.4-beta on the EPIC GAMES build) showed the
-# installer finishing every step — launch test included — and the game then dying with SIGTRAP on the
-# GameThread at first launch. The installer had no way to tell one store's binary from another's, and
-# the bwms dylib hooks the engine at ABSOLUTE addresses taken from the build it was reverse
-# engineered on. On a different build those addresses land in the middle of other functions.
-#
-# The check: read 8 bytes at each address in bwms-build-conhecida.txt (generated from the supported
-# build) straight out of the user's binary and compare. Same build = every line matches. Different
-# build = almost none do. This runs BEFORE anything is touched, so a refusal leaves the game intact.
-# No pacote o arquivo vem ao lado deste script (engine/); no repositório, em dist/files/.
-FINGERPRINT=""
-for cand in "$HERE/bwms-build-conhecida.txt" "$HERE/files/bwms-build-conhecida.txt" \
-            "$HERE/dist/files/bwms-build-conhecida.txt" "$HERE/../files/bwms-build-conhecida.txt"; do
-  [ -f "$cand" ] && FINGERPRINT="$cand" && break
-done
-# Só no caminho de INSTALAÇÃO. Desinstalar tem que funcionar SEMPRE — e principalmente numa build
-# que este gate recusa, que é exatamente a do usuário que precisa voltar atrás.
-if [ "$MODE" = install ] && [ -f "$FINGERPRINT" ]; then
-  # One fingerprint per supported store build (Steam; GOG next to it as bwms-build-conhecida-gog.txt): the build is supported when EVERY
-  # checkpoint of one of them matches.
-  fp_ok=0; fp_total=0; fp_loja=""
-  for fp in "$FINGERPRINT" "${FINGERPRINT%.txt}-gog.txt"; do
-    [ -f "$fp" ] || continue
-    ok=0; total=0
-    # __TEXT is mapped at 0x100000000 with file offset 0 on this game, so file offset = vmaddr - base.
-    while read -r vm esperado _; do
-      case "$vm" in \#*|"") continue ;; esac
-      total=$((total + 1))
-      off=$(( vm - 0x100000000 ))
-      lido=$(dd if="$BIN" bs=1 skip="$off" count=8 2>/dev/null | xxd -p 2>/dev/null)
-      [ "$lido" = "$esperado" ] && ok=$((ok + 1))
-    done < "$fp"
-    if [ "$total" -gt 0 ] && [ "$ok" -eq "$total" ]; then
-      fp_ok=$ok; fp_total=$total; fp_loja=Steam
-      [ "$fp" != "$FINGERPRINT" ] && fp_loja=GOG
-      break
-    fi
-    [ "$ok" -ge "$fp_ok" ] && { fp_ok=$ok; fp_total=$total; }
-  done
-  if [ "$fp_total" -gt 0 ] && [ -z "$fp_loja" ]; then
-    echo "───────────────────────────────────────────────────────────────"
-    echo "STOPPED — this is not the game build BWMS was built against."
-    echo "  fingerprint: $fp_ok of $fp_total checkpoints matched"
-    echo "  store:       ${BUNDLE_ID:-unknown}"
-    echo "  version:     $(defaults read "$APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo unknown) (supported: $SUPPORTED_VER)"
-    echo
-    echo "BWMS hooks the engine at fixed addresses measured on Cyberpunk 2077 $SUPPORTED_VER for macOS"
-    echo "(Steam and GOG). On another build those addresses point somewhere else, and the game dies with"
-    echo "SIGTRAP the moment it starts — which is exactly what happened to an Epic Games install"
-    echo "on 2026-09-04. Nothing was modified: your game is untouched."
-    echo
-    echo "If your game IS $SUPPORTED_VER and you still see this, the binary may already be patched by"
-    echo "another tool, or the install is incomplete — verify/repair it in your launcher first."
-    echo "To install anyway and accept a likely crash:  BWMS_IGNORE_BUILD_CHECK=1 $0 \"$GAME_DIR\""
-    echo "───────────────────────────────────────────────────────────────"
-    [ "${BWMS_IGNORE_BUILD_CHECK:-0}" = "1" ] || exit 1
-    echo "(BWMS_IGNORE_BUILD_CHECK=1 — going ahead at your own risk)"
-  else
-    echo "[0/6] build check: $fp_ok/$fp_total checkpoints match the supported build ($fp_loja $SUPPORTED_VER)"
-  fi
-fi
-
-# ---------------------------------------------------------------- third-party framework gate
-# Decision of 2026-10-27: another script framework in the game, as a plugin (red4ext/plugins/<name>/) or as scripts
-# (r6/scripts/<name>/, the Windows copy included), fights BWMS over the same script classes and hooks. Install refuses until it is
-# removed; uninstall always works.
+# The installer's fingerprint must match before writing a dylib or compiling any script that calls it.
+# Restore stays available even for unsupported builds or when the fingerprint files are missing.
 if [ "$MODE" = install ]; then
-  terceiros=""
-  for nome in TweakXL ArchiveXL Codeware; do
-    for onde in "red4ext/plugins/$nome" "r6/scripts/$nome"; do
-      [ -e "$GAME_DIR/$onde" ] && terceiros="$terceiros  $GAME_DIR/$onde\n"
-    done
+  LOJA_DO_EXECUTAVEL="$("$HELPER" known-build "$BIN" 2>/dev/null)"
+  case $? in
+    0) ;;
+    1)
+      echo "STOPPED — this is not a supported BWMS build. No game files were modified."
+      if perfil_detectado="$("$HELPER" build-profile "$BIN" 2>/dev/null)"; then
+        echo "  Build detectada: ${perfil_detectado% *}."
+      fi
+      echo "  O runtime deste pacote aceita $SUPPORTED_VER."
+      exit 1
+      ;;
+    *)
+      echo "STOPPED — could not verify the executable identity. Use the complete BWMS kit or verify the game through its launcher."
+      exit 1
+      ;;
+  esac
+  perfil_detectado="$("$HELPER" build-profile "$BIN")" || exit 1
+  read -r loja versao hash <<< "$perfil_detectado"
+  [ "$loja" = "$LOJA_DO_EXECUTAVEL" ] || exit 1
+  case "$loja $versao" in
+    "Steam 2.5.0") arquivo="bwms-build-conhecida.txt"; executor=0x101099fbc; quantidade=24 ;;
+    "Steam 2.5.1") arquivo="bwms-build-conhecida-steam251.txt"; executor=0x1033c60fc; quantidade=25 ;;
+    "GOG 2.5.0") arquivo="bwms-build-conhecida-gog.txt"; executor=0x104199490; quantidade=24 ;;
+    *) echo "Build sem impressão digital do BWMS: $loja $versao."; exit 1 ;;
+  esac
+  FINGERPRINT=""
+  for cand in "$HERE/$arquivo" "$HERE/files/$arquivo" "$HERE/cp77-console/dados/$arquivo"; do
+    [ -r "$cand" ] && FINGERPRINT="$cand" && break
   done
-  if [ -n "$terceiros" ]; then
-    echo "───────────────────────────────────────────────────────────────"
-    echo "STOPPED — another mod framework is installed in this game:"
-    printf "%b" "$terceiros"
-    echo
-    echo "It and BWMS fight over the same classes and hooks in the same game: scripts stop compiling or the game crashes."
-    echo "Move the folders above to the Trash and run the installer again. Nothing was modified: your game is untouched."
-    echo "───────────────────────────────────────────────────────────────"
+  if [ -z "$FINGERPRINT" ]; then
+    echo "A impressão digital de $loja $versao está ausente. Use o pacote completo do BWMS."
     exit 1
   fi
+
+  bytes_do_jogo() {
+    local offset=$(( $1 - 0x100000000 ))
+    dd if="$BIN" bs=1 skip="$offset" count=8 2>/dev/null | xxd -p
+  }
+
+  ok=0
+  total=0
+  while read -r vm esperado extra; do
+    case "$vm" in \#*|"") continue ;; esac
+    if [[ ! "$vm" =~ ^0x10[0-9a-fA-F]{7}$ || ! "$esperado" =~ ^[0-9a-f]{16}$ || -n "$extra" ]]; then
+      echo "Impressão digital inválida em $FINGERPRINT. Use o pacote completo do BWMS."
+      exit 1
+    fi
+    total=$((total + 1))
+    [ "$(bytes_do_jogo "$vm")" = "$esperado" ] && ok=$((ok + 1))
+  done < "$FINGERPRINT"
+  if [ "$total" -ne "$quantidade" ] || [ "$ok" -ne "$total" ] || [ "$(bytes_do_jogo "$executor")" != fc6fbaa9fa6701a9 ]; then
+    echo "Instalação interrompida. Impressão digital incompatível com $loja $versao ($ok/$total pontos)."
+    echo "Verifique a integridade do jogo pela loja e tente novamente."
+    exit 1
+  fi
+  echo "[0/6] impressão digital de $loja $versao verificada ($ok/$total pontos)"
+
+  bibliotecas_do_executavel="$("$HELPER" info "$BIN")" || {
+    echo "[0/6] bwms-helper could not read the executable. Check the BWMS kit and the game installation."
+    exit 1
+  }
+  # An injected executable cannot replace an unusable store backup.
+  executavel_injetado=nao
+  if [[ "$bibliotecas_do_executavel" == *libcp77_console.dylib* ]]; then
+    executavel_injetado=sim
+    validar_backup_do_executavel || exit 1
+  fi
 fi
 
-# GOG-specific preflight (2026-07-12): a genuine Galaxy install always writes goggame-*.info/
-# .hashdb next to the game folder. A copy missing these (manual copy, interrupted install, etc.)
+# ---------------------------------------------------------------- third-party framework check
+# Framework scripts and macOS plugins can clash with BWMS. A Windows DLL alone is inert.
+if [ "$MODE" = install ]; then
+  [ -x "$HELPER" ] || { echo "ERROR: bwms-helper not found or not executable"; exit 1; }
+  terceiros="$("$HELPER" frameworks "$GAME_DIR")" || { echo "ERROR: could not check for conflicting frameworks"; exit 1; }
+  if [ -n "$terceiros" ]; then
+    echo "BWMS will skip the following framework copies when compiling scripts:"
+    while IFS= read -r onde; do
+      printf '  %s/%s\n' "$GAME_DIR" "$onde"
+    done <<< "$terceiros"
+  fi
+fi
+
+# GOG keeps metadata next to the game or under Contents/Resources on macOS.
+# A copy missing these files (manual copy, interrupted install, etc.)
 # can be internally broken in ways unrelated to bwms — CDPR's own binary asserts/crashes on launch
 # even 100% vanilla (confirmed by testing: EXC_BREAKPOINT deep in the game's own code, zero bwms
 # involved). Warn here so the symptom isn't mistaken for a bwms bug — patching a broken install
@@ -168,27 +187,18 @@ if [ "$MODE" = "install" ]; then
     [ -f "$BAK" ] && echo "  If the game won't launch, restore first:  $0 --restore \"$GAME_DIR\""
   fi
 
-  # Game-version detect/warn (2.6): the dylib's native offsets only cover the supported build.
-  # Bake anyway (non-fatal) but WARN loudly if the version differs, so a boot failure on an
-  # unsupported build isn't mistaken for a bwms bug.
-  GAME_VER="$(defaults read "$APP/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
-  if [ -n "$GAME_VER" ] && [ "$GAME_VER" != "$SUPPORTED_VER" ]; then
-    echo "!!==========================================================!!"
-    echo "  WARNING: unsupported game version detected: $GAME_VER"
-    echo "  bwms is built for Cyberpunk 2077 $SUPPORTED_VER only. The native"
-    echo "  offsets won't match another build — the game may crash on boot."
-    echo "  Installing anyway; if it won't launch, this is the likely cause."
-    echo "  (Revert with:  $0 --restore \"$GAME_DIR\")"
-    echo "!!==========================================================!!"
-  fi
-
   case "$BUNDLE_ID" in
     *.gog)
-      if ! ls "$GAME_DIR/.."/goggame-*.info >/dev/null 2>&1 && ! ls "$GAME_DIR"/goggame-*.info >/dev/null 2>&1; then
-        echo "WARNING: this looks like an incomplete GOG install (missing goggame-*.info/.hashdb,"
-        echo "the files GOG Galaxy normally writes next to the game). If the game doesn't even"
-        echo "launch vanilla, use Galaxy's Verify/Repair (or reinstall) BEFORE installing bwms —"
-        echo "patching an already-broken install won't fix that underlying problem."
+      GOG_INFO=
+      for info in "$GAME_DIR"/goggame-*.info "$GAME_DIR/Contents/Resources"/goggame-*.info "$GAME_DIR/.."/goggame-*.info; do
+        if [ -f "$info" ]; then
+          GOG_INFO="$info"
+          break
+        fi
+      done
+      if [ -z "$GOG_INFO" ]; then
+        echo "WARNING: BWMS could not find GOG metadata (goggame-*.info)."
+        echo "If the unmodified game fails to launch, use Galaxy's Verify/Repair before installing BWMS."
       fi
       ;;
   esac
@@ -206,8 +216,8 @@ fi
 # NOT keep CDPR's identity entitlements: on an ad-hoc signature AMFI kills the game
 # at launch ("cannot be opened" / Steam "OS Error 256").
 sign_app() {
-  if [ -s "$ENT" ]; then codesign -f -s - --entitlements "$ENT" "$APP"
-  else codesign -f -s - "$APP"; fi
+  [ -f "$ENT" ] && [ -s "$ENT" ] || return 1
+  codesign -f -s - --entitlements "$ENT" "$APP"
 }
 
 # write the ad-hoc-safe entitlements: cs.* relaxations only. We DROP CDPR's
@@ -215,9 +225,12 @@ sign_app() {
 # bound to CDPR's cert + provisioning profile, so on an ad-hoc signature AMFI denies
 # exec and the game won't launch. disable-library-validation lets our dylib load; the
 # jit/executable-memory ones let our native arm64 hook write its trampolines.
-write_ents() {
-  mkdir -p "$RED4"
-  cat > "$ENT" <<'PLIST'
+write_ents() (
+  mkdir -p "$RED4" || return 1
+  [ ! -d "$ENT" ] || return 1
+  novo="$(mktemp "$RED4/.bwms-entitlements.XXXXXXXX")" || return 1
+  trap 'rm -f "$novo"' EXIT
+  cat > "$novo" <<'PLIST' || return 1
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -230,7 +243,8 @@ write_ents() {
 </dict>
 </plist>
 PLIST
-}
+  [ -s "$novo" ] && mv -f "$novo" "$ENT"
+)
 
 # archive/Mac/mod/BWMS-Mods/ is BWMS's own folder (the runtime mirrors Mods/ into it, and the game loads every .archive there), so it goes
 # whole, by its exact path: rm -R does not follow links inside it, and a link in its place goes as a link, its target untouched. Anything
@@ -239,50 +253,510 @@ remover_pasta_nativa() {
   rm -rf "$GAME_DIR/archive/Mac/mod/BWMS-Mods"
 }
 
-if [ "$MODE" = restore ]; then
-  # A binary without our load command is already the store's own file (a game update or "Verify integrity" put it back): the backup may
-  # be from another build and would put an old binary over a new one, so only bwms's own files go.
-  if [ -x "$HELPER" ] && "$HELPER" info "$BIN" >/dev/null 2>&1 && ! "$HELPER" has "$BIN" libcp77_console.dylib; then
-    rm -rf "$GAME_DIR/r6/scripts/blackwall-mods"
-    rm -f "$GAME_DIR/r6/config/redsUserHints/bwms-dicas.toml" "$GAME_DIR/r6/config/redsUserHints/bwms.toml"
-    remover_pasta_nativa
-    echo "the game binary is already the store's own (no bwms load command): nothing to put back; bwms scripts removed."; exit 0
+# Remove the input redirect first so the game never points to a deleted cache.
+remover_atalhos_do_bwms() {
+  local ini="$GAME_DIR/engine/config/platform/mac/bwms-input.ini"
+  local slot
+  if [ -f "$ini" ] && [ "$(head -n 1 "$ini")" = '; BWMS input (generated)' ]; then
+    rm -f "$ini" || return 1
   fi
-  [ -f "$BAK" ] || { echo "no backup found. Use Steam: Cyberpunk 2077 > Properties > Installed Files > Verify integrity."; exit 1; }
-  cp -f "$BAK" "$BIN"
-  write_ents
+  for slot in a b; do
+    rm -f "$GAME_DIR/r6/cache/BWMS-Input/$slot/inputContexts.xml" "$GAME_DIR/r6/cache/BWMS-Input/$slot/inputUserMappings.xml" || return 1
+    rmdir "$GAME_DIR/r6/cache/BWMS-Input/$slot" 2>/dev/null || true
+  done
+  rmdir "$GAME_DIR/r6/cache/BWMS-Input" 2>/dev/null || true
+}
+
+remover_scripts_do_bwms() {
+  local scripts="$GAME_DIR/r6/scripts/blackwall-mods"
+  if ! rm -rf "$scripts"; then
+    echo "ERROR: could not remove BWMS scripts at $scripts. Check permissions and retry the restore."
+    return 1
+  fi
+}
+
+remover_arquivos_do_bwms() {
+  local dicas="$GAME_DIR/r6/config/redsUserHints"
+  if ! rm -f "$dicas/bwms-dicas.toml" "$dicas/bwms.toml"; then
+    echo "ERROR: could not remove BWMS redscript hints at $dicas. Check permissions and retry the restore."
+    return 1
+  fi
+  if ! remover_pasta_nativa; then
+    echo "ERROR: could not remove BWMS archives. Check permissions and retry the restore."
+    return 1
+  fi
+  if ! remover_atalhos_do_bwms; then
+    echo "ERROR: could not remove BWMS input overrides. Check permissions and retry the restore."
+    return 1
+  fi
+}
+
+# Replace the resource seal only if it verifies against the current executable and bundle.
+# Keep the displaced seal outside the bundle so codesign can verify the replacement.
+repor_selo_da_loja() {
+  local guarda tinha_selo=0
+  [ -r "$BAK_SELO" ] || return 1
+  guarda="$(mktemp -d "$RED4/.bwms-selo.XXXXXXXX")" || return 1
+  if [ -e "$SELO" ]; then
+    if ! cp -p "$SELO" "$guarda/anterior"; then
+      rmdir "$guarda" 2>/dev/null || true
+      return 1
+    fi
+    tinha_selo=1
+  fi
+  if mkdir -p "${SELO%/*}" && cp -p "$BAK_SELO" "$guarda/novo" && mv -f "$guarda/novo" "$SELO"; then
+    if codesign --verify --strict "$APP" >/dev/null 2>&1; then
+      rm -f "$guarda/anterior"
+      rmdir "$guarda" 2>/dev/null || true
+      return 0
+    fi
+    if [ "$tinha_selo" -eq 1 ]; then
+      if ! mv -f "$guarda/anterior" "$SELO"; then
+        echo "Could not put back the previous resource seal. It was kept at $guarda/anterior"
+        return 1
+      fi
+    else
+      rm -f "$SELO" || return 1
+      rmdir "${SELO%/*}" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$guarda/novo" "$guarda/anterior"
+  rmdir "$guarda" 2>/dev/null || true
+  return 1
+}
+
+copiar_executavel_do_backup() {
+  local tmp="$BIN.bwms-tmp"
+  # O executável assinado pode estar protegido contra escrita no inode atual.
+  if ! cp -p "$BAK" "$tmp" || ! chmod +x "$tmp" || ! mv -f "$tmp" "$BIN"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# The game has already lost the BWMS load command. Keep its executable recoverable
+# while trying the only backup pair that can restore the original signature.
+repor_executavel_e_selo_verificado() {
+  local guarda
+  guarda="$(mktemp -d "$RED4/.bwms-executavel.XXXXXXXX")" || return 1
+  if ! cp -cp "$BIN" "$guarda/anterior"; then
+    rm -f "$guarda/anterior"
+    rmdir "$guarda" 2>/dev/null || true
+    return 1
+  fi
+  if copiar_executavel_do_backup && repor_selo_da_loja; then
+    rm -f "$guarda/anterior"
+    rmdir "$guarda" 2>/dev/null || true
+    return 0
+  fi
+  if ! mv -f "$guarda/anterior" "$BIN"; then
+    echo "Could not put back the previous executable. It was kept at $guarda/anterior."
+    return 1
+  fi
+  rmdir "$guarda" 2>/dev/null || true
+  return 1
+}
+
+# Restore both pieces of the signature. Older installations may only have the executable backup.
+repor_original() {
+  copiar_executavel_do_backup || return 1
+  if repor_selo_da_loja; then
+    REPOSTO=loja
+    return 0
+  fi
+  write_ents || return 1
   xattr -cr "$APP" 2>/dev/null || true
-  sign_app >/dev/null 2>&1 || true   # re-seal the bundle (ad-hoc-safe) with the original binary back
-  # restore the redscript cache (remove our Cheats tab) + drop our .reds
-  CACHE="$GAME_DIR/r6/cache/final.redscripts"
-  [ -f "$CACHE.bwms-bak" ] && cp -f "$CACHE.bwms-bak" "$CACHE"
-  rm -rf "$GAME_DIR/r6/scripts/blackwall-mods"
-  # our compile-error hints, under their own name and under the kit's legacy name (bwms.toml)
-  rm -f "$GAME_DIR/r6/config/redsUserHints/bwms-dicas.toml" "$GAME_DIR/r6/config/redsUserHints/bwms.toml"
-  remover_pasta_nativa
-  echo "restored the original binary + redscript cache."; exit 0
+  sign_app && codesign --verify --strict "$APP" || return 1
+  REPOSTO=adhoc
+}
+
+cache_tem_bwms() {
+  [ -f "$CACHE" ] && LC_ALL=C grep -aqF 'BwmsFireStart' "$CACHE"
+}
+
+cache_legivel() {
+  [ -f "$1" ] && "$HELPER" check-script-cache "$1" >/dev/null 2>&1
+}
+
+hash_do_cache_da_build() {
+  local perfil
+  perfil="$("$HELPER" build-profile "$1")" || return $?
+  perfil="${perfil##* }"
+  [[ "$perfil" =~ ^[0-9a-f]{64}$ ]] || return 2
+  printf '%s
+' "$perfil"
+}
+
+cache_da_build() {
+  local arquivo="$1" esperado="$2" soma
+  [ -f "$arquivo" ] || return 1
+  soma="$(shasum -a 256 < "$arquivo")" || return 1
+  [ "${soma%% *}" = "$esperado" ]
+}
+
+cache_original_para() {
+  local esperado arquivo
+  esperado="$(hash_do_cache_da_build "$1")" || return 1
+  for arquivo in "$CACHE.bwms-bak" "$CACHE.bk"; do
+    if cache_da_build "$arquivo" "$esperado"; then
+      printf '%s
+' "$arquivo"
+      return 0
+    fi
+  done
+  return 1
+}
+
+copiar_atomicamente() {
+  local tmp
+  [ ! -d "$2" ] || return 1
+  tmp="$(mktemp "${2%/*}/.bwms-arquivo.XXXXXXXX")" || return 1
+  if cp -p "$1" "$tmp" && mv -f "$tmp" "$2"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
+
+# A failed compile on upgrade must not leave the previous BWMS bytecode
+# paired with the new native runtime. Keep a readable third-party-only cache.
+garantir_cache_sem_bwms() {
+  local original esperado
+  esperado="$(hash_do_cache_da_build "$BIN")" || { sem_cache_original; return 1; }
+  if cache_da_build "$CACHE" "$esperado"; then
+    return 0
+  fi
+  original="$(cache_original_para "$BIN")" || { sem_cache_original; return 1; }
+  copiar_atomicamente "$original" "$CACHE"
+}
+
+sem_cache_original() {
+  echo "The current redscript cache is missing, invalid or contains BWMS. No matching original cache was found."
+  echo "Use Steam's Verify integrity or GOG Galaxy's Repair to restore the script cache for this build."
+}
+
+selecionar_cache_para_restauro() {
+  local esperado estado=0
+  cache_original=""
+  esperado="$(hash_do_cache_da_build "$1")" || estado=$?
+  if [ "$estado" = 0 ] && cache_da_build "$CACHE" "$esperado"; then
+    return 0
+  fi
+  if [ "$estado" = 1 ] && ! cache_tem_bwms && cache_legivel "$CACHE"; then
+    return 0
+  fi
+  if [ "$estado" != 0 ] || ! cache_original="$(cache_original_para "$1")"; then
+    sem_cache_original
+    return 1
+  fi
+}
+
+# Older layouts left the BWMS library next to the executable. Keep this
+# candidate recoverable and accept the move only if the existing seal verifies.
+biblioteca_legada_do_bwms() {
+  local detalhes
+  [ -f "$LIB_APP_LEGADA" ] && [ ! -L "$LIB_APP_LEGADA" ] || return 1
+  detalhes="$(codesign -dv --verbose=2 "$LIB_APP_LEGADA" 2>&1)" || return 1
+  grep -Eq '^Identifier=libcp77_console(-[[:xdigit:]]{40})?$' <<< "$detalhes" &&
+    grep -Fxq 'Signature=adhoc' <<< "$detalhes" &&
+    codesign --verify --strict "$LIB_APP_LEGADA" >/dev/null 2>&1
+}
+
+# Keep the previous scripts, cache and signature until the restore succeeds.
+restaurar_cache_e_scripts() (
+  original="$1"
+  scripts="$GAME_DIR/r6/scripts/blackwall-mods"
+  repor_app="${2:-nao}"
+  pronto=0
+  cache_tocado=0
+  app_tocado=0
+  if [ "$repor_app" = nao ] && [ -z "$original" ]; then
+    remover_scripts_do_bwms >&2
+    return
+  fi
+  if [ "$repor_app" = nao ] && [ ! -e "$scripts" ] && [ ! -L "$scripts" ]; then
+    copiar_atomicamente "$original" "$CACHE"
+    return
+  fi
+
+  repor_arquivo_guardado() {
+    [ ! -d "$2" ] || return 1
+    if [ -e "$1" ] || [ -L "$1" ]; then
+      mv -f "$1" "$2"
+    else
+      rm -f "$2"
+    fi
+  }
+
+  guarda="$(mktemp -d "$GAME_DIR/r6/.bwms-restauro-scripts.XXXXXXXX")" || return 1
+  trap '
+    falhou=0
+    if [ "$pronto" -eq 1 ]; then
+      rm -rf "$guarda/scripts"
+    else
+      if [ -e "$guarda/libcp77_console.dylib" ]; then
+        if [ -e "$LIB_APP_LEGADA" ] || [ -L "$LIB_APP_LEGADA" ] ||
+            ! mv "$guarda/libcp77_console.dylib" "$LIB_APP_LEGADA"; then
+          falhou=1
+        fi
+      fi
+      if [ "$app_tocado" -eq 1 ]; then
+        if [ -e "$guarda/executavel" ]; then
+          mv -f "$guarda/executavel" "$BIN" || falhou=1
+        fi
+        if [ -e "$guarda/selo" ]; then
+          mkdir -p "${SELO%/*}" || falhou=1
+        fi
+        repor_arquivo_guardado "$guarda/selo" "$SELO" || falhou=1
+      fi
+      if [ "$cache_tocado" -eq 1 ]; then
+        repor_arquivo_guardado "$guarda/cache" "$CACHE" || falhou=1
+      fi
+      if [ -e "$guarda/scripts" ] || [ -L "$guarda/scripts" ]; then
+        if [ -e "$scripts" ] || [ -L "$scripts" ] || ! mv "$guarda/scripts" "$scripts"; then
+          falhou=1
+        fi
+      fi
+    fi
+    if [ "$falhou" -eq 0 ]; then
+      # cp -p can copy an immutable flag from a cache that could not be replaced.
+      if [ -e "$guarda/cache" ] || [ -L "$guarda/cache" ]; then
+        chflags -h 0 "$guarda/cache" 2>/dev/null || true
+      fi
+      rm -f "$guarda/executavel" "$guarda/selo" "$guarda/cache"
+      if [ ! -e "$guarda/libcp77_console.dylib" ]; then
+        rmdir "$guarda" 2>/dev/null || true
+      fi
+    else
+      echo "Could not fully put back the previous files. Recovery files were kept at $guarda." >&2
+    fi
+  ' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+
+  if [ "$repor_app" != nao ]; then
+    if [ "$repor_app" != selo ] && [ "$repor_app" != biblioteca-legada ]; then
+      cp -cp "$BIN" "$guarda/executavel" || return 1
+    fi
+    if [ -e "$SELO" ]; then
+      cp -p "$SELO" "$guarda/selo" || return 1
+    fi
+    if [ -n "$original" ] && { [ -e "$CACHE" ] || [ -L "$CACHE" ]; }; then
+      { [ -f "$CACHE" ] || [ -L "$CACHE" ]; } && cp -pPR "$CACHE" "$guarda/cache" || return 1
+    fi
+  fi
+  if [ -e "$scripts" ] || [ -L "$scripts" ]; then
+    mv "$scripts" "$guarda/scripts" || return 1
+  fi
+  if [ -n "$original" ]; then
+    [ "$repor_app" = nao ] || cache_tocado=1
+    if ! copiar_atomicamente "$original" "$CACHE"; then
+      cache_tocado=0
+      return 1
+    fi
+  fi
+  REPOSTO="$repor_app"
+  if [ "$repor_app" != nao ]; then
+    [ "$repor_app" = biblioteca-legada ] || app_tocado=1
+    case "$repor_app" in
+      biblioteca-legada)
+        biblioteca_legada_do_bwms || return 2
+        mv "$LIB_APP_LEGADA" "$guarda/libcp77_console.dylib" || return 2
+        codesign --verify --strict "$APP" >/dev/null 2>&1 || return 2
+        ;;
+      injetado) repor_original >&2 || return 2 ;;
+      selo) repor_selo_da_loja >&2 || return 2 ;;
+      executavel-e-selo) repor_executavel_e_selo_verificado >&2 || return 2 ;;
+      loja-disponivel)
+        if repor_executavel_e_selo_verificado >&2; then
+          REPOSTO=executavel-e-selo
+        else
+          codesign --verify --strict "$APP" >/dev/null 2>&1 || return 2
+          REPOSTO=nao
+        fi
+        ;;
+    esac
+  fi
+  pronto=1
+  if [ "$REPOSTO" = biblioteca-legada ]; then
+    printf 'The legacy BWMS library was kept outside the app at %s.\n' "$guarda/libcp77_console.dylib" >&2
+  fi
+  if [ "$repor_app" != nao ]; then
+    printf '%s\n' "$REPOSTO"
+  fi
+)
+
+assinatura_adhoc() {
+  local detalhes
+  detalhes="$(codesign -dv --verbose=2 "$APP" 2>&1)" || return 2
+  grep -Fx 'Signature=adhoc' <<< "$detalhes" >/dev/null
+}
+
+# A re-sign changes the GOG 2.5.0 executable's SHA. Strip the signature from
+# a temporary copy and clear __LINKEDIT.vmsize (0xb60), which still depends on
+# the removed signature. Compare every other byte against the store binary.
+# Return 2 if the comparison could not run.
+executavel_gog_adhoc_verificado() (
+  local guarda soma
+  guarda="$(mktemp -d "$RED4/.bwms-verificar-executavel.XXXXXXXX")" || return 2
+  trap 'rm -f "$guarda/executavel"; rmdir "$guarda" 2>/dev/null || true' EXIT
+  cp -cp "$BIN" "$guarda/executavel" || return 2
+  codesign --remove-signature "$guarda/executavel" >/dev/null 2>&1 || return 2
+  dd if=/dev/zero of="$guarda/executavel" bs=8 seek=364 count=1 conv=notrunc 2>/dev/null || return 2
+  soma="$(shasum -a 256 < "$guarda/executavel")" || return 2
+  [ "${soma%% *}" = ff140c62fa6b74b45dfba8955df1428adeb212c17d842428df220ddf8a720ec9 ]
+)
+
+# An older restore can leave the unmodified GOG code signed ad-hoc. Keep the
+# exact store executable and its saved seal when both executables match this build.
+preservar_backup_gog_da_loja() {
+  local soma
+  [ "$LOJA_DO_EXECUTAVEL" = GOG ] && [ -f "$BAK" ] || return 1
+  soma="$(shasum -a 256 < "$BAK")" || return 2
+  [ "${soma%% *}" = "$SHA_EXECUTAVEL_GOG_250" ] || return 1
+  assinatura_adhoc && executavel_gog_adhoc_verificado
+}
+
+# A parent may be a link to another installation or a shared mod directory.
+# Resolve the closest existing directory before the restore changes any file.
+validar_pastas_do_restauro() {
+  local raiz relativa pasta real
+  raiz="$(cd -P -- "$GAME_DIR" && pwd -P)" || return 1
+  for relativa in \
+    Cyberpunk2077.app/Contents/MacOS Cyberpunk2077.app/Contents/_CodeSignature \
+    red4ext r6/cache/BWMS-Input/a r6/cache/BWMS-Input/b r6/scripts r6/config/redsUserHints \
+    archive/Mac/mod engine/config/platform/mac; do
+    pasta="$raiz/$relativa"
+    while [ ! -e "$pasta" ] && [ ! -L "$pasta" ]; do
+      pasta="${pasta%/*}"
+    done
+    real="$(cd -P -- "$pasta" 2>/dev/null && pwd -P)" || real=""
+    case "$real/" in
+      "$raiz/"*) ;;
+      *)
+        printf "Restore stopped before changing files: %s is outside the selected game folder or is inaccessible.\n" "$relativa"
+        return 1 ;;
+    esac
+  done
+  if [ -L "$ENT" ]; then
+    echo "Restore stopped before changing files: red4ext/_bwms_entitlements.plist is a symbolic link."
+    return 1
+  fi
+}
+
+if [ "$MODE" = restore ]; then
+  validar_pastas_do_restauro || exit 1
+  [ -x "$HELPER" ] || { echo "bwms-helper is missing. Use the complete BWMS kit to verify the executable before restoring."; exit 1; }
+  # A sobra de uma instalação interrompida também invalida o selo do bundle.
+  if ! rm -f "$BIN.bwms-tmp"; then
+    echo "Could not remove the temporary BWMS executable. Check the game folder's permissions and retry."
+    exit 1
+  fi
+  # Keep the existing executable if its signature verifies. A backup can belong to an older build.
+  if [ -x "$HELPER" ] && "$HELPER" info "$BIN" >/dev/null 2>&1 && ! "$HELPER" has "$BIN" libcp77_console.dylib; then
+    binario_do_cache="$BIN"
+    aceitar_backup_do_cache=nao
+    corrigir_assinatura=nao
+    cmp -s "$BAK" "$BIN" && aceitar_backup_do_cache=sim
+    if ! codesign --verify --strict "$APP" >/dev/null 2>&1; then
+      if biblioteca_legada_do_bwms; then
+        corrigir_assinatura=biblioteca-legada
+      elif [ "$aceitar_backup_do_cache" != sim ]; then
+        [ -r "$BAK_SELO" ] && validar_backup_do_executavel || {
+          echo "The app signature is invalid. Use Steam's Verify integrity or GOG Galaxy's Repair."
+          exit 1
+        }
+        corrigir_assinatura=executavel-e-selo
+        binario_do_cache="$BAK"
+        aceitar_backup_do_cache=sim
+      else
+        corrigir_assinatura=selo
+      fi
+    elif assinatura_adhoc && [ -r "$BAK_SELO" ] && validar_backup_do_executavel >/dev/null 2>&1; then
+      # An older restore left a valid ad-hoc signature; try the saved store pair.
+      corrigir_assinatura=loja-disponivel
+      binario_do_cache="$BAK"
+      aceitar_backup_do_cache=sim
+    elif [ "$aceitar_backup_do_cache" = nao ] &&
+         { cache_tem_bwms || ! cache_legivel "$CACHE"; } &&
+         assinatura_adhoc && validar_backup_do_executavel >/dev/null 2>&1 &&
+         executavel_gog_adhoc_verificado; then
+      # No saved seal. Use the original executable only to check the cache's
+      # manifest hashes; keep the valid ad-hoc app in place.
+      binario_do_cache="$BAK"
+    fi
+    selecionar_cache_para_restauro "$binario_do_cache" || exit 1
+    corrigir_assinatura="$(restaurar_cache_e_scripts "$cache_original" "$corrigir_assinatura")"
+    case $? in
+      0) ;;
+      2) echo "The app signature is invalid. Use Steam's Verify integrity or GOG Galaxy's Repair."; exit 1 ;;
+      *) echo "Could not restore redscript files. Check the game folder's permissions and retry."; exit 1 ;;
+    esac
+    case "$corrigir_assinatura" in
+      selo|executavel-e-selo) echo "Restored the original app signature from the backup." ;;
+    esac
+    [ -z "$cache_original" ] || echo "Restored the original redscript cache."
+    remover_arquivos_do_bwms || exit 1
+    if [ "$corrigir_assinatura" = executavel-e-selo ]; then
+      echo "Restored the original executable and removed the BWMS scripts."
+    else
+      echo "The existing executable was kept and BWMS scripts were removed."
+    fi
+    if assinatura_adhoc; then
+      echo "The app is signed ad-hoc. To recover the store signature, use Steam's Verify integrity or GOG Galaxy's Repair."
+    fi
+    exit 0
+  fi
+  validar_backup_do_executavel || exit 1
+  selecionar_cache_para_restauro "$BAK" || exit 1
+  # Keep the injected executable in place if its native declarations cannot be removed.
+  if ! REPOSTO="$(restaurar_cache_e_scripts "$cache_original" injetado)"; then
+    echo "Could not restore and verify the app. Check the game folder's permissions and retry, or repair the game through the launcher."
+    exit 1
+  fi
+  remover_arquivos_do_bwms || exit 1
+  if [ "$REPOSTO" = loja ]; then
+    echo "Restored the original executable and bundle signature."
+  else
+    echo "Restored the executable. The app is signed ad-hoc."
+    echo "To recover the store signature, use Steam's Verify integrity or GOG Galaxy's Repair."
+  fi
+  if [ -n "$cache_original" ]; then
+    echo "Restored the original redscript cache."
+  fi
+  exit 0
 fi
 
-# Undo everything and leave the game exactly as it was. Used by the steps AFTER the binary has
+# Restore the original executable and a safe script cache. Used by the steps AFTER the binary has
 # already been touched: until 2026-09-20 a failure there just exited, leaving the binary with the
 # load command but a broken signature — the game would not open and the user had no idea why.
 abortar_restaurando() {
   echo
   echo "$1"
-  if [ -f "$BAK" ]; then
-    cp -f "$BAK" "$BIN" 2>/dev/null && chmod +x "$BIN" 2>/dev/null
-    xattr -cr "$APP" 2>/dev/null || true
-    codesign -f -s - "$APP" >/dev/null 2>&1 || codesign -f -s - "$BIN" >/dev/null 2>&1 || true
-    CACHE_R="$GAME_DIR/r6/cache/final.redscripts"
-    [ -f "$CACHE_R.bwms-bak" ] && cp -f "$CACHE_R.bwms-bak" "$CACHE_R" 2>/dev/null
-    rm -rf "$GAME_DIR/r6/scripts/blackwall-mods" 2>/dev/null
-    echo "  ROLLED BACK: the original binary and the redscript cache are back in place."
-    echo "  Your game is exactly as it was before this installer ran."
+  validar_backup_do_executavel || exit 1
+  local cache_original
+  selecionar_cache_para_restauro "$BAK" || exit 1
+  if REPOSTO="$(restaurar_cache_e_scripts "$cache_original" injetado)"; then
+    echo "  ROLLED BACK: restored the original executable."
+    if [ -n "$cache_original" ]; then
+      echo "  Restored the original redscript cache."
+    fi
+    if [ "$REPOSTO" = adhoc ]; then
+      echo "  The app is signed ad-hoc. To recover the store signature, use Steam's Verify integrity or GOG Galaxy's Repair."
+    fi
   else
-    echo "  (no backup found to roll back to — run:  $0 --restore \"$GAME_DIR\")"
+    echo "  Could not restore and verify the app. Use Steam's Verify integrity or GOG Galaxy's Repair."
   fi
   exit 1
 }
+
+# Conferir o vanilla antes de modificar executável, assinatura ou scripts.
+hash_cache_instalado="$(hash_do_cache_da_build "$BIN")" || { sem_cache_original; exit 1; }
+if ! cache_da_build "$CACHE" "$hash_cache_instalado" && ! cache_original_para "$BIN" >/dev/null; then
+  sem_cache_original
+  exit 1
+fi
 
 # 0) remove quarantine from the KIT (anything downloaded gets com.apple.quarantine)
 xattr -dr com.apple.quarantine "$HERE" 2>/dev/null || true
@@ -290,24 +764,51 @@ xattr -dr com.apple.quarantine "$HERE" 2>/dev/null || true
 # 1) back up the original binary, OUTSIDE the bundle (in red4ext/)
 mkdir -p "$RED4"
 mkdir -p "$RED4/plugins"   # pasta de plugins Rust (opt-in; vazia por padrao = sem efeito)
-# A binary without our load command is the store's own file for the build installed now (after a game update or "Verify integrity"
-# the old backup is from another build), so it replaces the backup; one that already has it keeps the backup taken before it was patched.
-if [ -x "$HELPER" ] && "$HELPER" info "$BIN" >/dev/null 2>&1 && ! "$HELPER" has "$BIN" libcp77_console.dylib; then
-  cp "$BIN" "$BAK"; echo "[1/6] backup -> $BAK"
-elif [ ! -f "$BAK" ]; then
-  cp "$BIN" "$BAK"; echo "[1/6] backup -> $BAK"
+# A store executable without our load command refreshes the backup after a repair or update.
+if [ "$executavel_injetado" = nao ]; then
+  estado_backup_gog=0
+  preservar_backup_gog_da_loja || estado_backup_gog=$?
+  case "$estado_backup_gog" in
+    0) echo "[1/6] kept the original GOG backup -> $BAK" ;;
+    1)
+      cp "$BIN" "$BAK" || { echo "[1/6] Could not copy the original executable."; exit 1; }
+      rm -f "$BAK_SELO" || exit 1
+      if [ -f "$SELO" ] && ! cp "$SELO" "$BAK_SELO"; then
+        echo "[1/6] Could not copy the original bundle seal."
+        exit 1
+      fi
+      echo "[1/6] backup -> $BAK"
+      ;;
+    *)
+      echo "[1/6] Could not verify the GOG executable. The saved backup was preserved."
+      exit 1
+      ;;
+  esac
 fi
 
-# 2) write the ad-hoc-safe entitlements (cs.* relaxations only). NOT CDPR's identity
-#    entitlements — those make AMFI kill the game on an ad-hoc signature.
-write_ents
+# 2) write the ad-hoc-safe entitlements before replacing the runtime or executable.
+if ! write_ents; then
+  echo "[2/6] Could not write the BWMS signing entitlements. Check permissions and free space, then retry."
+  exit 1
+fi
 echo "[2/6] entitlements set (ad-hoc-safe: cs.* only)"
 
 # 3) place the dylib + mods into red4ext/
 [ -f "$DYLIB_SRC" ] || { echo "[3/6] ERROR: libcp77_console.dylib not found"; exit 1; }
-cp -f "$DYLIB_SRC" "$RED4/libcp77_console.dylib"
-xattr -dr com.apple.quarantine "$RED4/libcp77_console.dylib" 2>/dev/null || true
-codesign -f -s - "$RED4/libcp77_console.dylib" || { echo "[3/6] ERROR signing the dylib"; exit 1; }
+runtime="$RED4/libcp77_console.dylib"
+temp_runtime="$(mktemp "$RED4/.bwms-runtime.XXXXXXXX")" || exit 1
+if ! cp -p "$DYLIB_SRC" "$temp_runtime" || ! codesign -f -s - "$temp_runtime" ||
+   ! codesign --verify --strict "$temp_runtime"; then
+  rm -f "$temp_runtime"
+  echo "[3/6] ERROR preparing the runtime dylib."
+  exit 1
+fi
+xattr -d com.apple.quarantine "$temp_runtime" 2>/dev/null || true
+if [ -d "$runtime" ] || ! garantir_cache_sem_bwms || ! mv -f "$temp_runtime" "$runtime"; then
+  rm -f "$temp_runtime"
+  echo "[3/6] ERROR replacing the runtime dylib safely."
+  exit 1
+fi
 [ -d "$HERE/blackwall-mods" ] && cp -Rf "$HERE/blackwall-mods" "$RED4/"
 # Which game record each record inherits from (the compiled TweakDB does not keep it): without it a mod's change to a game record does
 # not reach the records derived from it.
@@ -328,8 +829,11 @@ pular_intro = true
 splash = true
 
 # Load your last save by itself, without going through the main menu (no save yet = the boot stops at the menu).
-# In the game: Settings > Mods > Blackwall Cheats > "Skip boot" (Off / To the menu / To gameplay).
+# In the game: Settings > BWMS Cheats > "Skip boot" (Off / To the menu / To gameplay).
 continuar_automatico = true
+
+# Console shortcut. Default: backtick or F1.
+# atalho_terminal = "F8"
 TOML
   echo "[3/6] bwms.toml written (boot options)"
 fi
@@ -381,79 +885,11 @@ xattr -dr com.apple.quarantine "$BIN" "$APP" 2>/dev/null || true
 # errno 111). Force +x and confirm it, unconditionally.
 chmod +x "$BIN" 2>/dev/null || true
 [ -x "$BIN" ] || abortar_restaurando "[5/6] ERROR: the game binary is not executable (chmod +x failed)."
-# NOTE (2.5): `codesign -v` checks the signature STRUCTURE only, not the launch policy — it can
-# pass even when AMFI would SIGKILL the process at exec. Report "structure OK" here; the real
-# launch check is the smoke-test in 5c below, not a misleading flat "VALID".
-codesign -v "$APP" >/dev/null 2>&1 && echo "[5/6] signature structure OK (launch policy verified in 5c)" || echo "[5/6] WARNING: signature structure did not validate (the game usually still runs; report it if it won't open)"
+# Check the app before compiling scripts that require its native library.
+codesign --verify --strict "$APP" || abortar_restaurando "[5/6] ERROR verifying the app signature."
+echo "[5/6] app signature verified"
 
-# 5b) bake the macOS per-app defaults that keep the .app double-click path from HANGING at boot
-#     (2.4). Two failure modes this prevents:
-#       - the "reopen windows?" NSAlert (ApplePersistenceIgnoreState / NSQuitAlwaysKeepsWindows):
-#         a MODAL alert on the main run-loop blocks the whole boot forever (the mis-diagnosed
-#         "t=38s freeze"); nobody clicks it on an autonomous boot.
-#       - App Nap (NSAppSleepDisabled): macOS throttles/freezes the game in the background,
-#         stalling boot.
-#     The .app double-click path can't inject env vars, so we set these on the app's preference
-#     DOMAIN instead. Applied to this install's real bundle id (from Info.plist) AND both store
-#     ids, so a machine with more than one copy is covered either way. $BUNDLE_ID is authoritative
-#     — the store constants are extra coverage, correctness never depends on the guessed GOG id.
-for BID in "$BUNDLE_ID" com.cdprojektred.cyberpunk.steam com.cdprojektred.cyberpunk.gog; do
-  [ -n "$BID" ] || continue
-  defaults write "$BID" ApplePersistenceIgnoreState -bool YES 2>/dev/null || true
-  defaults write "$BID" NSQuitAlwaysKeepsWindows   -bool NO  2>/dev/null || true
-  defaults write "$BID" NSAppSleepDisabled         -bool YES 2>/dev/null || true
-done
-echo "[5b/6] boot-hang defaults baked (NSAlert reopen-windows + App Nap disabled)"
-
-# 5c) launch smoke-test (2.5): prove the re-signed binary actually PASSES the launch policy, not
-#     just codesign's structure check. AMFI can SIGKILL an ad-hoc binary at exec even when
-#     `codesign -v` is happy. Spawn it, give it a couple seconds to clear the exec gate, then
-#     confirm it's still alive (or exited non-crash) and terminate it. A crash SIGNAL at exec
-#     (SIGKILL=137) means it was blocked; a clean self-exit (e.g. store/DRM not running during
-#     the test) is NOT a block. Set BWMS_NO_SMOKE=1 to skip (headless/CI).
-if [ "${BWMS_NO_SMOKE:-}" != "1" ]; then
-  # O teste abre o jogo sem compilador: a dylib compila os .reds na abertura (scripts/compilacao_no_lancamento.rs) com o
-  # red4ext/scc de uma instalação anterior, e o SIGTERM daqui deixaria o scc órfão escrevendo o r6/cache junto com o do passo 6.
-  for f in scc bwms-scc.txt; do [ -e "$RED4/$f" ] && mv -f "$RED4/$f" "$RED4/$f.teste-de-abertura"; done
-  [ -d "$GAME_DIR/Mods" ] && MODS_ANTES_DO_TESTE=1 || MODS_ANTES_DO_TESTE=0
-  (
-    cd "$GAME_DIR" || exit 0
-    # SteamNoOverlayUIDrawing keeps Steam's overlay from hooking this throwaway process.
-    SteamNoOverlayUIDrawing=1 "./Cyberpunk2077.app/Contents/MacOS/Cyberpunk2077" >/dev/null 2>&1 &
-    SMOKE_PID=$!
-    # ~2.5s is well past the exec/AMFI gate (an AMFI SIGKILL is immediate) but far short of any
-    # save-load, so terminating here is safe.
-    for _ in 1 2 3 4 5; do kill -0 "$SMOKE_PID" 2>/dev/null || break; sleep 0.5; done
-    if kill -0 "$SMOKE_PID" 2>/dev/null; then
-      # still running after the exec gate → launch policy OK. Stop it (SIGTERM first; a SIGKILL
-      # fallback is safe here because it never reached gameplay, so no save is in flight).
-      kill -TERM "$SMOKE_PID" 2>/dev/null || true
-      for _ in 1 2 3 4 5 6; do kill -0 "$SMOKE_PID" 2>/dev/null || break; sleep 0.5; done
-      kill -0 "$SMOKE_PID" 2>/dev/null && kill -KILL "$SMOKE_PID" 2>/dev/null
-      echo "[5c/6] launch test PASSED (survived exec — AMFI/signature allow it to run)"
-    else
-      wait "$SMOKE_PID" 2>/dev/null; RC=$?
-      if [ "$RC" -ge 128 ]; then
-        echo "[5c/6] WARNING: the game was BLOCKED at launch (killed by signal $((RC-128)))."
-        echo "  A signature/AMFI policy killed it at exec, so codesign's 'structure OK' is not"
-        echo "  enough here. Try: re-run this installer with Terminal granted Full Disk Access"
-        echo "  (Cmd+Q Terminal first); if it persists, restore + reinstall:"
-        echo "    $0 --restore \"$GAME_DIR\""
-        echo "  (Non-fatal: the engine bake is done; this only flags the game may not open.)"
-      else
-        echo "[5c/6] launch test OK (passed exec; exited on its own, code $RC — e.g. store/DRM not running)"
-      fi
-    fi
-  ) || true
-  for f in scc bwms-scc.txt; do [ -e "$RED4/$f.teste-de-abertura" ] && mv -f "$RED4/$f.teste-de-abertura" "$RED4/$f"; done
-  # Sem compilador, a abertura do teste deixa no relatório da Mods/ "o compilador do BWMS não foi achado; rode o instalador do BWMS de
-  # novo", que o passo 6 desmente, e a falha cria a pasta Mods/ quando ela não existe. O relatório é regravado a cada abertura do jogo; a
-  # pasta criada pelo teste sai só se ficou vazia.
-  rm -f "$GAME_DIR/Mods/BWMS-RELATORIO.txt"
-  [ "$MODS_ANTES_DO_TESTE" = 1 ] || rmdir "$GAME_DIR/Mods" 2>/dev/null || true
-fi
-
-# 5d) A 0.1.5 só põe mod no jogo pela pasta Mods/ e pelo mod.io: a biblioteca da 0.1.2–0.1.4 (BWMS/mods, BWMS/nexus) saiu. O helper leva
+# 5b) A 0.1.5 só põe mod no jogo pela pasta Mods/ e pelo mod.io: a biblioteca da 0.1.2–0.1.4 (BWMS/mods, BWMS/nexus) saiu. O helper leva
 #     para Mods/<nome> cada mod que estava ligado nela (clone APFS, a origem fica; nome que já existe em Mods/ não é sobrescrito) e tira do
 #     jogo o que ela pôs lá (.archive com o prefixo do BWMS em archive/Mac/content, r6/tweaks, r6/scripts) pela lista que ela gravou, nunca
 #     por glob. Antes do passo 6: o scc compila r6/scripts sem as cópias da biblioteca, que a Mods/ agora traz. O resultado fica em
@@ -461,7 +897,7 @@ fi
 if [ -x "$HELPER" ]; then
   MIGRACAO="$("$HELPER" migrar "$GAME_DIR" 2>&1)"; RC_MIGRACAO=$?
   if [ -n "$MIGRACAO" ]; then
-    echo "[5d/6] old BWMS library (BWMS/mods, BWMS/nexus) -> Mods folder:"
+    echo "[5b/6] old BWMS library (BWMS/mods, BWMS/nexus) -> Mods folder:"
     printf '%s\n' "$MIGRACAO"
     [ "$RC_MIGRACAO" = 0 ] || echo "  Some items above need action; run this installer again after fixing them (the game works meanwhile)."
   fi
@@ -484,7 +920,7 @@ for cand in "$HERE/redscript" "$HERE/dist/bwms-0.1.3/engine/redscript" "$HERE/di
 done
 if [ -n "$REDS_SRC" ]; then
   DEST="$GAME_DIR/r6/scripts/blackwall-mods"
-  mkdir -p "$DEST"
+  mkdir -p "$DEST" || abortar_restaurando "[6/6] ERROR creating the BWMS redscript directory."
   # Files an earlier BWMS installed and this version no longer ships. The install copies file by file,
   # so without this list an old file stays behind on update: one of the files from
   # 0.1.3 declares the same `module Codeware.UI` classes as ponte-modulo-ui.reds, and no script
@@ -621,9 +1057,17 @@ if [ -n "$REDS_SRC" ]; then
       bwms-mod-settings.reds \
       bwms-security-reset.reds \
       bwms-district.reds ; do
-    [ -f "$DEST/$legado" ] && rm -f "$DEST/$legado" && echo "  · removed (from a previous version): $legado"
+    if [ -f "$DEST/$legado" ]; then
+      rm -f "$DEST/$legado" || abortar_restaurando "[6/6] ERROR removing legacy script: $legado"
+      echo "  · removed (from a previous version): $legado"
+    fi
   done
-  cp -f "$REDS_SRC/blackwall-mods/"*.reds "$DEST/" 2>/dev/null || true
+  for fonte in "$REDS_SRC/blackwall-mods/"*.reds; do
+    alvo="$DEST/${fonte##*/}"
+    if [ ! -f "$fonte" ] || ! copiar_atomicamente "$fonte" "$alvo"; then
+      abortar_restaurando "[6/6] ERROR installing script: ${fonte##*/}"
+    fi
+  done
   # Compile-error hints for mods written for Windows (the script compiler reads r6/config/redsUserHints/*.toml).
   # Their name is bwms-dicas.toml; bwms.toml is the runtime config in red4ext/. A kit that still ships them as
   # bwms.toml installs under the new name too, and the legacy copy in the game goes away so the compiler never
@@ -632,11 +1076,16 @@ if [ -n "$REDS_SRC" ]; then
   for dicas in "$REDS_SRC/redsUserHints/bwms-dicas.toml" "$REDS_SRC/redsUserHints/bwms.toml" "$HERE/dist/redsUserHints/bwms-dicas.toml"; do
     [ -f "$dicas" ] && mkdir -p "$GAME_DIR/r6/config/redsUserHints" && cp -f "$dicas" "$GAME_DIR/r6/config/redsUserHints/bwms-dicas.toml" && break
   done
-  CACHE="$GAME_DIR/r6/cache/final.redscripts"
-  # A cache without the scc signature is the game's own vanilla for the build installed now (after a game update the old backup is from
-  # another build), so it replaces the backup; a compiled one is never the vanilla and keeps the backup taken before the first compile.
-  if [ -f "$CACHE" ] && ! LC_ALL=C grep -qF '$REDSCRIPT_SIGNATURE' "$CACHE"; then
-    cp "$CACHE" "$CACHE.bwms-bak"
+  # O SCC usa .bk como base da compilação. Validar a identidade do cache que ele vai receber.
+  if ! cache_da_build "$CACHE" "$hash_cache_instalado"; then
+    original="$(cache_original_para "$BIN")" || abortar_restaurando "Cache original incompatível com o executável."
+    copiar_atomicamente "$original" "$CACHE" || abortar_restaurando "Falha ao preparar o cache original."
+  fi
+  if ! cache_da_build "$CACHE.bwms-bak" "$hash_cache_instalado"; then
+    copiar_atomicamente "$CACHE" "$CACHE.bwms-bak" || abortar_restaurando "Falha ao guardar o cache original."
+  fi
+  if ! cache_da_build "$CACHE.bk" "$hash_cache_instalado"; then
+    copiar_atomicamente "$CACHE" "$CACHE.bk" || abortar_restaurando "Falha ao preparar o backup do compilador."
   fi
   xattr -dr com.apple.quarantine "$REDS_SRC/tools/scc" "$REDS_SRC/tools/libscc_lib.dylib" 2>/dev/null || true
   # A `native func` declared in a .reds with no matching registration in the dylib makes the script
@@ -653,13 +1102,12 @@ if [ -n "$REDS_SRC" ]; then
       printf '%s\n' "$faltando" | head -12 | sed 's/^/     /'
       echo "  The two halves are from different versions. Install the kit as a whole, or restore with:"
       echo "     $0 --restore \"$GAME_DIR\""
-      echo "  (Installing like this would make the game close at startup with no message.)"
-      exit 1 ;;
+      abortar_restaurando "  The native declarations do not match the installed runtime." ;;
     *)
       echo "[6/6] STOPPED: the .reds could not be checked against the dylib (bwms-helper error above)."
       echo "  Use the bwms-helper that came with this installer: install the kit as a whole, or restore with:"
       echo "     $0 --restore \"$GAME_DIR\""
-      exit 1 ;;
+      abortar_restaurando "  The native declarations could not be verified." ;;
   esac
   # A dylib compila os scripts na abertura do jogo com o red4ext/scc (cp77-console, scripts/carregador.rs, scc). O scc e a
   # libscc_lib.dylib vão juntos para red4ext/ (o scc carrega a lib da própria pasta): a pasta do jogo fica, e o kit pode ser
@@ -671,13 +1119,31 @@ if [ -n "$REDS_SRC" ]; then
     echo "[6/6] WARNING: the script compiler was not copied to red4ext/ — .reds in the Mods folder will not compile when the game"
     echo "  starts. Free space on the game disk and run this installer again."
   fi
-  if "$REDS_SRC/tools/scc" -compile "$GAME_DIR/r6/scripts" >/dev/null 2>&1; then
-    echo "[6/6] redscript cheats compiled (Settings > Cheats)"
+  if "$HELPER" compile-scripts "$GAME_DIR" "$REDS_SRC/tools/scc" >/dev/null; then
+    echo "[6/6] redscript cheats compiled (Settings > BWMS Cheats)"
+  elif [ -n "$terceiros" ]; then
+    abortar_restaurando "[6/6] ERROR: compilation with the framework copies isolated failed."
   else
-    echo "[6/6] WARNING: redscript compile failed (another mod's .reds may be broken; the Cheats tab will be inactive until fixed)"
+    garantir_cache_sem_bwms || abortar_restaurando "[6/6] ERROR recovering the script cache after a failed compile."
+    echo "[6/6] WARNING: redscript compile failed. The game will use a cache without BWMS bytecode."
+    echo "  See r6/logs for compiler errors. BWMS Cheats needs a successful compile."
   fi
 else
   echo "[6/6] (no redscript in the kit — skipping the Cheats tab)"
+fi
+
+# Direct launches need the macOS preferences that avoid the reopen-windows
+# prompt and App Nap. Apply them after the rollback points, to this store only.
+if [ -n "$BUNDLE_ID" ]; then
+  preferencias_gravadas=sim
+  defaults write "$BUNDLE_ID" ApplePersistenceIgnoreState -bool YES 2>/dev/null || preferencias_gravadas=nao
+  defaults write "$BUNDLE_ID" NSQuitAlwaysKeepsWindows -bool NO 2>/dev/null || preferencias_gravadas=nao
+  defaults write "$BUNDLE_ID" NSAppSleepDisabled -bool YES 2>/dev/null || preferencias_gravadas=nao
+  if [ "$preferencias_gravadas" = sim ]; then
+    echo "macOS startup preferences updated for $BUNDLE_ID."
+  else
+    echo "Some macOS startup preferences could not be saved for $BUNDLE_ID."
+  fi
 fi
 
 echo

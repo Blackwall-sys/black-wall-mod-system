@@ -17,7 +17,7 @@ use crate::ganchos::instalar_conferindo_prologo;
 use crate::marcador_individual;
 use crate::jogo::scripts::EXECUTOR_PROLOGO;
 use std::ffi::{c_void, CStr};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::rtti;
 
@@ -33,11 +33,17 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 // `install_phase_skip_near4` sem getter (sem lever a engagement espera a tecla).
 static BOOT_SPLASH_ON: AtomicBool = AtomicBool::new(false);
 static BOOT_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-static AUTOCONTINUE_FIRED: AtomicBool = AtomicBool::new(false);
+static AUTOCONTINUE_INICIO: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// Primeiro pedido do menu, que a Steam 2.51 pode construir antes da tela inicial.
+static ESPERA_DE_METADADOS: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static INICIO_DO_SAVE_SYSTEM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// O menu do boot já resolveu a tarefa dele neste processo: o autocontinue disparou (`note_autocontinue_fired`) ou o menu ficou pronto
 /// sem load a fazer (`BwmsMenuReadySplashOff`). Daí em diante o load automático não roda (`menu_do_boot_resolvido`): sairia sem splash,
 /// que só arma no boot (`boot_splash_arm`, chamado só por `selfboot_if_needed`).
 static MENU_DO_BOOT_RESOLVIDO: AtomicBool = AtomicBool::new(false);
+const PEDIR_FIM_DO_SPLASH: u8 = 1;
+const SAIU_DA_TELA_INICIAL: u8 = 2;
+static EVENTOS_DO_FIM_DO_SPLASH: AtomicU8 = AtomicU8::new(0);
 /// Dead-man's switch do lever `BwmsFireStart` (ver inicio/natives.rs::tramp_fire_start/tramp_autocontinue):
 /// true se `~/.bwms-boot-attempt` já existia ANTES deste processo escrever qualquer coisa nele —
 /// ou seja, sobrou de um boot anterior que disparou o lever mas NUNCA chegou no exit() limpo
@@ -68,6 +74,13 @@ static LEVER_FIRED_DIRECT: AtomicBool = AtomicBool::new(false);
 /// O disparo do lever espera um DWELL de wall-clock a partir daqui (independente de framerate) —
 /// ver o bloco de disparo direto no getter.
 static LEVER_REST_SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+pub(crate) const ALAVANCA_REPOUSO_MIN_MS: u64 = 1500;
+
+/// O tick pode completar a espera mesmo quando o getter não volta a ser chamado.
+pub(crate) fn repouso_da_alavanca() -> Option<&'static std::time::Instant> {
+    LEVER_REST_SINCE.get()
+}
+
 pub(crate) static PHASE5_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 /// Última vez que o getter da phase devolveu 5. O getter só roda nas transições de sessão (14 chamadas até a gameplay no boot 41b):
 /// a 1ª leitura de 5 é a do autocontinue, com o load só enfileirado (`PHASE5_AT`); a última é o objeto de sessão novo, no fim do load.
@@ -137,11 +150,12 @@ const BOOT_STUCK_MENU_DWELL_SECS: u64 = 90;
 /// eterna. Idempotente. Chamado do getter (só nas transições, ≤28 chamadas por boot em 334 logs de proofs/) E do cp77_tick, que é
 /// quem segue chamando depois da 5ª leitura de phase 5.
 pub(crate) fn boot_hang_watchdog() {
-    if BINK_RELEASED.load(Ordering::Relaxed) {
-        return; // já desistiu
-    }
     if !skipintro_enabled() {
         return; // skip desligado → nada a vigiar
+    }
+    encerrar_espera_de_metadados_vencida();
+    if BINK_RELEASED.load(Ordering::Relaxed) {
+        return; // restante do resgate já terminou
     }
     let start = match BOOT_START.get() {
         Some(t) => t,
@@ -178,10 +192,14 @@ pub(crate) fn boot_hang_watchdog() {
         // lever perdeu a phase 1) → resgata pra o usuário ver o menu. Com o splash já fora (menu pronto sem load, `BwmsMenuReadySplashOff`)
         // o menu está na tela e não há o que resgatar (sem esta guarda: disparo falso aos 185 s com o usuário no menu,
         // `proofs/20261001-bootB-splash-ate-o-menu-pronto-PROVADO.log`).
-        if !boot_splash_active() {
+        if menu_do_boot_resolvido() || inicio_do_prazo_dos_metadados().is_some() || !boot_splash_active() {
             return;
         }
-        elapsed.saturating_sub(PHASE_MAX_CHANGED_ELAPSED.load(Ordering::Relaxed))
+        // Um menu construído cedo pode pedir metadados enquanto o motor ainda prepara o boot.
+        // Se a sessão nunca avançar, o resgate genérico ainda revela a tela nativa.
+        let pediu_metadados = ESPERA_DE_METADADOS.get().is_some();
+        (!pediu_metadados || elapsed >= BOOT_STUCK_LOADING_WATCHDOG_SECS)
+            && elapsed.saturating_sub(PHASE_MAX_CHANGED_ELAPSED.load(Ordering::Relaxed))
             >= BOOT_STUCK_MENU_DWELL_SECS
     };
     if !fire {
@@ -292,15 +310,125 @@ pub(crate) fn neutralize_engine_watchdog() {
 pub fn boot_splash_active() -> bool {
     BOOT_SPLASH_ON.load(Ordering::Relaxed)
 }
-/// `BwmsAcFired` chama isto — alimenta o marco "autocontinue disparou" de `boot_progress()`.
-pub(crate) fn note_autocontinue_fired() {
-    AUTOCONTINUE_FIRED.store(true, Ordering::Relaxed);
-    MENU_DO_BOOT_RESOLVIDO.store(true, Ordering::Relaxed);
+fn contar_prazo_desde(
+    pedido: Option<std::time::Instant>,
+    inicio_da_sessao: Option<std::time::Instant>,
+) -> Option<std::time::Instant> {
+    Some(pedido?.max(inicio_da_sessao?))
 }
-/// `BwmsMenuReadySplashOff` chama isto quando o menu fica pronto sem load a fazer (no menu do boot e em todo menu seguinte; repetir não
-/// muda nada).
-pub(crate) fn marcar_menu_do_boot_resolvido() {
-    MENU_DO_BOOT_RESOLVIDO.store(true, Ordering::Relaxed);
+
+fn inicio_do_prazo_dos_metadados() -> Option<std::time::Instant> {
+    contar_prazo_desde(
+        ESPERA_DE_METADADOS.get().copied(),
+        INICIO_DO_SAVE_SYSTEM.get().copied(),
+    )
+}
+
+pub(super) fn sinalizar_inicio_do_save_system() {
+    let _ = INICIO_DO_SAVE_SYSTEM.set(std::time::Instant::now());
+}
+
+fn espera_de_metadados_vencida(inicio: std::time::Instant) -> bool {
+    inicio.elapsed().as_secs() >= BOOT_STUCK_MENU_DWELL_SECS
+}
+
+fn encerrar_espera_de_metadados_vencida() {
+    if !menu_do_boot_resolvido()
+        && inicio_do_prazo_dos_metadados().is_some_and(espera_de_metadados_vencida)
+        && marcar_menu_do_boot_resolvido()
+    {
+        boot_splash_off();
+        crate::veredito_dev!("[boot] resultado=menu-sem-carga motivo=prazo-dos-metadados t={}s", boot_elapsed_secs());
+    }
+}
+
+pub(crate) fn aguardar_metadados_do_ultimo_save() -> bool {
+    ESPERA_DE_METADADOS.get_or_init(std::time::Instant::now);
+    encerrar_espera_de_metadados_vencida();
+    !menu_do_boot_resolvido()
+}
+
+/// Reserva a carga antes de o REDscript chamar o jogo. O prazo do menu pode ter vencido desde a consulta anterior.
+pub(crate) fn note_autocontinue_fired() -> bool {
+    encerrar_espera_de_metadados_vencida();
+    if !marcar_menu_do_boot_resolvido() {
+        return false;
+    }
+    let _ = AUTOCONTINUE_INICIO.set(std::time::Instant::now());
+    true
+}
+/// Devolve true na primeira resolução do menu, antes de qualquer carga.
+pub(crate) fn marcar_menu_do_boot_resolvido() -> bool {
+    !MENU_DO_BOOT_RESOLVIDO.swap(true, Ordering::Relaxed) && !PHASE_REACHED_5.load(Ordering::Relaxed)
+}
+
+fn evento_fecha_splash_do_menu(eventos: &AtomicU8, evento: u8) -> bool {
+    let anteriores = eventos.fetch_or(evento, Ordering::AcqRel);
+    let ambos = PEDIR_FIM_DO_SPLASH | SAIU_DA_TELA_INICIAL;
+    anteriores != ambos && (anteriores | evento) == ambos
+}
+
+fn revelar_tela_nativa_do_menu() {
+    let menu_sem_carga = marcar_menu_do_boot_resolvido();
+    #[cfg(feature = "devtools")]
+    confirmacao_save_modado::armar();
+    boot_splash_off();
+    if menu_sem_carga {
+        crate::veredito_dev!("[boot] resultado=menu-sem-carga t={}s", boot_elapsed_secs());
+    }
+}
+
+pub(crate) fn pedir_fim_do_splash_do_menu() {
+    // O controller do menu pode ser construído enquanto o jogo ainda prepara a tela inicial.
+    // Um save modado já encaminhado pela alavanca pode abrir a confirmação imediatamente.
+    if !skipintro_enabled()
+        || menu_do_boot_resolvido()
+        || evento_fecha_splash_do_menu(&EVENTOS_DO_FIM_DO_SPLASH, PEDIR_FIM_DO_SPLASH)
+    {
+        revelar_tela_nativa_do_menu();
+    }
+}
+
+pub(crate) fn sinalizar_saida_da_tela_inicial() {
+    if !crate::terminal::overlay::seen_engagement() {
+        return;
+    }
+    sinalizar_inicio_do_save_system();
+    if evento_fecha_splash_do_menu(&EVENTOS_DO_FIM_DO_SPLASH, SAIU_DA_TELA_INICIAL) {
+        revelar_tela_nativa_do_menu();
+    }
+}
+
+#[test]
+fn metadados_so_contam_prazo_apos_o_pedido_e_o_inicio_do_save_system() {
+    use std::time::{Duration, Instant};
+    let pedido = Instant::now();
+    let inicio_da_sessao = pedido + Duration::from_secs(100);
+    let pedido_tardio = inicio_da_sessao + Duration::from_secs(5);
+    assert_eq!(contar_prazo_desde(Some(pedido), None), None);
+    assert_eq!(contar_prazo_desde(None, Some(inicio_da_sessao)), None);
+    assert_eq!(
+        contar_prazo_desde(Some(pedido), Some(inicio_da_sessao)),
+        Some(inicio_da_sessao),
+    );
+    assert_eq!(
+        contar_prazo_desde(Some(pedido_tardio), Some(inicio_da_sessao)),
+        Some(pedido_tardio),
+    );
+}
+
+#[test]
+fn splash_so_encerra_depois_do_pedido_e_da_saida_da_tela_inicial() {
+    for (primeiro, segundo) in [
+        (PEDIR_FIM_DO_SPLASH, SAIU_DA_TELA_INICIAL),
+        (SAIU_DA_TELA_INICIAL, PEDIR_FIM_DO_SPLASH),
+    ] {
+        let eventos = AtomicU8::new(0);
+        assert!(!evento_fecha_splash_do_menu(&eventos, primeiro));
+        assert!(!evento_fecha_splash_do_menu(&eventos, primeiro));
+        assert!(evento_fecha_splash_do_menu(&eventos, segundo));
+        assert!(!evento_fecha_splash_do_menu(&eventos, segundo));
+    }
 }
 /// O load automático já não cabe: o menu do boot resolveu a tarefa, ou uma sessão de jogo já começou (1º phase 5 visto pelo getter,
 /// que só existe com `pular_intro`; sem ele também não há splash a proteger). Um resgate do watchdog antes do menu não conta: ele dispara também em boot sadio quando a engagement demora,
@@ -355,7 +483,7 @@ pub fn boot_progress() -> f32 {
     }
     if PHASE_REACHED_5.load(Ordering::Relaxed) {
         0.9
-    } else if AUTOCONTINUE_FIRED.load(Ordering::Relaxed) {
+    } else if AUTOCONTINUE_INICIO.get().is_some() {
         0.7
     } else if crate::terminal::overlay::seen_engagement() {
         0.4
@@ -366,15 +494,15 @@ pub fn boot_progress() -> f32 {
 /// Texto do estágio atual (junto com os segundos decorridos) — mostra o usuário QUE ainda está
 /// progredindo mesmo quando a % fica parada num marco por muito tempo em máquina/condição mais
 /// lenta, em vez de deixar só um número estático que parece travado.
-pub fn boot_stage_label() -> &'static str {
+pub(crate) fn boot_stage_label(idioma: crate::localizacao::IdiomaDaInterface) -> &'static str {
     if PHASE_REACHED_5.load(Ordering::Relaxed) {
-        "carregando o mundo"
-    } else if AUTOCONTINUE_FIRED.load(Ordering::Relaxed) {
-        "carregando o save"
+        idioma.texto("carregando o mundo", "loading world", "正在加载世界")
+    } else if AUTOCONTINUE_INICIO.get().is_some() {
+        idioma.texto("carregando o save", "loading save", "正在加载存档")
     } else if crate::terminal::overlay::seen_engagement() {
-        "iniciando a sessão"
+        idioma.texto("iniciando a sessão", "starting session", "正在启动会话")
     } else {
-        "carregando dados do jogo"
+        idioma.texto("carregando dados do jogo", "loading game data", "正在加载游戏数据")
     }
 }
 /// Segundos decorridos desde o início do boot (p/ o texto "12s").
@@ -431,16 +559,42 @@ static PAUSAS_EVITADAS: AtomicU64 = AtomicU64::new(0);
 /// 2026-10-12: `usleep` do loop do jogo na pilha, `janela_visivel=0`). Lido uma vez, na instalação: o predicado roda a cada quadro.
 static TICK_COM_JANELA_OCULTA: AtomicBool = AtomicBool::new(false);
 
-/// Com o splash do boot no ar o motor não pausa por janela oculta: o boot segue até a gameplay com a janela em outro Space, como já segue
-/// quando ela nunca foi vista. Toda saída do splash desliga o portão, e a pausa do jogo volta a valer.
+// O menu ainda não resolveu o boot, ou abriu a carga automática. O desenho do
+// splash pode estar desligado ou ter saído para mostrar a confirmação nativa.
+fn boot_precisa_de_tick(menu_resolvido: bool, inicio_da_carga: Option<&std::time::Instant>, carga_terminou: bool) -> bool {
+    !menu_resolvido || carga_automatica_precisa_de_tick(inicio_da_carga, carga_terminou)
+}
+
+fn carga_automatica_precisa_de_tick(inicio: Option<&std::time::Instant>, terminou: bool) -> bool {
+    !terminou && inicio.is_some_and(|t| t.elapsed().as_secs() < SPLASH_TETO_APOS_PHASE5_SECS)
+}
+
+#[test]
+fn tick_do_boot_acaba_no_menu_ou_quando_a_carga_automatica_termina() {
+    use std::time::{Duration, Instant};
+    let agora = Instant::now();
+    let expirou = agora - Duration::from_secs(SPLASH_TETO_APOS_PHASE5_SECS);
+    assert!(boot_precisa_de_tick(false, None, false));
+    assert!(!boot_precisa_de_tick(true, None, false));
+    assert!(boot_precisa_de_tick(true, Some(&agora), false));
+    assert!(!boot_precisa_de_tick(true, Some(&agora), true));
+    assert!(!boot_precisa_de_tick(true, Some(&expirou), false));
+}
+
+/// Mantém o tick em segundo plano até o menu ou até o fim da carga automática.
 unsafe extern "C" fn motor_pausa_oculto(motor: *mut c_void) -> u32 {
     let original: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(original_publicado(&ORIG_MOTOR_PAUSA_OCULTO));
     let pausar = original(motor);
-    // Também depois de um resgate do watchdog antes do menu: o splash saiu, mas a engagement e o menu do boot ainda precisam de tick.
+    // O resgate já devolveu a abertura ao jogo. O menu pode ainda não ter
+    // aparecido, mas a janela oculta volta a seguir a pausa normal do motor.
     if pausar != 0
-        && (boot_splash_active()
-            || (BINK_RELEASED.load(Ordering::Relaxed) && !menu_do_boot_resolvido())
-            || TICK_COM_JANELA_OCULTA.load(Ordering::Relaxed))
+        && (TICK_COM_JANELA_OCULTA.load(Ordering::Relaxed)
+            || (!BINK_RELEASED.load(Ordering::Relaxed)
+                && boot_precisa_de_tick(
+                    menu_do_boot_resolvido(),
+                    AUTOCONTINUE_INICIO.get(),
+                    carga_do_save_terminou(),
+                )))
     {
         #[cfg(feature = "devlog")]
         if crate::primeiras(&PAUSAS_EVITADAS, 1) {
@@ -456,8 +610,31 @@ unsafe extern "C" fn motor_pausa_oculto(motor: *mut c_void) -> u32 {
     pausar
 }
 
-/// Gancho da pausa por janela oculta, só com o splash armado. Prólogo diferente (ou endereço sem tradução noutro build) deixa o jogo como
-/// está: o boot pausa com a janela oculta e o watchdog do splash segue de rede.
+#[test]
+fn janela_oculta_volta_a_pausa_nativa_quando_o_skip_desiste() {
+    unsafe extern "C" fn pausa_do_motor(motor: *mut c_void) -> u32 {
+        u32::from(!motor.is_null())
+    }
+
+    let motor = std::ptr::dangling_mut::<u8>().cast();
+    let original = ORIG_MOTOR_PAUSA_OCULTO.swap(pausa_do_motor as *const () as u64, Ordering::AcqRel);
+    let anterior = BINK_RELEASED.swap(false, Ordering::AcqRel);
+    let override_anterior = TICK_COM_JANELA_OCULTA.swap(false, Ordering::AcqRel);
+
+    let durante_o_skip = unsafe { motor_pausa_oculto(motor) };
+    BINK_RELEASED.store(true, Ordering::Release);
+    let apos_o_resgate = unsafe { motor_pausa_oculto(motor) };
+    let visivel = unsafe { motor_pausa_oculto(std::ptr::null_mut()) };
+    TICK_COM_JANELA_OCULTA.store(true, Ordering::Release);
+    let dev = unsafe { motor_pausa_oculto(motor) };
+
+    TICK_COM_JANELA_OCULTA.store(override_anterior, Ordering::Release);
+    BINK_RELEASED.store(anterior, Ordering::Release);
+    ORIG_MOTOR_PAUSA_OCULTO.store(original, Ordering::Release);
+    assert_eq!((durante_o_skip, apos_o_resgate, visivel, dev), (0, 1, 0, 0));
+}
+
+/// Gancho da pausa por janela oculta, instalado pelo skip de boot. Prólogo diferente (ou sem tradução) conserva a pausa do motor.
 unsafe fn install_motor_sem_pausa_no_boot() {
     if crate::marcador_individual("janela-oculta-sem-gancho") {
         crate::veredito_dev!("[motor-oculto] gancho não instalado (marcador de teste)");
@@ -465,11 +642,211 @@ unsafe fn install_motor_sem_pausa_no_boot() {
     }
     let tick_sempre = crate::marcador_individual("tick-com-janela-oculta");
     TICK_COM_JANELA_OCULTA.store(tick_sempre, Ordering::Relaxed);
-    if !boot_splash_active() && !tick_sempre {
-        return;
-    }
     let posto = instalar_conferindo_prologo(MOTOR_PAUSA_OCULTO_VM, MOTOR_PAUSA_OCULTO_PROLOGO, motor_pausa_oculto as *mut c_void, &ORIG_MOTOR_PAUSA_OCULTO);
     crate::veredito_dev!("[motor-oculto] gancho no ar: {posto:?} (tick com a janela oculta depois do splash: {tick_sempre})");
+}
+
+#[cfg(feature = "devtools")]
+pub(super) mod confirmacao_save_modado {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        OnceLock,
+    };
+
+    const TIPO_OFF: usize = 0x40;
+    const AVISO_DIRETO: (usize, u32) = (0x170, 11); // LoadSaveFileInGame
+    const AVISO_PC: (usize, u32) = (0x1a0, 35); // LoadModdedSaveFilePC
+
+    // O controller da Steam 2.51 armazena os dois tokens 0x70 bytes adiante.
+    fn aviso_da_build(build: crate::GameBuild, aviso: (usize, u32)) -> (usize, u32) {
+        use crate::GameBuild;
+        let (_, tipo) = aviso;
+        match (build, tipo) {
+            (GameBuild::Steam251, 11) => (0x1e0, 11),
+            (GameBuild::Steam251, 35) => (0x210, 35),
+            _ => aviso,
+        }
+    }
+
+    static ORIGINAL_CARGA: AtomicU64 = AtomicU64::new(0);
+    static ORIGINAL_AVISO_PC: AtomicU64 = AtomicU64::new(0);
+    static ARMADO_NESTE_BOOT: AtomicBool = AtomicBool::new(false);
+    static TENTATIVA: OnceLock<(usize, i32)> = OnceLock::new();
+    static JA_REGISTROU: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static PROXIMA_CARGA: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn armar() {
+        // O redscript só tira o splash depois de BwmsAcFired no ramo LoadModdedSave.
+        if ORIGINAL_CARGA.load(Ordering::Relaxed) != 0
+            && super::AUTOCONTINUE_INICIO.get().is_some()
+            && !ARMADO_NESTE_BOOT.swap(true, Ordering::Relaxed)
+        {
+            PROXIMA_CARGA.set(true);
+        }
+    }
+
+    unsafe fn observar(
+        tentativa: Option<(usize, i32)>,
+        controller: *mut c_void,
+        indice: i32,
+        aviso: (usize, u32),
+        carregar: impl FnOnce(),
+    ) -> bool {
+        let (campo, tipo_esperado) = aviso;
+        let ler_token = || {
+            let endereco = (controller as usize).checked_add(campo)?;
+            crate::memoria::read_u64(endereco)
+        };
+        let anterior = if tentativa == Some((controller as usize, indice)) && !controller.is_null() {
+            ler_token()
+        } else {
+            None
+        };
+        carregar();
+        let Some(anterior) = anterior else {
+            return false;
+        };
+        // A rota PC pode substituir um token antigo ao registrar os callbacks do novo aviso.
+        let Some(token) = ler_token().filter(|token| *token != 0 && *token != anterior) else {
+            return false;
+        };
+        let Some(endereco) = (token as usize).checked_add(TIPO_OFF) else {
+            return false;
+        };
+        let mut tipo = [0; 4];
+        crate::memoria::read_chunk(endereco, &mut tipo) && u32::from_le_bytes(tipo) == tipo_esperado
+    }
+
+    unsafe fn acompanhar(
+        controller: *mut c_void,
+        indice: i32,
+        aviso: (usize, u32),
+        carregar: impl FnOnce(),
+    ) {
+        let tentativa = if !JA_REGISTROU.load(Ordering::Relaxed)
+            && super::carga_automatica_precisa_de_tick(
+                super::AUTOCONTINUE_INICIO.get(),
+                super::carga_do_save_terminou(),
+            )
+        {
+            TENTATIVA.get().copied()
+        } else {
+            None
+        };
+        let aviso = aviso_da_build(crate::game_build(), aviso);
+        if observar(tentativa, controller, indice, aviso, carregar)
+            && !JA_REGISTROU.swap(true, Ordering::Relaxed)
+        {
+            crate::veredito_dev!(
+                "[boot] resultado=confirmacao-save-modado pid={} indice={indice}",
+                std::process::id()
+            );
+        }
+    }
+
+    unsafe extern "C" fn carregar_save_modado(controller: *mut c_void, indice: i32) {
+        let original: unsafe extern "C" fn(*mut c_void, i32) =
+            std::mem::transmute(crate::ganchos::original_publicado(&ORIGINAL_CARGA));
+        if PROXIMA_CARGA.replace(false) {
+            // O callback do verificador pode entregar o mesmo controller e índice em outra thread.
+            let _ = TENTATIVA.set((controller as usize, indice));
+            acompanhar(controller, indice, AVISO_DIRETO, || original(controller, indice));
+        } else {
+            original(controller, indice);
+        }
+    }
+
+    unsafe extern "C" fn mostrar_aviso_pc(controller: *mut c_void, indice: i32, mods: *const c_void) {
+        let original: unsafe extern "C" fn(*mut c_void, i32, *const c_void) =
+            std::mem::transmute(crate::ganchos::original_publicado(&ORIGINAL_AVISO_PC));
+        acompanhar(controller, indice, AVISO_PC, || original(controller, indice, mods));
+    }
+
+    pub(super) unsafe fn instalar() {
+        if !crate::dev_mode() {
+            return;
+        }
+        // LoadModdedSave e a função que cria LoadModdedSaveFilePC após a verificação.
+        let (carga, aviso_pc) = match crate::game_build() {
+            crate::GameBuild::Steam => (0x04af_33bc, 0x04af_4b0c),
+            crate::GameBuild::Steam251 => (0x0247_e1f8, 0x0247_fa6c),
+            crate::GameBuild::Gog => (0x0500_2188, 0x0500_38d8),
+            crate::GameBuild::Unknown => return,
+        };
+        instalar_ponto(
+            carga,
+            [0xd104_c3ff, 0xa90d_6ffc, 0xa90e_67fa, 0xa90f_5ff8],
+            carregar_save_modado as *mut c_void,
+            &ORIGINAL_CARGA,
+        );
+        instalar_ponto(
+            aviso_pc,
+            [0xd104_c3ff, 0xa90e_6ffc, 0xa90f_5ff8, 0xa910_57f6],
+            mostrar_aviso_pc as *mut c_void,
+            &ORIGINAL_AVISO_PC,
+        );
+    }
+
+    unsafe fn instalar_ponto(offset: usize, prologo: [u32; 4], substituto: *mut c_void, original: &AtomicU64) {
+        let alvo = (crate::game_base() + offset) as *mut c_void;
+        let mut bytes = [0; 16];
+        let confere = crate::memoria::read_chunk(alvo as usize, &mut bytes)
+            && bytes.chunks_exact(4).zip(prologo).all(|(bytes, instr)| bytes == instr.to_le_bytes());
+        if !confere
+            || crate::ganchos::instalar_conferindo_prologo_em(
+                alvo, prologo[0], substituto, original,
+            ) == Some(false)
+        {
+            crate::log_dev!("[boot] detector da confirmação de save modado indisponível (offset {offset:#x})");
+        }
+    }
+
+    #[test]
+    fn aviso_de_save_usa_o_campo_do_controller_da_build() {
+        use crate::GameBuild::*;
+        for (build, direto, pc) in [(Steam, 0x170, 0x1a0), (Gog, 0x170, 0x1a0), (Steam251, 0x1e0, 0x210)] {
+            assert_eq!(aviso_da_build(build, AVISO_DIRETO), (direto, 11));
+            assert_eq!(aviso_da_build(build, AVISO_PC), (pc, 35));
+        }
+    }
+
+    #[test]
+    fn distingue_token_novo_de_outros_resultados_da_carga() {
+        let mut campos = [0u64; 0x210 / 8 + 1];
+        let controller = campos.as_mut_ptr().cast();
+        let mut token = [0u64; TIPO_OFF / 8 + 1];
+        let ponteiro_token = token.as_mut_ptr() as u64;
+        let tipo_token = unsafe { token.as_mut_ptr().add(TIPO_OFF / 8) };
+        let tentativa = Some((controller as usize, 0));
+        unsafe {
+            let da_251 = |aviso| aviso_da_build(crate::GameBuild::Steam251, aviso);
+            for aviso in [AVISO_DIRETO, AVISO_PC, da_251(AVISO_DIRETO), da_251(AVISO_PC)] {
+                let campo_token = campos.as_mut_ptr().add(aviso.0 / 8);
+                assert!(!observar(tentativa, controller, 0, aviso, || {}));
+                assert!(!observar(tentativa, controller, 0, aviso, || campo_token.write(u64::MAX)));
+                tipo_token.write(36); // ModLoadingPopup não pede confirmação.
+                assert!(!observar(tentativa, controller, 0, aviso, || campo_token.write(ponteiro_token)));
+                tipo_token.write(aviso.1.into());
+                assert!(!observar(tentativa, controller, 0, aviso, || {}));
+                campo_token.write(0);
+                assert!(observar(tentativa, controller, 0, aviso, || campo_token.write(ponteiro_token)));
+            }
+            let campo_pc = campos.as_mut_ptr().add(AVISO_PC.0 / 8);
+            campo_pc.write(0);
+            assert!(!observar(tentativa, controller, 1, AVISO_PC, || campo_pc.write(ponteiro_token)));
+            campo_pc.write(0);
+            assert!(!observar(Some((1, 0)), controller, 0, AVISO_PC, || campo_pc.write(ponteiro_token)));
+            campo_pc.write(1); // O caminho PC pode trocar um handle já presente.
+            assert!(observar(tentativa, controller, 0, AVISO_PC, || campo_pc.write(ponteiro_token)));
+            let mut chamadas = 0;
+            assert!(!observar(None, controller, 0, AVISO_PC, || chamadas += 1));
+            assert_eq!(chamadas, 1);
+        }
+    }
 }
 
 /// Teste (dev): ao entrar na engagement, grava 0 no `isWindowVisible` como se a janela tivesse ido pra outro Space, e devolve o valor em
@@ -778,6 +1155,8 @@ pub(crate) unsafe fn selfboot_if_needed() {
             // gate dele é o próprio marcador `~/.bwms-hook-censo`.
             #[cfg(feature = "devtools")]
             crate::diagnostico::censo::install();
+            #[cfg(feature = "devtools")]
+            confirmacao_save_modado::instalar();
             crate::roupas_e_armas::terceira_pessoa::install();
             // Self-test DEV-GATED do hooking + diagnóstico de recursos. SÓ roda sob
             // dev_mode() (no-op em produção); chamado DEPOIS do hook do executor estar
@@ -923,7 +1302,7 @@ unsafe extern "C" fn phase_skip_getter(this: *mut u8) -> i32 {
             && !LEVER_FIRED_DIRECT.load(Ordering::Relaxed)
         {
             let since = LEVER_REST_SINCE.get_or_init(std::time::Instant::now);
-            if since.elapsed().as_millis() >= 1500 && crate::inicio::natives::fire_lever_direct() {
+            if since.elapsed().as_millis() >= u128::from(ALAVANCA_REPOUSO_MIN_MS) && crate::inicio::natives::fire_lever_direct() {
                 LEVER_FIRED_DIRECT.store(true, Ordering::Relaxed);
             }
         }
@@ -1189,6 +1568,16 @@ unsafe fn install_bink_skip() {
         crate::log_dev!("[skipintro] BinkOpenWithOptions nao resolveu (dlsym) — sem skip");
         return;
     }
+    if crate::game_build() == crate::GameBuild::Steam251 {
+        let som = dlsym(RTLD_DEFAULT, b"BinkSetSoundOnOff\0".as_ptr() as *const i8);
+        let imagem = dlsym(RTLD_DEFAULT, b"BinkSetVideoOnOff\0".as_ptr() as *const i8);
+        if !som.is_null() && !imagem.is_null() {
+            let _ = SAIDAS_BINK_251.set(SaidasBink {
+                som: std::mem::transmute::<*mut c_void, ControlarSaidaBink>(som),
+                imagem: std::mem::transmute::<*mut c_void, ControlarSaidaBink>(imagem),
+            });
+        }
+    }
     // `instalar_perto`, NÃO `replace` (2026-09-11): `BinkOpenWithOptions` é UMA instrução
     // (`0x95d4: b 0x7de4` no libBink2MacArm64) e `BinkCopyToBuffer` começa em `0x95d8`. O `replace`
     // grava 16 bytes e destruía os 3 primeiros comandos da vizinha. Nada chama `BinkCopyToBuffer` hoje
@@ -1213,8 +1602,14 @@ unsafe fn install_bink_skip() {
 const BIND_ORCH_VM: u64 = 0x1_011a_8e58;
 /// `sub sp,sp,#0x70` (d101c3ff) + `stp x22,x21,[sp,#0x40]` (a90457f6), LE como u64.
 const BIND_ORCH_PROLOGUE: u64 = 0xa904_57f6_d101_c3ff;
+static REGISTRO_NATIVO_ATIVO: AtomicBool = AtomicBool::new(false);
 static ORIG_BIND_ORCH: AtomicU64 = AtomicU64::new(0);
 static FB_REGISTER_DONE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "devtools")]
+pub(crate) fn registro_do_bind_concluido() -> bool {
+    FB_REGISTER_DONE.load(Ordering::Acquire)
+}
 static FB_IN_REGISTER: AtomicBool = AtomicBool::new(false);
 static ORCH_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1229,6 +1624,15 @@ unsafe extern "C" fn bind_orch_hook(
     x6: usize,
     x7: usize,
 ) -> usize {
+    let orig = ORIG_BIND_ORCH.load(Ordering::Relaxed) as *mut c_void;
+    if orig.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> usize =
+        std::mem::transmute(orig);
+    if !REGISTRO_NATIVO_ATIVO.load(Ordering::Acquire) {
+        return f(x0, x1, x2, x3, x4, x5, x6, x7);
+    }
     // DIAGNÓSTICO: loga as 3 primeiras chamadas (prova se o hook dispara de todo). Gated dev_mode.
     let c = ORCH_CALLS.fetch_add(1, Ordering::Relaxed);
     let diag = crate::dev_mode();
@@ -1244,12 +1648,6 @@ unsafe extern "C" fn bind_orch_hook(
         FB_IN_REGISTER.store(false, Ordering::Release);
         crate::log_dev!("[fb] bind orch entry: register_all feito (BlackwallPing no RTTI antes do bind)");
     }
-    let orig = ORIG_BIND_ORCH.load(Ordering::Relaxed) as *mut c_void;
-    if orig.is_null() {
-        return 0;
-    }
-    let f: unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize, usize, usize) -> usize =
-        std::mem::transmute(orig);
     let ret = f(x0, x1, x2, x3, x4, x5, x6, x7);
     // Tentativa 12 (2026-07-13) — este é o handler de kind==5 (função global) no dispatcher de
     // validação (0x1011a7e28), confirmado por endereço idêntico ao BIND_ORCH_VM já hookado desde
@@ -1278,22 +1676,26 @@ unsafe extern "C" fn bind_orch_hook(
 /// (que registra `BwmsAutoContinue`/`BwmsSkipIntroOn`/etc., natives GLOBAIS declaradas nos
 /// nossos próprios `.reds` JÁ SHIPADOS) só rodava tarde demais (tick, ~30s) sem esta ponte
 /// cedo. Agora incondicional; o log verboso continua atrás de `dev_mode()` (ver a fn).
-pub(crate) unsafe fn install_bind_bridge() {
+unsafe fn install_bind_bridge() -> bool {
     let target = crate::rebase(BIND_ORCH_VM);
     if !crate::memoria::is_readable(target as *const c_void, 8) {
         crate::log_dev!("[fb] bind orch ilegível -> sem ponte");
-        return;
+        return false;
     }
     let got = core::ptr::read_unaligned(target as *const u64);
     if got != BIND_ORCH_PROLOGUE {
         crate::log_dev!("[fb] bind orch não casou ({got:#018x}) -> sem ponte");
-        return;
+        return false;
     }
     match crate::ganchos::instalar_com_threads_paradas(target, bind_orch_hook as *mut c_void, Some(&ORIG_BIND_ORCH)) {
         Some(_) => {
             crate::log_dev!("[fb] ponte redscript→native instalada (bind orch @ {target:p})");
+            true
         }
-        None => crate::log_dev!("[fb] FALHA ao hookar o bind orchestrator"),
+        None => {
+            crate::log_dev!("[fb] FALHA ao hookar o bind orchestrator");
+            false
+        }
     }
 }
 
@@ -1585,15 +1987,14 @@ unsafe fn dump_engine_error_container(engine: *const u8, label: &str) {
 /// `tag` = prefixo curto nas linhas de log (`"CBS"`/`"DES"`); `class_name` = nome RTTI real (só
 /// usado na linha final de `flags@+0x70`, pra manter o texto de log idêntico ao de antes).
 unsafe fn diag_class_forge_prediction(reg: &rtti::Registry, tag: &str, class_name: &str, x1: *mut u8) {
-    // Só produz log de dev: no público não chama o motor por endereço cru (o getter 0x1011e46d8, sem tradução, seria chamada a nulo no bind).
+    // O diagnóstico só roda no dev.
     if !cfg!(feature = "devlog") {
         return;
     }
     let cls = reg.class_by_name(class_name);
     let igs = reg.class_by_name("IGameSystem");
     crate::log_dev!("[classval-probe] {tag} diag: {class_name}={cls:p} IGameSystem={igs:p}");
-    let getter: extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(0x1_011e_46d8));
-    let expected_base = getter(); // sempre IScriptable (universal, confirmado p/ a fachada de versão)
+    let expected_base = crate::aparencia::classe_pelo_getter(0x1_011e_46d8); // sempre IScriptable (universal, confirmado p/ a fachada de versão)
     let mut cur = cls;
     let mut found = false;
     for depth in 0..16u32 {
@@ -1624,8 +2025,7 @@ unsafe fn diag_class_forge_prediction(reg: &rtti::Registry, tag: &str, class_nam
             crate::log_dev!("[classval-probe] {tag}: sem base declarada explícita (inesperado — o .reds tem extends)");
         } else if crate::memoria::is_readable(decl_base_desc.add(8) as *const c_void, 8) {
             let decl_cname = core::ptr::read_unaligned(decl_base_desc.add(8) as *const u64);
-            let getter2: extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(0x1_010b_3288));
-            let singleton = getter2();
+            let singleton = crate::aparencia::classe_pelo_getter(0x1_010b_3288);
             if !singleton.is_null() && crate::memoria::is_readable(singleton as *const c_void, 8) {
                 let vt = core::ptr::read_unaligned(singleton as *const *mut u8);
                 if !vt.is_null() && crate::memoria::is_readable(vt.add(0x108) as *const c_void, 8) {
@@ -1648,28 +2048,77 @@ unsafe fn diag_class_forge_prediction(reg: &rtti::Registry, tag: &str, class_nam
     }
 }
 
-/// Erros do bind dos scripts no canal de vereditos, com o texto que o motor monta ("Missing native property 'x' in native class 'Y'",
-/// "Imported property ... does not match ..."): o relator chega em `x2` do validador de classe e cada erro sai pelo slot `+0x10` da vtable
-/// dele, `(relator, texto, tamanho)`. Sem isto uma falha de bind só aparecia como o SIGTRAP do "Failed to initialize scripts data!"
-/// (`0x104d8317c`), sem dizer qual `.reds` nem qual declaração.
+/// O validador e o binder recebem o relator em x2. O slot +0x10 recebe o texto já formatado pelo motor.
 static ORIG_RELATOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static ERROS_DA_VALIDACAO: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn capturar_erros_da_validacao(validar: impl FnOnce() -> u64) -> (u64, Vec<String>) {
+    let anterior = ERROS_DA_VALIDACAO.replace(Some(Vec::new()));
+    let resultado = validar();
+    let erros = ERROS_DA_VALIDACAO.replace(anterior).unwrap_or_default();
+    (resultado, erros)
+}
+
+unsafe fn registrar_erro_do_motor(texto: *const u8, tamanho: usize) {
+    let n = tamanho & 0xFFFF_FFFF;
+    let mut bytes = [0; 4096];
+    let Some(destino) = bytes.get_mut(..n) else { return };
+    if !crate::memoria::read_chunk(texto as usize, destino) {
+        return;
+    }
+    let texto = String::from_utf8_lossy(destino);
+    let linha: String = texto.trim_matches(|c: char| c.is_control() || c.is_whitespace())
+        .chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if linha.is_empty() {
+        return;
+    }
+    crate::veredito_dev!("[bind] erro do motor: {linha}");
+    ERROS_DA_VALIDACAO.with_borrow_mut(|erros| {
+        if let Some(erros) = erros.as_mut() {
+            if erros.len() < 24 && !erros.contains(&linha) {
+                erros.push(linha);
+            }
+        }
+    });
+}
 
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn relator_de_erro(relator: *mut u8, texto: *const u8, tamanho: usize, x3: usize, x4: usize, x5: usize, x6: usize, x7: usize) -> usize {
-    let n = tamanho & 0xFFFF_FFFF;
-    if !texto.is_null() && n > 0 && n < 4096 && crate::memoria::is_readable(texto as *const c_void, n) {
-        let s = String::from_utf8_lossy(std::slice::from_raw_parts(texto, n));
-        crate::veredito_dev!("[bind] erro do motor: {s}");
-    }
+    registrar_erro_do_motor(texto, tamanho);
     let f: unsafe extern "C" fn(*mut u8, *const u8, usize, usize, usize, usize, usize, usize) -> usize =
-        std::mem::transmute(ORIG_RELATOR.load(Ordering::Relaxed) as usize);
+        std::mem::transmute(original_publicado(&ORIG_RELATOR));
     f(relator, texto, tamanho, x3, x4, x5, x6, x7)
+}
+
+#[cfg(test)]
+#[test]
+fn relator_do_motor_captura_uma_vez_e_preserva_o_callback() {
+    unsafe extern "C" fn original(_: *mut u8, _: *const u8, n: usize, a: usize, b: usize, c: usize, d: usize, e: usize) -> usize {
+        n + a + b + c + d + e
+    }
+
+    let texto = b"Missing native global function 'BwmsProvaInicializacaoFalhou'\n\0";
+    ORIG_RELATOR.store(original as *const () as u64, Ordering::Relaxed);
+    let (resultado, erros) = capturar_erros_da_validacao(|| unsafe {
+        for _ in 0..2 {
+            assert_eq!(relator_de_erro(std::ptr::null_mut(), texto.as_ptr(), texto.len(), 1, 2, 3, 4, 5), texto.len() + 15);
+        }
+        assert_eq!(relator_de_erro(std::ptr::null_mut(), 1 as *const u8, 1024, 0, 0, 0, 0, 0), 1024);
+        0
+    });
+    ORIG_RELATOR.store(0, Ordering::Relaxed);
+    assert_eq!(resultado, 0);
+    assert_eq!(erros, ["Missing native global function 'BwmsProvaInicializacaoFalhou'"]);
+    assert_eq!(capturar_erros_da_validacao(|| 1), (1, Vec::new()));
 }
 
 /// Põe o gancho no método de erro do relator na primeira validação. Recusa função curta demais pro salto (4 instruções com `ret`/desvio).
 unsafe fn ligar_relator_de_erros(relator: *mut u8) {
     static FEITO: AtomicBool = AtomicBool::new(false);
-    if relator.is_null() || !crate::memoria::is_readable(relator as *const c_void, 8) || FEITO.swap(true, Ordering::Relaxed) {
+    if FEITO.load(Ordering::Relaxed) || !crate::memoria::is_readable(relator as *const c_void, 8) {
         return;
     }
     let vt = core::ptr::read_unaligned(relator as *const *const u8);
@@ -1699,7 +2148,13 @@ unsafe fn ligar_relator_de_erros(relator: *mut u8) {
     if curta {
         return crate::log_dev!("[bind] método de erro do relator curto demais pro gancho ({alvo:p})");
     }
+    if FEITO.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let ok = crate::ganchos::instalar_com_threads_paradas(alvo, relator_de_erro as *mut c_void, Some(&ORIG_RELATOR)).is_some();
+    if !ok {
+        FEITO.store(false, Ordering::Relaxed);
+    }
     crate::log_dev!("[bind] erros do motor no log: gancho no relator {alvo:p} ({:#x}) {ok}", crate::un_rebase(alvo));
 }
 
@@ -1714,6 +2169,15 @@ unsafe extern "C" fn class_validate_probe_hook(
     x6: usize,
     x7: usize,
 ) -> usize {
+    let orig = ORIG_CLASS_VALIDATE.load(Ordering::Relaxed) as *mut c_void;
+    if orig.is_null() {
+        return 0;
+    }
+    let f: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, usize, usize, usize, usize, usize) -> usize =
+        std::mem::transmute(orig);
+    if !REGISTRO_NATIVO_ATIVO.load(Ordering::Acquire) {
+        return f(x0, x1, x2, x3, x4, x5, x6, x7);
+    }
     let c = CLASSVAL_CALLS.fetch_add(1, Ordering::Relaxed);
     ligar_relator_de_erros(x2);
     // A validação das classes roda antes do bind das funções globais (onde o `register_all` entra): propriedade ou classe criada depois
@@ -1931,8 +2395,7 @@ unsafe extern "C" fn class_validate_probe_hook(
     if diag && name_hash == Some(fachada_de_versao_hash) {
         if let Some(reg) = crate::rtti::Registry::obtain() {
             let fachada_de_versao_cls = reg.class_by_name("Codeware");
-            let getter: extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(0x1_011e_46d8));
-            let expected_base = getter();
+            let expected_base = crate::aparencia::classe_pelo_getter(0x1_011e_46d8);
             let iscriptable = reg.class_by_name("IScriptable");
             crate::log_dev!(
                 "[classval-probe] IsKindOf diag: fachada_de_versao={fachada_de_versao_cls:p} expected_base(getter)={expected_base:p} IScriptable(by_name)={iscriptable:p} (bate={})",
@@ -1991,8 +2454,7 @@ unsafe extern "C" fn class_validate_probe_hook(
                     let decl_cname = core::ptr::read_unaligned(decl_base_desc.add(8) as *const u64);
                     let decl_name = crate::cname::resolve_cname(decl_cname);
                     crate::log_dev!("[classval-probe] base declarada: CName={decl_cname:#018x} nome='{decl_name}'");
-                    let getter2: extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(0x1_010b_3288));
-                    let singleton2 = getter2();
+                    let singleton2 = crate::aparencia::classe_pelo_getter(0x1_010b_3288);
                     if !singleton2.is_null() && crate::memoria::is_readable(singleton2 as *const c_void, 8) {
                         let vt = core::ptr::read_unaligned(singleton2 as *const *mut u8);
                         if !vt.is_null() && crate::memoria::is_readable(vt.add(0x108) as *const c_void, 8) {
@@ -2011,12 +2473,6 @@ unsafe extern "C" fn class_validate_probe_hook(
             }
         }
     }
-    let orig = ORIG_CLASS_VALIDATE.load(Ordering::Relaxed) as *mut c_void;
-    if orig.is_null() {
-        return 0;
-    }
-    let f: unsafe extern "C" fn(*mut u8, *mut u8, *mut u8, usize, usize, usize, usize, usize) -> usize =
-        std::mem::transmute(orig);
     let ret = f(x0, x1, x2, x3, x4, x5, x6, x7);
     // Achado 2026-07-13 (RE offline, chamadores por `bl` subindo de 0x1011a84b4 até o loop de
     // validação 0x1011a7e28 e daí até singleton->vtbl[8]=0x1011e7114, chamado pelo MESMO
@@ -2483,7 +2939,14 @@ unsafe extern "C" fn script_validate_hook(validador: *mut c_void, bundle: *mut u
         CLASSE_NATIVA_DO_TESTE_DE_BUNDLE.store(c.nativa, Ordering::Relaxed);
     }
     let orig: unsafe extern "C" fn(*mut c_void, *mut u8, *mut c_void) -> u64 = std::mem::transmute(ORIG_SCRIPT_VALIDATE.load(Ordering::Relaxed));
-    let ret = orig(validador, bundle, relatorio);
+    ligar_relator_de_erros(relatorio.cast());
+    let (ret, erros) = capturar_erros_da_validacao(|| orig(validador, bundle, relatorio));
+    if ret & 0xff == 0 {
+        match crate::mods_do_usuario::pasta_mods::registrar_falha_na_validacao_dos_scripts(&erros) {
+            Ok(()) => crate::marcar_ultimo_boot("Falha na validação de scripts. Consulte Mods/BWMS-RELATORIO.txt / Script validation failed. See Mods/BWMS-RELATORIO.txt", true),
+            Err(erro) => crate::marcar_ultimo_boot(&format!("Falha ao gravar o relatório de Mods / Failed to write the Mods report: {erro}"), true),
+        }
+    }
     if let Some(c) = conferencia {
         let validada = CLASSE_NATIVA_DO_TESTE_VALIDADA.load(Ordering::Relaxed);
         let (antes, depois) = (censo_antes.unwrap_or_default(), sb_censo_visibilidade(bundle));
@@ -2546,7 +3009,8 @@ pub(crate) unsafe fn install_recarga_de_scripts_dos_mods() {
         return;
     }
     let vtbl = crate::rebase(SCRIPTS_DOS_MODS_VTABLE) as *mut u64;
-    if !crate::memoria::is_readable(vtbl.add(2) as *const c_void, 8) || vtbl.add(2).read_unaligned() != crate::rebase(SCRIPTS_DOS_MODS_RECARGA_VM) as u64 {
+    let recarga = crate::rebase(SCRIPTS_DOS_MODS_RECARGA_VM);
+    if vtbl.is_null() || recarga.is_null() || crate::memoria::read_u64(vtbl.wrapping_add(2) as usize) != Some(recarga as u64) {
         return crate::log_dev!("[scripts] slot 2 do serviço de scripts dos mods não é o esperado — sem esquecer funções na recarga");
     }
     match crate::ganchos::trocar_slot_da_vtable(vtbl, 2, recarga_de_scripts_dos_mods as *const c_void) {
@@ -2555,7 +3019,7 @@ pub(crate) unsafe fn install_recarga_de_scripts_dos_mods() {
     }
 }
 
-/// Hook do `ScriptValidator::Validate`, incondicional como o do validador de classe (só lê o bundle antes da original).
+/// Hook do `ScriptValidator::Validate`: indexa o bundle e publica o erro que o próprio motor devolve.
 pub(crate) unsafe fn install_script_validate_hook() {
     let target = crate::rebase(SCRIPT_VALIDATE_VM);
     if !crate::memoria::is_readable(target as *const c_void, 8) {
@@ -2580,23 +3044,39 @@ pub(crate) unsafe fn install_script_validate_hook() {
 /// `ponte-fachada-de-versao.reds` está no bundle — ou seja, pra QUALQUER usuário final instalando o
 /// BWMS hoje. O forge da fachada de versão (dentro do hook) é o que realmente conserta o boot;
 /// o marker antigo só devia ter gateado o LOG verboso (agora atrás de `dev_mode()`, ver a fn).
-pub(crate) unsafe fn install_class_validate_probe() {
+unsafe fn install_class_validate_probe() -> bool {
     let target = crate::rebase(CLASS_VALIDATE_VM);
     if !crate::memoria::is_readable(target as *const c_void, 8) {
         crate::log_dev!("[classval-probe] alvo ilegível -> sem hook");
-        return;
+        return false;
     }
     let got = core::ptr::read_unaligned(target as *const u64);
     if got != CLASS_VALIDATE_PROLOGUE {
         crate::log_dev!("[classval-probe] prólogo não casou ({got:#018x}) -> sem hook");
-        return;
+        return false;
     }
     match crate::ganchos::instalar_com_threads_paradas(target, class_validate_probe_hook as *mut c_void, Some(&ORIG_CLASS_VALIDATE)) {
         Some(_) => {
             crate::log_dev!("[classval-probe] sonda instalada (validador de classe @ {target:p})");
+            true
         }
-        None => crate::log_dev!("[classval-probe] FALHA ao hookar o validador de classe"),
+        None => {
+            crate::log_dev!("[classval-probe] FALHA ao hookar o validador de classe");
+            false
+        }
     }
+}
+
+/// Os callbacks só registram natives quando as duas pontes estão prontas.
+pub(crate) unsafe fn instalar_registro_dos_scripts() -> Result<(), &'static str> {
+    if !install_bind_bridge() {
+        return Err("registro das funções nativas / native function registration");
+    }
+    if !install_class_validate_probe() {
+        return Err("registro das classes nativas / native class registration");
+    }
+    REGISTRO_NATIVO_ATIVO.store(true, Ordering::Release);
+    Ok(())
 }
 
 /// SM da engagement (`GameSessionDesc`): o `this` do getter da phase byte 0x1015d2dec, capturado em
@@ -2767,10 +3247,100 @@ static ABERTOS_DE_VERDADE: AtomicUsize = AtomicUsize::new(0);
 /// CPU~107%, RSS~200MB, travado antes da engagement). Passar o cap = deixa abrir DE VERDADE pra quebrar o
 /// loop. 64 fica muito acima do sadio → boot normal não muda (nenhum vídeo aparece).
 const BOOT_OPEN_CAP: usize = 64;
+const BINK_OPEN_RECURSO_ARCHIVE: u32 = 0x0130_0440;
 
-/// Falha o OPEN dos primeiros N vídeos antes do 1º player capturado (fase de boot) → o jogo trata
-/// o open falho PULANDO o vídeo (caso normal de erro), SEM travar mid-play (o que o
-/// BinkShouldSkip fazia e quebrava o boot). Depois do 1º player (`player_ja_visto`) ou após N → abre normal.
+type AbrirBink = unsafe extern "C" fn(*const i8, *mut c_void, u32) -> *mut c_void;
+type ControlarSaidaBink = unsafe extern "C" fn(*mut c_void, i32) -> i32;
+
+struct SaidasBink {
+    som: ControlarSaidaBink,
+    imagem: ControlarSaidaBink,
+}
+
+static SAIDAS_BINK_251: std::sync::OnceLock<SaidasBink> = std::sync::OnceLock::new();
+
+fn e_video_de_abertura_251(recurso: u64) -> bool {
+    use bwms_primitives::resource_path_hash;
+    const VIDEOS: &[u64] = &[
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\intro_after_splash_screens.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_ar.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_cz.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_de.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_en.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_es.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_fr.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_hu.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_it.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_jp.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_kr.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_mx.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_pl.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_pr.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_ru.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_th.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_tr.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_tw.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_ua.bk2"),
+        resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_zh_cn.bk2"),
+    ];
+    VIDEOS.contains(&recurso)
+}
+
+unsafe fn abrir_intro_sem_saida_251(
+    original: AbrirBink,
+    nome: *const i8,
+    opcoes: *mut c_void,
+    flags: u32,
+) -> Option<*mut c_void> {
+    let saidas = SAIDAS_BINK_251.get()?;
+    // O chamador da Steam 2.51 usa IO de archive. O primeiro argumento nessa
+    // chamada aponta para uma estrutura que começa com o ResourcePath.
+    if flags != BINK_OPEN_RECURSO_ARCHIVE {
+        return None;
+    }
+    let recurso = crate::memoria::read_u64(nome as usize)?;
+    if !e_video_de_abertura_251(recurso) {
+        return None;
+    }
+    let video = original(nome, opcoes, flags);
+    if !video.is_null() {
+        // Preserva a duração e o avanço normais desses recursos. Reduzir o total
+        // de quadros fez o motor fechar e reabrir os vídeos centenas de vezes.
+        (saidas.som)(video, 0);
+        (saidas.imagem)(video, 0);
+        crate::veredito_dev!("[skipintro] vídeo de abertura sem saída: recurso={recurso:#018x} em t={}s", boot_elapsed_secs());
+    }
+    Some(video)
+}
+
+#[test]
+fn supressao_steam_251_reconhece_apenas_recursos_de_abertura() {
+    use bwms_primitives::resource_path_hash;
+    assert!(e_video_de_abertura_251(0xd107_1db9_b2df_e729));
+    assert!(e_video_de_abertura_251(0x7095_9159_e515_3dca));
+    assert!(e_video_de_abertura_251(0x0f0d_94a8_d730_1569));
+    assert!(e_video_de_abertura_251(resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_en.bk2")));
+    assert!(e_video_de_abertura_251(resource_path_hash(r"base\movies\fullscreen\common\cyberpunk2077_game_intro_message_zh_cn.bk2")));
+    assert!(!e_video_de_abertura_251(resource_path_hash(r"base\movies\fullscreen\common\minigame_intro.bk2")));
+    assert!(!e_video_de_abertura_251(0));
+}
+
+fn videos_do_jogo_liberados(chegou_ao_jogo: bool, alavanca_disparou: bool, viu_tela_inicial: bool, na_tela_inicial: bool) -> bool {
+    chegou_ao_jogo || alavanca_disparou || (viu_tela_inicial && !na_tela_inicial)
+}
+
+#[test]
+fn videos_do_jogo_so_voltam_apos_a_tela_inicial_ou_a_carga() {
+    assert!(!videos_do_jogo_liberados(false, false, false, false));
+    assert!(!videos_do_jogo_liberados(false, false, true, true));
+    assert!(videos_do_jogo_liberados(false, false, true, false));
+    assert!(videos_do_jogo_liberados(false, true, true, true));
+    assert!(videos_do_jogo_liberados(true, false, false, false));
+}
+
+/// Falha a abertura dos primeiros vídeos do boot. O motor trata a falha como vídeo indisponível.
+/// Após a tela inicial ou o limite de tentativas, volta a abrir normalmente.
 /// As `flags` (3º argumento, `x2`) vão ao original como o jogo as passou (`0x01300440`/`0x00300440` em `0x1012b41b4`): sem elas o `x2` levava
 /// o endereço do trampolim, e com o bit 28 dele ligado o `_BinkOpenWithOptions` lia o vídeo inteiro dentro do open, pedindo IO ao próprio
 /// `redIOWorker0` que roda o open — a trava antes da engagement (`z034/relatorios/TRAVA-2.md`).
@@ -2779,27 +3349,33 @@ unsafe extern "C" fn bink_open_replacement(name: *const i8, opts: *mut c_void, f
     if orig.is_null() {
         return std::ptr::null_mut();
     }
-    let f: unsafe extern "C" fn(*const i8, *mut c_void, u32) -> *mut c_void = std::mem::transmute(orig);
+    let f: AbrirBink = std::mem::transmute(orig);
     // WATCHDOG / getter-recusado pediram pra desistir do skip (boot travado ou patch recusado) →
     // deixa o vídeo/engagement nativo ABRIR de verdade em vez de manter a tela preta.
     if BINK_RELEASED.load(Ordering::Relaxed) {
         return f(name, opts, flags);
     }
-    // Depois do 1º player (menu, carga e gameplay): abre normal (braindances/cutscenes tocam). Pelo player já visto, não pelo atual: o
-    // atual volta a nulo na troca de mundo, e a carga não pode virar "boot" e falhar vídeo. As 20 primeiras aberturas reais vão ao log de
-    // dev com o ponteiro do 1º argumento (não é texto: o jogo passa o próprio objeto de arquivo, lido pelos callbacks de IO): a trava antes
-    // da engagement tem o redIOWorker0 preso num open real (`z032/relatorios/TRAVA.md`).
-    if crate::player_ja_visto() {
+    // A 2.51 cria um PlayerPuppet de prévia antes de mostrar "Aperte Espaço".
+    // A saída da tela inicial e o início da carga são sinais estáveis até o fim do processo.
+    if videos_do_jogo_liberados(
+        PHASE_REACHED_5.load(Ordering::Relaxed),
+        crate::inicio::natives::FIRE_START_DONE.load(Ordering::Relaxed),
+        crate::terminal::overlay::seen_engagement(),
+        crate::terminal::overlay::engagement_active(),
+    ) {
         #[cfg(feature = "devlog")]
         {
             let k = ABERTOS_DE_VERDADE.fetch_add(1, Ordering::Relaxed);
             if k < 20 {
-                crate::log_dev!("[skipintro] bink abre de verdade #{k} (player, falhados antes={}): flags={flags:#010x}", SKIP_N.load(Ordering::Relaxed));
+                crate::log_dev!("[skipintro] bink pós-tela inicial #{k} (falhados antes={}): flags={flags:#010x}", SKIP_N.load(Ordering::Relaxed));
             }
         }
         return f(name, opts, flags);
     }
-    // BOOT (sem player): FALHA o open (retorna null SEM abrir) → o jogo trata como erro e PULA o
+    if let Some(video) = abrir_intro_sem_saida_251(f, name, opts, flags) {
+        return video;
+    }
+    // BOOT antes da tela inicial: FALHA o open (retorna null SEM abrir) → o jogo trata como erro e PULA o
     // vídeo/tela inteiro (≠ frames=1, que só congela no 1º frame = a cena AINDA aparece). Cobre os
     // logos E o VÍDEO ATTRACT (a cena de cidade que fica de fundo do "APERTE espaço") — o dono NÃO
     // quer ver a cena. Assim o boot é streaming (I/O, ~30s) → menu, sem cena nenhuma.
@@ -2809,7 +3385,13 @@ unsafe extern "C" fn bink_open_replacement(name: *const i8, opts: *mut c_void, f
     // Boot sadio (~8 opens) nunca chega aqui; só o loop patológico (milhares de opens/s) atinge o cap.
     if n >= BOOT_OPEN_CAP {
         if n == BOOT_OPEN_CAP {
-            crate::log_dev!("[skipintro] bink open passou do cap -> deixando abrir de verdade (quebra o retry-loop/early-stick): flags={flags:#010x}");
+            #[cfg(feature = "devlog")]
+            if flags == BINK_OPEN_RECURSO_ARCHIVE && crate::game_build() == crate::GameBuild::Steam251 {
+                if let Some(recurso) = crate::memoria::read_u64(name as usize) {
+                    crate::veredito_dev!("[skipintro] recurso que atingiu o limite de aberturas: {recurso:#018x}");
+                }
+            }
+            crate::veredito_dev!("[skipintro] bink voltou a abrir após {BOOT_OPEN_CAP} recusas em t={}s, flags={flags:#010x}", boot_elapsed_secs());
         }
         return f(name, opts, flags);
     }
@@ -3166,7 +3748,7 @@ unsafe extern "C" fn exec_replacement(
     // sempre volta no filtro de bits do route_native, com 1 load e sem trava.
     if let Some(h) = crate::register::route_native(func) {
         crate::register::set_current_native_func(func); // pro handler ler seus args do frame
-        h(ctx, frame, a_out, a4 as i64);
+        crate::rtti::chamar_nativa(func, frame, || h(ctx, frame, a_out, a4 as i64));
         if alvos {
             crate::scripts::sobrepor_funcao::dispatch_after(func, ctx, frame, a_out, a4);
         }

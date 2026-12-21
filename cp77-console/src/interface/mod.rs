@@ -9,7 +9,6 @@ pub(crate) mod tecla_no_widget;
 #[cfg(feature = "devtools")]
 pub(crate) mod teste_telas_de_mod;
 
-use crate::jogo::listas::MOVER_HANDLES_VM;
 use crate::jogo::objetos::handle_forte_de;
 use crate::ganchos::original_publicado;
 use crate::ganchos::instalar_conferindo_prologo;
@@ -1209,6 +1208,14 @@ pub(crate) unsafe extern "C" fn tramp_textedit_insert(_c: *mut c_void, frame: *m
     write_i32_ret(out, i32::from(bits));
 }
 
+pub(crate) unsafe extern "C" fn tramp_textedit_limite(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let id = arg_i32(&args, 0);
+    let maximo = arg_i32(&args, 1).max(0) as usize;
+    let bits = com_editor(id, |editor| editor.definir_limite(maximo)).unwrap_or(0);
+    write_i32_ret(out, i32::from(bits));
+}
+
 pub(crate) unsafe extern "C" fn tramp_textedit_move(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let a = rtti::read_params_consuming(current_native_func(), frame);
     let id = arg_i32(&a, 0);
@@ -1218,6 +1225,14 @@ pub(crate) unsafe extern "C" fn tramp_textedit_move(_c: *mut c_void, frame: *mut
         Some(m) => com_editor(id, |e| e.mover(m, estender)).unwrap_or(0),
         None => 0,
     };
+    write_i32_ret(out, i32::from(bits));
+}
+
+pub(crate) unsafe extern "C" fn tramp_textedit_set_caret(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let id = arg_i32(&args, 0);
+    let posicao = arg_i32(&args, 1).max(0) as usize;
+    let bits = com_editor(id, |editor| editor.definir_cursor(posicao)).unwrap_or(0);
     write_i32_ret(out, i32::from(bits));
 }
 
@@ -1403,7 +1418,9 @@ pub(crate) unsafe fn register_textedit_115_utils(reg: &Registry, proto: *mut c_v
     let o = register_argful_by_types(reg, proto, &[], "BwmsTextEditOpen", "BwmsTextEditOpen", tramp_textedit_open as NativeHandler);
     let a = register_argful_by_types(reg, proto, &["Int32", "String"], "BwmsTextEditSet", "BwmsTextEditSet", tramp_textedit_set as NativeHandler);
     let b = register_argful_by_types(reg, proto, &["Int32", "String"], "BwmsTextEditInsert", "BwmsTextEditInsert", tramp_textedit_insert as NativeHandler);
+    let limite = register_argful_by_types(reg, proto, &["Int32", "Int32"], "BwmsTextEditSetLimit", "BwmsTextEditSetLimit", tramp_textedit_limite as NativeHandler);
     let c = register_argful_by_types(reg, proto, &["Int32", "Int32", "Bool"], "BwmsTextEditMove", "BwmsTextEditMove", tramp_textedit_move as NativeHandler);
+    let caret = register_argful_by_types(reg, proto, &["Int32", "Int32"], "BwmsTextEditSetCaret", "BwmsTextEditSetCaret", tramp_textedit_set_caret as NativeHandler);
     let d = register_argful_by_types(reg, proto, &["Int32", "Bool"], "BwmsTextEditErase", "BwmsTextEditErase", tramp_textedit_erase as NativeHandler);
     let e = register_argful_by_types(reg, proto, &["Int32", "Bool"], "BwmsTextEditSelect", "BwmsTextEditSelect", tramp_textedit_select as NativeHandler);
     let f = register_argful_by_types(reg, proto, &["Int32"], "BwmsTextEditCut", "BwmsTextEditCut", tramp_textedit_cut as NativeHandler);
@@ -1412,7 +1429,7 @@ pub(crate) unsafe fn register_textedit_115_utils(reg: &Registry, proto: *mut c_v
     let i = register_argful_by_types(reg, proto, &["Int32"], "BwmsTextEditDrop", "BwmsTextEditDrop", tramp_textedit_drop as NativeHandler);
     let j = register_argful_by_types(reg, proto, &["Float", "Float", "Float", "Float", "Float"], "BwmsTextEditScroll", "BwmsTextEditScroll", tramp_textedit_scroll as NativeHandler);
     crate::log_dev!(
-        "[reg] register_all: TextEdit open={o} set={a} insert={b} move={c} erase={d} select={e} cut={f} text={g} num={h} drop={i} scroll={j}"
+        "[reg] register_all: TextEdit open={o} set={a} insert={b} limit={limite} move={c} caret={caret} erase={d} select={e} cut={f} text={g} num={h} drop={i} scroll={j}"
     );
 }
 
@@ -1504,6 +1521,13 @@ pub(crate) unsafe extern "C" fn tramp_widget_attach_controller(_c: *mut c_void, 
     let controller = a.get(1).map_or(0, |(v, _)| *v) as *mut u8;
     let secundario = a.get(2).is_some_and(|(v, _)| rtti::bool_do_script(*v));
     write_bool_ret(out, !widget.is_null() && !controller.is_null() && crate::interface::c175_ligar_controller(widget, controller, secundario));
+}
+
+pub(crate) unsafe extern "C" fn tramp_widget_concluir_inicializacao(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let a = rtti::read_params_consuming(current_native_func(), frame);
+    let controller = a.first().map_or(0, |(v, _)| *v) as *mut u8;
+    let iniciou = c175_concluir_inicializacao_popup(controller);
+    write_bool_ret(out, iniciou);
 }
 
 /// Teste da cobertura 1.21.1 (`bwms-c121-teste.reds`): `BwmsC121Medir(widget, controller) -> Int32` lê, depois do `AttachController` vanilla da 2.5
@@ -1772,34 +1796,51 @@ pub(crate) unsafe fn register_ink_world_widget_natives(reg: &Registry, proto: *m
     crate::log_dev!("[reg] register_all: cw-100 100-4 WorldWidgetCount={ok1} Controller={ok2} Stat={ok3} Has={ok4}");
 }
 
-// Parte 100-2 (2026-09-12): foco de input do inkSystem. O `RequestSetFocus` vanilla (handler `0x1041a7624`) chama
-// `0x10426e550(inkSystem, &request)`, que grava o WeakHandle do widget em `InkSystem+0x2E8` (bloco de refcount em `+0x2F0`) no mesmo call.
-#[cfg(feature = "devtools")]
+// `RequestSetFocus` grava o WeakHandle da entrada somente se o widget aceitar foco.
+// O offset é o mesmo que o motor usa na entrega de teclas.
 pub(crate) const INKSYSTEM_FOCO_OFF: usize = 0x2E8;
 
+unsafe fn foco_ink(ink: Option<u64>, widget: u64) -> i32 {
+    let Some(endereco) = ink.and_then(|ink| (ink as usize).checked_add(INKSYSTEM_FOCO_OFF)) else { return -2 };
+    let mut handle = [0; 16];
+    if !crate::memoria::read_chunk(endereco, &mut handle) {
+        return -2;
+    }
+    let [foco, bloco] = [0, 8].map(|i| u64::from_le_bytes(handle[i..i + 8].try_into().unwrap_or_default()));
+    if foco == 0 || bloco == 0 {
+        return -1;
+    }
+    let mut fortes = [0; 4];
+    if !crate::memoria::read_chunk(bloco as usize, &mut fortes) {
+        return -2;
+    }
+    if u32::from_le_bytes(fortes) == 0 {
+        return -1;
+    }
+    i32::from(foco == widget)
+}
+
 /// `BwmsInkSystemFocusIs(widget) -> Int32`: 1 se o widget com foco é `widget`, 0 se é outro, -1 sem foco (vazio ou já destruído), -2 sem inkSystem.
-#[cfg(feature = "devtools")]
 pub(crate) unsafe extern "C" fn tramp_inksystem_focus_is(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let w = args.first().map(|(v, _)| *v).unwrap_or(0);
-    let (r, foco) = match crate::registry().and_then(|reg| crate::jogo::interface::ink_system(reg)) {
-        Some(ink) if crate::memoria::is_readable(ink as *const c_void, INKSYSTEM_FOCO_OFF + 0x10) => {
-            let foco = rd_u64(ink as *const c_void, INKSYSTEM_FOCO_OFF);
-            let bloco = rd_u64(ink as *const c_void, INKSYSTEM_FOCO_OFF + 8);
-            let vivo = foco != 0 && bloco != 0 && crate::memoria::is_readable(bloco as *const c_void, 4) && rd_u32(bloco as *const c_void, 0) > 0;
-            (if !vivo { -1 } else if foco == w { 1 } else { 0 }, foco)
-        }
-        _ => (-2, 0),
-    };
-    // A gravação do foco (`0x10426e550`) só acontece se `0x1043a28a4(widget)` = `ldrb w0, [widget, #0x1f9]` for verdadeiro (boot 57: widget novo
-    // recusado). Os dois bytes do widget vão no log pra ver qual deles o `SetInteractive(true)` liga.
-    let bytes = if w >= 0x1_0000_0000 && crate::memoria::is_readable(w as *const c_void, 0x1fa) {
-        format!("+0x1f8={} +0x1f9={}", ((w + 0x1f8) as *const u8).read(), ((w + 0x1f9) as *const u8).read())
-    } else {
-        "bytes ilegíveis".to_string()
-    };
-    crate::veredito_dev!("[cw100] FocusIs widget={w:#x} ({bytes}) foco={foco:#x} -> {r}");
+    let r = foco_ink(crate::registry().and_then(|reg| crate::jogo::interface::ink_system(reg)), w);
     write_uint_ret(out, r as u32 as u64, 4);
+}
+
+#[test]
+fn foco_ink_exige_um_widget_vivo_e_correspondente() {
+    let refcount = std::sync::atomic::AtomicU32::new(1);
+    let mut ink = [0u64; INKSYSTEM_FOCO_OFF / 8 + 2];
+    let consulta = |ink: &[u64], widget| unsafe { foco_ink(Some(std::hint::black_box(ink).as_ptr() as u64), widget) };
+    assert_eq!(consulta(&ink, 11), -1);
+    ink[INKSYSTEM_FOCO_OFF / 8] = 11;
+    ink[INKSYSTEM_FOCO_OFF / 8 + 1] = refcount.as_ptr() as u64;
+    assert_eq!(consulta(&ink, 11), 1);
+    assert_eq!(consulta(&ink, 22), 0);
+    refcount.store(0, Ordering::Relaxed);
+    assert_eq!(consulta(&ink, 11), -1);
+    assert_eq!(unsafe { foco_ink(None, 11) }, -2);
 }
 
 /// Registra o `#96` em `inkUserData` — classe VANILLA, sem forjar nada.
@@ -2004,12 +2045,12 @@ pub(crate) unsafe extern "C" fn tramp_iwt_library(_c: *mut c_void, frame: *mut c
 
 /// `inkWidgetSpawnEvent extends CallbackSystemEvent`. Os campos do evento ficam
 /// nesta tabela, indexada pelo ponteiro do objeto, e não em offset dele: a classe é forjada pelo BWMS. Quem dispara é `spawn_de_widget::disparar_spawn`,
-/// em todo spawn síncrono (`SpawnFromLocal`/`SpawnFromExternal`) com ouvinte de `InkWidget/Spawn`, no build público; a linha sai da tabela logo depois
+/// nos spawns síncronos e assíncronos com ouvinte de `InkWidget/Spawn`, no build público; a linha sai da tabela logo depois
 /// do despacho, e um evento que o script guardou responde vazio dali em diante. A fixture de dev (`BwmsMakeTestInkWidgetSpawnEvent`) usa a mesma tabela.
 ///
 /// `(evento, libraryPath, itemName, itemInstance)`, os 3 campos da referência. `GetLibraryPath` devolve o hash (`Uint64`), a forma do
 /// `ResourceEvent.GetPath`. `itemInstance` é o `inkWidgetLibraryItemInstance*` que o spawn devolveu, vivo durante o despacho porque a saída do hook
-/// segura o `Handle` até voltar ao chamador. Essa classe deriva só de `ISerializable`: no `+0x30` tem `rootResolution`, no `+0x38` o `rootWidget` e no
+/// ou a fila de eventos segura um `Handle`. Essa classe deriva só de `ISerializable`: no `+0x30` tem `rootResolution`, no `+0x38` o `rootWidget` e no
 /// `+0x48` o `gameController`, não o `nativeType`/`valueHolder` do `IScriptable`. Declarar a classe no `.reds` derruba o bind (`#48`/`#49`), por isso o
 /// `GetItemInstance` é `ref<IScriptable>`; e o `as`, o `IsA` e os métodos chamados num `ref` leem o tipo no `+0x30` (`IScriptable::GetType` inlinado no
 /// handler do cast `0x101202b54`), então a instância nunca sobe crua: vai dentro de um `BwmsSerializable`.
@@ -2185,10 +2226,16 @@ type C175RegisterListenerFn = unsafe extern "C" fn(u64, *const u64);
 type C175GravarNoControllerFn = unsafe extern "C" fn(*mut u8, *const u64);
 type C175OnInitializeFn = unsafe extern "C" fn(*mut u8);
 
+fn c175_rotinas(vms: [u64; 3], resolver: impl Fn(u64) -> *mut c_void) -> Option<[*mut c_void; 3]> {
+    let rotinas = vms.map(resolver);
+    rotinas.iter().all(|p| !p.is_null()).then_some(rotinas)
+}
+
 /// `RegisterListener(camada, &controller)`, soltura da camada travada e o `OnInitialize` do controller pela vtable (`+0x110`): o que o motor faz com
 /// cada controller da árvore.
-unsafe fn c175_registrar_e_inicializar(mut camada: [u64; 2], handle_do_controller: *const u64, controller: *mut u8) {
-    let registrar: C175RegisterListenerFn = std::mem::transmute(crate::rebase(C175_REGISTER_LISTENER_VM));
+unsafe fn c175_registrar_e_inicializar(
+    mut camada: [u64; 2], handle_do_controller: *const u64, controller: *mut u8, registrar: C175RegisterListenerFn,
+) {
     registrar(camada[0], handle_do_controller);
     crate::jogo::objetos::soltar_handle(&mut camada);
     let on_initialize: C175OnInitializeFn = std::mem::transmute(c175_slot(controller, C175_VT_ON_INITIALIZE));
@@ -2197,13 +2244,22 @@ unsafe fn c175_registrar_e_inicializar(mut camada: [u64; 2], handle_do_controlle
 
 /// Liga a árvore do `widget` à camada da tela.
 pub(crate) unsafe fn c175_anexar_arvore(widget: *mut u8) -> bool {
+    c175_anexar_arvore_com(widget, crate::rebase)
+}
+
+unsafe fn c175_anexar_arvore_com(widget: *mut u8, resolver: impl Fn(u64) -> *mut c_void) -> bool {
     match c175_campo(widget, C175_WIDGET_PROXY) {
         u64::MAX => return false,
         0 => {}
         _ => return true,
     }
+    let Some([get_layer, set_layer, attach_tree]) =
+        c175_rotinas([C175_GET_LAYER_VM, C175_SET_LAYER_VM, C175_ATTACH_TREE_VM], resolver)
+    else {
+        return false;
+    };
     let mut proxy = [0u64; 2];
-    let get_layer: C175GetLayerFn = std::mem::transmute(crate::rebase(C175_GET_LAYER_VM));
+    let get_layer: C175GetLayerFn = std::mem::transmute(get_layer);
     crate::jogo::chamada::sret_chamar(get_layer as *mut c_void, [widget as u64, 0, 0, 0], proxy.as_mut_ptr() as *mut c_void);
     let Some(mut camada) = c175_travar(proxy[0] as *const u8, C175_PROXY_CAMADA) else {
         crate::jogo::objetos::soltar_handle(&mut proxy);
@@ -2212,8 +2268,8 @@ pub(crate) unsafe fn c175_anexar_arvore(widget: *mut u8) -> bool {
     let mut h = handle_forte_de(widget);
     let tinha_forte = h[0] != 0 && h[1] != 0;
     if tinha_forte {
-        let set_layer: C175SetLayerFn = std::mem::transmute(crate::rebase(C175_SET_LAYER_VM));
-        let attach_tree: C175AttachTreeFn = std::mem::transmute(crate::rebase(C175_ATTACH_TREE_VM));
+        let set_layer: C175SetLayerFn = std::mem::transmute(set_layer);
+        let attach_tree: C175AttachTreeFn = std::mem::transmute(attach_tree);
         set_layer(widget, proxy.as_ptr());
         attach_tree(camada[0], h.as_ptr(), proxy.as_ptr());
     }
@@ -2224,25 +2280,29 @@ pub(crate) unsafe fn c175_anexar_arvore(widget: *mut u8) -> bool {
 }
 
 /// Guarda `referencia` (forte, já contada) no fim dos secundários do widget; sem vaga, solta.
-unsafe fn c175_guardar_secundario(widget: *mut u8, mut referencia: [u64; 2]) {
+unsafe fn c175_guardar_secundario(widget: *mut u8, mut referencia: [u64; 2]) -> bool {
     let lista = widget.add(C175_WIDGET_SECUNDARIOS);
     if !crate::memoria::is_readable(lista as *const c_void, 0x10) {
         crate::jogo::objetos::soltar_handle(&mut referencia);
-        return;
+        return false;
     }
     let (_, n, cap) = crate::jogo::listas::dynarray_no_campo(lista, 0);
     if n >= cap {
         // Boot 184: a lista nasce vazia sem alocador no fim, e só o reserve do motor grava o que a soltura dele espera ali.
-        let mover = if n == 0 { std::ptr::null() } else { crate::rebase(MOVER_HANDLES_VM) as *const c_void };
+        let Some(mover) = crate::jogo::listas::mover_handles(n) else {
+            crate::jogo::objetos::soltar_handle(&mut referencia);
+            return false;
+        };
         crate::jogo::listas::reservar(lista as *mut c_void, n as u32 + 1, 16, 8, mover);
     }
     let (entradas, n, cap) = crate::jogo::listas::dynarray_no_campo(lista, 0);
     if entradas.is_null() || n >= cap {
         crate::jogo::objetos::soltar_handle(&mut referencia);
-        return;
+        return false;
     }
     (entradas.add(n * 16) as *mut [u64; 2]).write_unaligned(referencia);
     (lista.add(0x0c) as *mut u32).write_unaligned(n as u32 + 1);
+    true
 }
 
 /// `inkWidget.AttachController` de mod: o controller vira o do widget (ou secundário) e é ligado à camada.
@@ -2254,6 +2314,16 @@ pub(crate) unsafe fn c175_ligar_controller(widget: *mut u8, controller: *mut u8,
     if proxy_do_controller == u64::MAX {
         return false;
     }
+    let rotinas = if proxy_do_controller == 0 {
+        let Some(rotinas) = c175_rotinas(
+            [C175_CONTROLLER_WIDGET_VM, C175_CONTROLLER_PROXY_VM, C175_REGISTER_LISTENER_VM], crate::rebase,
+        ) else {
+            return false;
+        };
+        Some(rotinas)
+    } else {
+        None
+    };
     let mut hc = handle_forte_de(controller);
     if hc[0] == 0 || hc[1] == 0 {
         crate::jogo::objetos::soltar_handle(&mut hc);
@@ -2262,26 +2332,29 @@ pub(crate) unsafe fn c175_ligar_controller(widget: *mut u8, controller: *mut u8,
     // A referência do widget é dele: +1 no forte, solta pelo motor junto com o widget.
     (*(hc[1] as *const std::sync::atomic::AtomicU32)).fetch_add(1, Ordering::SeqCst);
     if secundario {
-        c175_guardar_secundario(widget, hc);
+        if !c175_guardar_secundario(widget, hc) {
+            crate::jogo::objetos::soltar_handle(&mut hc);
+            return false;
+        }
     } else {
         let campo = widget.add(C175_WIDGET_CONTROLLER) as *mut [u64; 2];
         let mut antigo = campo.read_unaligned();
         campo.write_unaligned(hc);
         crate::jogo::objetos::soltar_handle(&mut antigo);
     }
-    let ligado = c175_ligar_a_camada(widget, controller, &hc, proxy_do_controller);
+    let ligado = rotinas.is_none_or(|rotinas| c175_ligar_a_camada(widget, controller, &hc, rotinas));
     crate::jogo::objetos::soltar_handle(&mut hc);
     ligado
 }
 
 /// Widget e proxy gravados no controller, registro na camada e `OnInitialize`; `true` também com o controller já ligado antes.
-unsafe fn c175_ligar_a_camada(widget: *mut u8, controller: *mut u8, hc: &[u64; 2], proxy_do_controller: u64) -> bool {
-    if proxy_do_controller != 0 {
-        return true;
-    }
+unsafe fn c175_ligar_a_camada(
+    widget: *mut u8, controller: *mut u8, hc: &[u64; 2],
+    [gravar_widget, gravar_proxy, registrar]: [*mut c_void; 3],
+) -> bool {
     let mut hw = handle_forte_de(widget);
     if hw[0] != 0 {
-        let gravar_widget: C175GravarNoControllerFn = std::mem::transmute(crate::rebase(C175_CONTROLLER_WIDGET_VM));
+        let gravar_widget: C175GravarNoControllerFn = std::mem::transmute(gravar_widget);
         gravar_widget(controller, hw.as_ptr());
     }
     crate::jogo::objetos::soltar_handle(&mut hw);
@@ -2289,12 +2362,12 @@ unsafe fn c175_ligar_a_camada(widget: *mut u8, controller: *mut u8, hc: &[u64; 2
     if proxy == 0 || proxy == u64::MAX {
         return false;
     }
-    let gravar_proxy: C175GravarNoControllerFn = std::mem::transmute(crate::rebase(C175_CONTROLLER_PROXY_VM));
+    let gravar_proxy: C175GravarNoControllerFn = std::mem::transmute(gravar_proxy);
     gravar_proxy(controller, widget.add(C175_WIDGET_PROXY) as *const u64);
     let Some(camada) = c175_travar(proxy as *const u8, C175_PROXY_CAMADA) else {
         return false;
     };
-    c175_registrar_e_inicializar(camada, hc.as_ptr(), controller);
+    c175_registrar_e_inicializar(camada, hc.as_ptr(), controller, std::mem::transmute(registrar));
     true
 }
 
@@ -2325,10 +2398,14 @@ pub(crate) unsafe extern "C" fn anexar_controller_hook(widget: *const u64, contr
     if proxy == 0 || proxy == u64::MAX {
         return r;
     }
+    let registrar = crate::rebase(C175_REGISTER_LISTENER_VM);
+    if registrar.is_null() {
+        return r;
+    }
     let Some(camada) = c175_travar(proxy as *const u8, C175_PROXY_CAMADA) else {
         return r;
     };
-    c175_registrar_e_inicializar(camada, controller, obj);
+    c175_registrar_e_inicializar(camada, controller, obj, std::mem::transmute(registrar));
     #[cfg(feature = "devtools")]
     CONTROLLERS_COMPLETADOS.fetch_add(1, Ordering::Relaxed);
     1
@@ -2419,14 +2496,73 @@ pub(crate) unsafe fn c175_classe_legada(cls: *mut c_void) -> bool {
     legada
 }
 
+const POPUP_MONTANDO: u32 = 1;
+const POPUP_INICIALIZACAO_PENDENTE: u32 = 2;
+
+pub(crate) fn inicializacao_do_popup_no_ar() -> bool {
+    C175_ATIVO.load(Ordering::Relaxed) && ORIG_C175_ON_INITIALIZE.load(Ordering::Acquire) != 0
+}
+
+unsafe fn c175_adiar_popup(fase: *mut u32) -> bool {
+    match fase.read_unaligned() {
+        POPUP_MONTANDO => fase.write_unaligned(POPUP_INICIALIZACAO_PENDENTE),
+        POPUP_INICIALIZACAO_PENDENTE => {}
+        _ => return false,
+    }
+    true
+}
+
+unsafe fn c175_consumir_popup(fase: *mut u32) -> bool {
+    let anterior = fase.read_unaligned();
+    if matches!(anterior, POPUP_MONTANDO | POPUP_INICIALIZACAO_PENDENTE) {
+        // Limpa antes de entregar. OnInitialize pode abrir outro popup.
+        fase.write_unaligned(0);
+    }
+    anterior == POPUP_INICIALIZACAO_PENDENTE
+}
+
+unsafe fn c175_concluir_inicializacao_popup(controller: *mut u8) -> bool {
+    if controller.is_null() || ORIG_C175_ON_INITIALIZE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(fase) = c175_fase_do_popup(controller, rtti::class_of(controller.cast())) else {
+        return false;
+    };
+    let pendente = c175_consumir_popup(fase);
+    if pendente {
+        c175_on_initialize(controller);
+    }
+    pendente
+}
+
 /// Gancho do `OnInitialize` do `inkWidgetLogicController` (slot `+0x110`).
 pub(crate) unsafe extern "C" fn c175_on_initialize(controller: *mut u8) {
-    if !controller.is_null() && c175_controller_legado(controller) {
-        C175_LEGADOS_PULADOS.fetch_add(1, Ordering::Relaxed);
-        return;
+    if !controller.is_null() {
+        let classe = rtti::class_of(controller.cast());
+        if c175_fase_do_popup(controller, classe).is_some_and(|fase| c175_adiar_popup(fase)) {
+            return;
+        }
+        if c175_classe_legada(classe) {
+            C175_LEGADOS_PULADOS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     let original: unsafe extern "C" fn(*mut u8) = std::mem::transmute(original_publicado(&ORIG_C175_ON_INITIALIZE));
     original(controller);
+}
+
+// Open pode pendurar a raiz ainda em OnCreate para que SpawnFromExternal funcione.
+// A inicialização do popup fica adiada até OnCreate terminar e roda uma única vez.
+unsafe fn c175_fase_do_popup(controller: *mut u8, classe: *mut c_void) -> Option<*mut u32> {
+    if !crate::register::classe_deriva_de_nome(classe, cname("Codeware.UI.InMenuPopup")) {
+        return None;
+    }
+    let (off, ty, holder) = rtti::resolve_prop_in_class(classe, "m_bwmsInicializacaoPopup")?;
+    if ty.is_null() || rtti::type_name_getname(ty) != cname("Uint32") {
+        return None;
+    }
+    let fase = rtti::field_ptr(controller.cast(), off, holder).cast::<u32>();
+    (!fase.is_null()).then_some(fase)
 }
 
 #[cfg(test)]
@@ -2434,6 +2570,39 @@ mod c175_classes_legadas_tests {
     use super::{c175_classe_legada, c175_esquecer_classes_legadas, C175_CLASSES_LEGADAS};
     use crate::cname::cname;
     use std::ffi::c_void;
+
+    #[test]
+    fn popup_entrega_uma_vez_depois_de_criar_os_campos() {
+        use super::{c175_adiar_popup, c175_consumir_popup, POPUP_MONTANDO, POPUP_INICIALIZACAO_PENDENTE};
+        let mut fase = POPUP_MONTANDO;
+        unsafe {
+            assert!(c175_adiar_popup(&mut fase));
+            assert_eq!(fase, POPUP_INICIALIZACAO_PENDENTE);
+            assert!(c175_adiar_popup(&mut fase));
+            assert!(c175_consumir_popup(&mut fase));
+            assert_eq!(fase, 0);
+            assert!(!c175_consumir_popup(&mut fase));
+            assert!(!c175_adiar_popup(&mut fase));
+            fase = POPUP_MONTANDO;
+            assert!(!c175_consumir_popup(&mut fase), "sem pedido do motor não há callback para repetir");
+            assert_eq!(fase, 0);
+            assert!(!super::c175_concluir_inicializacao_popup(std::ptr::null_mut()));
+        }
+    }
+
+    #[test]
+    fn arvore_sem_rotina_nativa_fica_intacta() {
+        use super::{c175_anexar_arvore_com, C175_ATTACH_TREE_VM, C175_GET_LAYER_VM, C175_SET_LAYER_VM, C175_WIDGET_PROXY};
+
+        let mut widget = [0u64; C175_WIDGET_PROXY / 8 + 2];
+        for ausente in [C175_GET_LAYER_VM, C175_SET_LAYER_VM, C175_ATTACH_TREE_VM] {
+            let resolver = |vm| {
+                if vm == ausente { std::ptr::null_mut() } else { std::ptr::dangling_mut::<c_void>() }
+            };
+            assert!(!unsafe { c175_anexar_arvore_com(widget.as_mut_ptr().cast(), resolver) });
+        }
+        assert_eq!(widget, [0; C175_WIDGET_PROXY / 8 + 2]);
+    }
 
     /// Classe falsa com o layout que `props_array` lê: props em `+0x28` (capacidade `+0x30`, tamanho `+0x34`), pai em `+0x10`;
     /// cada prop com o CName em `+0x08` e o offset do valor em `+0x20`.

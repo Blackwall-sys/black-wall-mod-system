@@ -331,7 +331,7 @@ pub fn localizacao_sem_efeito(xl: &XlFile) -> Vec<String> {
 /// Seções do `.xl` (chaves de `XlFile::secoes`) que o parser lê e que nenhum emissor deste módulo grava: o runtime não as vê. O classify
 /// separa a nota delas da nota das seções que o runtime aplica; seção que ganhar emissor sai daqui
 /// (`tests::secoes_sem_tabela_nao_geram_linha`).
-pub const SECOES_SEM_TABELA: [&str; 4] = ["localization.extend", "player.bodyTypes", "animations", "overrides.tags"];
+pub const SECOES_SEM_TABELA: [&str; 3] = ["localization.extend", "animations", "overrides.tags"];
 
 /// As entradas de um `.xl` que o runtime não aplica, uma linha cada: as que o parse leu e o BWMS ainda não aplica
 /// (`XlFile::sem_efeito_no_bwms`) e os grupos de `localization` (`localizacao_sem_efeito`). São os avisos de limite que o classify também
@@ -362,6 +362,14 @@ pub fn emit_customization_table(xl: &XlFile, _mod_id: &str) -> String {
             for caminho in lista.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
                 tabelas::Customizacao { feminino, caminho }.gravar(&mut out);
             }
+        }
+        for olho in &c.olhos {
+            tabelas::OlhoExtra { feminino: olho.feminino, caminho: &olho.caminho, aparencia: &olho.aparencia, icone: &olho.icone }.gravar(&mut out);
+        }
+    }
+    if let Some(puppet) = &xl.puppet_state {
+        for nome in puppet.body_types.iter().map(|nome| nome.trim()).filter(|nome| tabelas::TipoDeCorpo::valido(nome)) {
+            tabelas::TipoDeCorpo { nome }.gravar(&mut out);
         }
     }
     out
@@ -459,10 +467,11 @@ pub fn emit_resscopes(scopes: &HashMap<u64, Vec<String>>) -> String {
 ///
 /// Por patch: alvos = includes expandidos menos excludes expandidos e o próprio patch (pelo hash). Cada `streaming.blocks` vira o patch do streaming
 /// world principal com a prop `blocks`. Entre todos os pares: sai o par cujo alvo é patch de outro par (o runtime aplicaria patch sobre patch), o par
-/// repetido fica só a 1ª vez, e as props de um patch são as do último par produzido para ele.
+/// repetido fica só a 1ª vez, com as props da última declaração desse mesmo par. A tabela sai por `order` crescente,
+/// com a ordem de instalação preservada entre pares de mesmo valor.
 pub fn emit_resource_patch_table(xls: &[(String, XlFile)], scopes: &HashMap<u64, Vec<String>>) -> String {
     let mut pares: Vec<ParDePatch> = Vec::new();
-    let mut props_do_patch: HashMap<u64, u32> = HashMap::new();
+    let mut props_por_par: HashMap<(u64, u64), u32> = HashMap::new();
     for (mod_id, xl) in xls {
         for p in &xl.patches {
             let bruto = p.patch.trim();
@@ -479,25 +488,26 @@ pub fn emit_resource_patch_table(xls: &[(String, XlFile)], scopes: &HashMap<u64,
                     continue;
                 }
                 let alvo = tabelas::campo(&alvo);
-                props_do_patch.insert(h_patch, props);
-                pares.push(ParDePatch { mod_id, h_patch, h_alvo: resource_path_hash(&alvo), patch: patch.clone(), alvo });
+                let h_alvo = resource_path_hash(&alvo);
+                props_por_par.insert((h_patch, h_alvo), props);
+                pares.push(ParDePatch { mod_id, h_patch, h_alvo, patch: patch.clone(), alvo, order: p.order });
             }
         }
         for bloco in xl.streaming.iter().flat_map(|st| &st.blocks).map(|b| b.trim()).filter(|b| !b.is_empty()) {
             let patch = tabelas::campo(bloco);
             let h_patch = resource_path_hash(&patch);
-            props_do_patch.insert(h_patch, crate::A17_PROP_BLOCKS);
-            pares.push(ParDePatch { mod_id, h_patch, h_alvo: resource_path_hash(MUNDO_PRINCIPAL), patch, alvo: MUNDO_PRINCIPAL.to_string() });
+            let h_alvo = resource_path_hash(MUNDO_PRINCIPAL);
+            props_por_par.insert((h_patch, h_alvo), crate::A17_PROP_BLOCKS);
+            pares.push(ParDePatch { mod_id, h_patch, h_alvo, patch, alvo: MUNDO_PRINCIPAL.to_string(), order: 0 });
         }
     }
     let patches: HashSet<u64> = pares.iter().map(|p| p.h_patch).collect();
     let mut gravados: HashSet<(u64, u64)> = HashSet::new();
+    pares.retain(|par| !patches.contains(&par.h_alvo) && gravados.insert((par.h_patch, par.h_alvo)));
+    pares.sort_by_key(|par| par.order);
     let mut out = tabelas::RESOURCE_PATCH.cabecalho();
     for par in &pares {
-        if patches.contains(&par.h_alvo) || !gravados.insert((par.h_patch, par.h_alvo)) {
-            continue;
-        }
-        let props = props_do_patch.get(&par.h_patch).copied().unwrap_or(u32::MAX);
+        let props = props_por_par[&(par.h_patch, par.h_alvo)];
         tabelas::ResourcePatch { mod_id: par.mod_id, patch: &par.patch, alvo: &par.alvo, props }.gravar(&mut out);
     }
     out
@@ -510,6 +520,7 @@ struct ParDePatch<'a> {
     h_alvo: u64,
     patch: String,
     alvo: String,
+    order: i32,
 }
 
 /// O streaming world principal do jogo (fato do jogo: o `.streamingworld` de Night City).
@@ -700,9 +711,9 @@ mod streaming_tests {
     #[test]
     fn alvo_que_e_patch_de_outro_xl_sai_e_par_repetido_fica_uma_vez_com_as_props_do_ultimo() {
         // ModA mira `modb\p.ent`, que é patch do ModB: sai. O par (mod\p.ent, base\x.ent) vem dos dois `.xl`: fica o 1º, com o mod dele e as props
-        // da última linha de `mod\p.ent`, a do ModB.
+        // da última linha do mesmo par, a do ModB. Outro alvo do ModA mantém components.
         let a = parse_xl(
-            "resource:\n  patch:\n    mod\\p.ent:\n      props: [ components ]\n      targets: [ base\\x.ent, modb\\p.ent ]\n",
+            "resource:\n  patch:\n    mod\\p.ent:\n      props: [ components ]\n      targets: [ base\\x.ent, base\\w.ent, modb\\p.ent ]\n",
         )
         .expect("parse");
         let b = parse_xl(
@@ -712,12 +723,12 @@ mod streaming_tests {
         let (scopes, _) = super::resource_scope_listas(&[&a, &b]);
         let t = super::emit_resource_patch_table(&[("ModA/a".to_string(), a), ("ModB/b".to_string(), b)], &scopes);
         let linhas: Vec<&str> = t.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(linhas, vec!["ModA/a | mod\\p.ent | base\\x.ent | 0x4", "ModB/b | modb\\p.ent | base\\z.ent | -", "ModB/b | MOD/P.ENT | base\\y.ent | 0x4"]);
+        assert_eq!(linhas, vec!["ModA/a | mod\\p.ent | base\\x.ent | 0x4", "ModA/a | mod\\p.ent | base\\w.ent | 0x1", "ModB/b | modb\\p.ent | base\\z.ent | -", "ModB/b | MOD/P.ENT | base\\y.ent | 0x4"]);
     }
 
     #[test]
-    fn props_do_patch_vem_da_ultima_linha_mesmo_de_linha_que_saiu() {
-        // A última linha de `mod\p.ent` mira `mod\q.ent`, que é patch: sai da tabela, mas as props dela (todas) valem para o patch.
+    fn props_de_um_alvo_rejeitado_nao_mudam_o_patch_de_outro_alvo() {
+        // A linha que mira outro patch sai da tabela sem alterar as props da linha válida.
         let xl = parse_xl(
             "resource:\n  patch:\n    mod\\p.ent:\n      props: [ components ]\n      targets: [ base\\a.ent ]\n    mod\\q.ent: base\\b.ent\n",
         )
@@ -725,7 +736,7 @@ mod streaming_tests {
         let outro = parse_xl("resource:\n  patch:\n    mod\\p.ent: mod\\q.ent\n").expect("parse");
         let t = super::emit_resource_patch_table(&[("m".to_string(), xl), ("n".to_string(), outro)], &Default::default());
         let linhas: Vec<&str> = t.lines().filter(|l| !l.starts_with('#')).collect();
-        assert_eq!(linhas, vec!["m | mod\\p.ent | base\\a.ent | -", "m | mod\\q.ent | base\\b.ent | -"]);
+        assert_eq!(linhas, vec!["m | mod\\p.ent | base\\a.ent | 0x1", "m | mod\\q.ent | base\\b.ent | -"]);
     }
 
     #[test]
@@ -738,6 +749,22 @@ mod streaming_tests {
                 "m | mod\\bwms\\b.streamingblock | base\\worlds\\03_night_city\\_compiled\\default\\03_night_city.streamingworld | 0x800".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn resource_patch_aplica_order_crescente_e_mantem_a_ordem_dos_empates() {
+        let a = parse_xl(
+            "resource:\n  patch:\n    mod/ultimo.app:\n      order: 20\n      targets: [ v.app ]\n    mod/primeiro.app:\n      order: -10\n      targets: [ v.app ]\n    mod/meio-a.app: v.app\n",
+        ).expect("primeiro XL");
+        let b = parse_xl(
+            "resource:\n  patch:\n    mod/meio-b.app:\n      order: fora\n      targets: [ v.app ]\n    MOD/ULTIMO.APP:\n      order: -20\n      targets: [ v.app ]\n",
+        ).expect("segundo XL");
+        assert!(b.issues.iter().any(|i| i.contains("mod/meio-b.app.order")));
+        let texto = super::emit_resource_patch_table(&[("A".into(), a), ("B".into(), b)], &Default::default());
+        let patches: Vec<_> = crate::tabelas::ler(&texto, crate::tabelas::ResourcePatch::ler)
+            .map(|linha| linha.expect("linha de patch").patch)
+            .collect();
+        assert_eq!(patches, ["mod/primeiro.app", "mod/meio-a.app", "mod/meio-b.app", "mod/ultimo.app"]);
     }
 
     #[test]
@@ -796,6 +823,7 @@ mod streaming_tests {
             props: vec![],
             includes: ["base\\a.ent", "MOD/P.ENT", "base\\b.ent", "base\\c.ent", "BASE\\A.ENT"].iter().map(|s| s.to_string()).collect(),
             excludes: vec!["base/B.ent".to_string()],
+            order: 0,
         };
         let xl = crate::instalacao::xl::XlFile { patches: vec![patch], ..Default::default() };
         assert_eq!(patch_de_um_xl(&xl, "m"), vec!["m | mod\\p.ent | base\\a.ent | -".to_string(), "m | mod\\p.ent | base\\c.ent | -".to_string()]);
@@ -1281,7 +1309,7 @@ mod tests {
     fn secoes_sem_tabela_nao_geram_linha() {
         let xl = crate::instalacao::xl::parse_xl(
             "overrides:\n  tags:\n    minha_tag:\n      t0_000_pma_base__full: [ 1 ]\nanimations:\n  - entity: player_ma_tpp\n    set: mod\\anims.anims\n\
-             player:\n  bodyTypes: [ Corpo ]\nlocalization:\n  extend: mod\\loc.json\n",
+             localization:\n  extend: mod\\loc.json\n",
         )
         .expect("parse");
         let mut lidas: Vec<&str> = xl.secoes().iter().filter(|s| s.entradas > 0).map(|s| s.chave).collect();
@@ -1305,6 +1333,23 @@ mod tests {
         for t in &emitidas {
             assert!(t.lines().all(|l| l.starts_with('#')), "{t}");
         }
+    }
+
+    #[test]
+    fn tipos_de_corpo_entram_na_tabela_de_customizacao() {
+        let xl = crate::instalacao::xl::parse_xl(
+            "player:\n  bodyTypes: [ CorpoA, CorpoB ]\ncustomizations:\n  female: mod/rosto.inkcharcustomization\n",
+        ).unwrap();
+        let saida = emit_customization_table(&xl, "mod");
+        let linhas: Vec<_> = saida.lines().filter(|linha| !linha.starts_with('#')).collect();
+        assert!(linhas.contains(&"bodyType | CorpoA"), "{saida}");
+        assert!(linhas.contains(&"bodyType | CorpoB"), "{saida}");
+        assert_eq!(linhas.len(), 3);
+        assert_eq!(
+            crate::tabelas::ler(&saida, crate::tabelas::TipoDeCorpo::ler).flatten().map(|tipo| tipo.nome).collect::<Vec<_>>(),
+            ["CorpoA", "CorpoB"],
+        );
+        assert!(secoes_sem_efeito(&xl).is_empty());
     }
 
     /// As quatro classes do que o runtime não aplica: o que o parse leu sem aplicar e o grupo de `localization` nas entradas, a seção sem

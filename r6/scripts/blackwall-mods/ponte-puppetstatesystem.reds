@@ -1,25 +1,20 @@
-// ponte-puppetstatesystem.reds — `PuppetStateSystem`: o `scriptedSystem` dos 4 registros de sufixo que o runtime cria
-// (`registros_de_sufixo_tick`):
-//
-//   itemsFactoryAppearanceSuffix.BodyType  → GetBodyTypeSuffix
-//   itemsFactoryAppearanceSuffix.ArmsState → GetArmsStateSuffix
-//   itemsFactoryAppearanceSuffix.LegsState → GetFeetStateSuffix
-//   itemsFactoryAppearanceSuffix.FeetState → GetFeetStateSuffix
-//
-// O motor chama as funções pelo NOME, com a assinatura do `EquipmentSystem.GetHairSuffix` vanilla: nomes e assinaturas são contrato.
-
 public class PuppetStateSystem extends ScriptableSystem {
-    // O runtime não lê os tipos de corpo dos arquivos de mod: todo corpo é o base.
     public func GetBodyTypeSuffix(itemID: ItemID, owner: wref<GameObject>, suffixRecord: ref<ItemsFactoryAppearanceSuffixBase_Record>) -> String {
-        return "BaseBody";
+        let tipo: CName = ArchiveXL.GetBodyType(owner);
+        return Equals(tipo, n"BaseBody") ? "BaseBody" : NameToString(tipo);
     }
 
     public func GetArmsStateSuffix(itemID: ItemID, owner: wref<GameObject>, suffixRecord: ref<ItemsFactoryAppearanceSuffixBase_Record>) -> String {
         let handler: ref<PuppetStateHandler> = PuppetStateHandler.ForOwner(owner);
-        if !IsDefined(handler) {
+        if IsDefined(handler) {
+            return PuppetStateHandler.ArmsStateName(handler.GetArmsState());
+        };
+        let puppet: ref<GameObject> = owner;
+        if !IsDefined(puppet) {
             return "BaseArms";
         };
-        return PuppetStateHandler.ArmsStateName(handler.GetArmsState());
+        let ts: ref<TransactionSystem> = GameInstance.GetTransactionSystem(puppet.GetGame());
+        return PuppetStateHandler.ArmsStateName(PuppetStateHandler.ResolveArmsInHands(ts, puppet));
     }
 
     public func GetFeetStateSuffix(itemID: ItemID, owner: wref<GameObject>, suffixRecord: ref<ItemsFactoryAppearanceSuffixBase_Record>) -> String {

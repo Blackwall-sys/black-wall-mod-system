@@ -1,15 +1,3 @@
-// bwms-vector-ops.reds — aritmética de `Vector2`/`Vector3`.
-//
-// POR QUE ISTO É UM GAP DE VERDADE (checado, não suposto): o jogo declara 39 sobrecargas de
-// `OperatorAdd` no redscript vanilla — e **todas** são de `Vector4`. `Vector2` e `Vector3` têm
-// ZERO operador: as structs (`redscript-all.reds:54829` e `:107138`) trazem só `Normalize` e, no
-// caso do `Vector3`, `Lerp`. Somar dois `Vector2` em redscript puro não é possível sem isto.
-//
-// Escopo escolhido: o que UI e geometria de mod realmente usam. Nada de matriz/quaternion — se
-// entrar, entra quando houver consumidor, não por completude decorativa.
-
-// --- Vector2 -------------------------------------------------------------------------------
-
 public static func OperatorAdd(a: Vector2, b: Vector2) -> Vector2 {
     let r: Vector2;
     r.X = a.X + b.X;
@@ -33,8 +21,6 @@ public static func OperatorMultiply(a: Vector2, k: Float) -> Vector2 {
 
 public static func OperatorDivide(a: Vector2, k: Float) -> Vector2 {
     let r: Vector2;
-    // Divisão por zero em layout de UI produz NaN que se espalha silencioso pela árvore de
-    // widgets. Devolver o vetor intacto é o comportamento menos destrutivo.
     if AbsF(k) < 0.00001 {
         return a;
     }
@@ -42,8 +28,6 @@ public static func OperatorDivide(a: Vector2, k: Float) -> Vector2 {
     r.Y = a.Y / k;
     return r;
 }
-
-// --- Vector3 -------------------------------------------------------------------------------
 
 public static func OperatorAdd(a: Vector3, b: Vector3) -> Vector3 {
     let r: Vector3;
@@ -79,8 +63,6 @@ public static func OperatorDivide(a: Vector3, k: Float) -> Vector3 {
     r.Z = a.Z / k;
     return r;
 }
-
-// --- Utilidades que faltavam junto ----------------------------------------------------------
 
 public abstract class BwmsVec {
 
@@ -121,4 +103,24 @@ public abstract class BwmsVec {
         r.Y = a.Y + (b.Y - a.Y) * t;
         return r;
     }
+}
+
+public static func BwmsQuaternionFromAxisAngle(axis: Vector4, angle: Float) -> Quaternion {
+    let result: Quaternion;
+    Quaternion.SetAxisAngle(result, axis, angle);
+    return result;
+}
+
+public struct BwmsRaycastResult {
+    public let hit: Bool;
+    public let trace: TraceResult;
+}
+
+public static func BwmsRaycastByCollisionGroup(queries: ref<SpatialQueriesSystem>, start: Vector4,
+    end: Vector4, opt group: CName, opt staticOnly: Bool, opt dynamicOnly: Bool) -> BwmsRaycastResult {
+    let result: BwmsRaycastResult;
+    let trace: TraceResult;
+    result.hit = queries.SyncRaycastByCollisionGroup(start, end, group, trace, staticOnly, dynamicOnly);
+    result.trace = trace;
+    return result;
 }

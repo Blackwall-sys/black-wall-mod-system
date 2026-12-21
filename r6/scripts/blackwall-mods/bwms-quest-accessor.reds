@@ -1,8 +1,3 @@
-// bwms-quest-accessor.reds — `QuestPhaseGraphAccessor` no BWMS: consulta de grafo de fase de quest.
-//
-// Nós por nome de classe (só o grafo ou com as fases aninhadas, nesta ordem: nós do grafo e depois cada `phaseGraph` não nulo), os 14 `Find*`
-// e `GetAllGraphNodePaths`. Entrada por um grafo qualquer; `BwmsQuestPhaseResourceGraph` dá o de uma fase carregada. Os tipos concretos de nó não são
-// declarados em script: todo handle volta como `ref<IScriptable>` e a classe real sai de `GetClassName()`. Só leitura.
 native func BwmsQuestPhaseResourceGraph(resource: ref<IScriptable>) -> ref<IScriptable>
 native func BwmsQuestAccessorCount(graph: ref<IScriptable>, recursive: Int32, typeName: CName) -> Int32
 native func BwmsQuestAccessorAt(graph: ref<IScriptable>, recursive: Int32, typeName: CName, index: Int32) -> ref<IScriptable>
@@ -78,7 +73,6 @@ public class BwmsQuestPhaseGraphAccessor {
     public func FindLootContainerCondition() -> ref<IScriptable> { return this.FindFirst(n"LootContainerCondition"); }
     public func FindCharacterKillCondition() -> ref<IScriptable> { return this.FindFirst(n"CharacterKillCondition"); }
 
-    // Caminho de cada nó de quest do grafo, com `phaseNodePath` na frente (os ids das fases de fora até este grafo).
     public func GetAllGraphNodePaths(phaseNodePath: array<Int32>) -> array<BwmsQuestNodeKey> {
         let keys: array<BwmsQuestNodeKey>;
         let n: Int32 = BwmsQuestAccessorPathCount(this.m_graph);

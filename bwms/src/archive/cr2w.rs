@@ -362,19 +362,27 @@ pub fn read_vlq_i32(data: &[u8], pos: &mut usize) -> Result<i32, String> {
     };
     let b0 = rd(pos)?;
     let negative = b0 & 0x80 != 0;
-    let mut value = (b0 & 0x3f) as i32;
+    let mut value = u32::from(b0 & 0x3f);
     if b0 & 0x40 != 0 {
         let mut shift = 6;
         loop {
             let b = rd(pos)?;
-            value |= ((b & 0x7f) as i32) << shift;
-            shift += 7;
-            if b & 0x80 == 0 || shift > 28 {
+            let parte = u32::from(b & 0x7f);
+            if parte > u32::MAX >> shift {
+                return Err("vlq: valor fora de i32".into());
+            }
+            value |= parte << shift;
+            if b & 0x80 == 0 {
                 break;
+            }
+            shift += 7;
+            if shift > 27 {
+                return Err("vlq: continuação excede i32".into());
             }
         }
     }
-    Ok(if negative { -value } else { value })
+    let value = i64::from(value);
+    i32::try_from(if negative { -value } else { value }).map_err(|_| "vlq: valor fora de i32".into())
 }
 
 /// Lê uma String RED: prefixo VLQ SIGNED = comprimento em
@@ -794,6 +802,28 @@ pub fn write_c2d_array(headers: &[String], rows: &[Vec<String>]) -> (Vec<u8>, Ve
     (hv, dv)
 }
 
+/// Lê a tabela que o motor usa, mesmo quando o CR2W omite o campo `data`.
+pub fn read_c2d_appendix(data: &[u8]) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let count = |pos: &mut usize| -> Result<usize, String> {
+        let n = read_vlq_i32(data, pos)?;
+        let n = usize::try_from(n).map_err(|_| "C2dArray: contagem negativa")?;
+        if n > data.len().saturating_sub(*pos) {
+            return Err("C2dArray: contagem maior que o bloco restante".into());
+        }
+        Ok(n)
+    };
+    let strings = |pos: &mut usize| -> Result<Vec<String>, String> {
+        (0..count(pos)?).map(|_| read_red_string(data, pos)).collect()
+    };
+    let mut pos = 0;
+    let headers = strings(&mut pos)?;
+    let rows: Vec<_> = (0..count(&mut pos)?).map(|_| strings(&mut pos)).collect::<Result<_, _>>()?;
+    if pos != data.len() {
+        return Err("C2dArray: bytes sobrando depois da tabela".into());
+    }
+    Ok((headers, rows))
+}
+
 /// O bloco que o `C2dArray` cozido traz depois do terminador dos campos: a mesma tabela de `headers`+`data`, com contadores VLQ
 /// (`[headers][String]*[linhas]([células][String]*)*`). É dele que o motor tira as linhas: com o `data` em 3 e o bloco em 2, o jogo leu 2
 /// (boot da F4, 2026-09-27, `proofs/20260927-f4-*`).
@@ -844,37 +874,72 @@ pub fn novo_c2d_array(headers: &[String], rows: &[Vec<String>]) -> Result<Vec<u8
         Cr2wField { name: "data".into(), red_type: "array:array:String".into(), value: dv },
     ];
     let chunk = write_chunk_fields(&campos, &write_c2d_appendix(headers, rows), &idx_of, true)?;
+    novo_recurso_sem_buffers(&NAMES_DO_C2D, &[], &[("C2dArray", chunk)])
+}
+
+/// Escreve os exports de um CR2W sem buffers, com imports de recursos.
+pub(super) fn novo_recurso_sem_buffers(
+    nomes: &[&str],
+    imports: &[&str],
+    chunks: &[(&str, Vec<u8>)],
+) -> Result<Vec<u8>, String> {
+    if nomes.first() != Some(&"") || nomes.len() > u16::MAX as usize || chunks.is_empty() {
+        return Err("tabelas de nomes ou exports inválidas".into());
+    }
     let mut dict = Vec::new();
-    let mut names = Vec::with_capacity(NAMES_DO_C2D.len() * 8);
-    for n in NAMES_DO_C2D {
-        names.extend_from_slice(&(dict.len() as u32).to_le_bytes());
-        names.extend_from_slice(&hash_do_name(n).to_le_bytes());
-        dict.extend_from_slice(n.as_bytes());
+    let mut escrever_texto = |texto: &str| {
+        let pos = dict.len() as u32;
+        dict.extend_from_slice(texto.as_bytes());
         dict.push(0);
+        pos
+    };
+    let mut names = Vec::new();
+    for &nome in nomes {
+        names.extend_from_slice(&escrever_texto(nome).to_le_bytes());
+        names.extend_from_slice(&hash_do_name(nome).to_le_bytes());
+    }
+    let mut import_bytes = Vec::new();
+    for &caminho in imports {
+        import_bytes.extend_from_slice(&escrever_texto(caminho).to_le_bytes());
+        import_bytes.extend_from_slice(&0u16.to_le_bytes()); // classe implícita na referência
+        import_bytes.extend_from_slice(&4u16.to_le_bytes()); // referência assíncrona
     }
     let props = [0u8; 16];
     let pos_names = CR2W_INDEX_SIZE + dict.len();
-    let pos_props = pos_names + names.len();
+    let pos_imports = pos_names + names.len();
+    let pos_props = pos_imports + import_bytes.len();
     let pos_exports = pos_props + props.len();
-    let pos_chunk = pos_exports + 24;
-    let fim = u32::try_from(pos_chunk + chunk.len()).map_err(|_| "C2dArray acima de 4 GB")?;
-    let mut export = Vec::with_capacity(24);
-    export.extend_from_slice(&idx_of("C2dArray").ok_or("name C2dArray")?.to_le_bytes());
-    export.extend_from_slice(&0u16.to_le_bytes()); // objectFlags
-    export.extend_from_slice(&0u32.to_le_bytes()); // parentID: o chunk-raiz
-    export.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-    export.extend_from_slice(&(pos_chunk as u32).to_le_bytes());
-    export.extend_from_slice(&[0u8; 8]); // template, crc32
+    let mut pos_chunk = pos_exports + chunks.len() * 24;
+    let mut exports = Vec::new();
+    for (classe, bytes) in chunks {
+        let tipo = nomes.iter().position(|nome| nome == classe).ok_or_else(|| format!("classe {classe} fora da tabela de nomes"))?;
+        let pos = u32::try_from(pos_chunk).map_err(|_| "recurso acima de 4 GB")?;
+        let size = u32::try_from(bytes.len()).map_err(|_| "chunk acima de 4 GB")?;
+        exports.extend_from_slice(&(tipo as u16).to_le_bytes());
+        exports.extend_from_slice(&[0; 6]); // objectFlags e parentID
+        exports.extend_from_slice(&size.to_le_bytes());
+        exports.extend_from_slice(&pos.to_le_bytes());
+        exports.extend_from_slice(&[0; 8]); // template e checksum opcional
+        pos_chunk += bytes.len();
+    }
+    let fim = u32::try_from(pos_chunk).map_err(|_| "recurso acima de 4 GB")?;
+    let tabela = |offset, item_count, bytes| Cr2wTable { offset: offset as u32, item_count: item_count as u32, crc32: crc32(bytes) };
     let mut tables = [Cr2wTable::default(); 10];
-    tables[0] = Cr2wTable { offset: CR2W_INDEX_SIZE as u32, item_count: dict.len() as u32, crc32: crc32(&dict) };
-    tables[1] = Cr2wTable { offset: pos_names as u32, item_count: NAMES_DO_C2D.len() as u32, crc32: crc32(&names) };
-    tables[3] = Cr2wTable { offset: pos_props as u32, item_count: 1, crc32: crc32(&props) };
-    tables[4] = Cr2wTable { offset: pos_exports as u32, item_count: 1, crc32: crc32(&export) };
+    tables[0] = tabela(CR2W_INDEX_SIZE, dict.len(), &dict);
+    tables[1] = tabela(pos_names, nomes.len(), &names);
+    if !imports.is_empty() {
+        tables[2] = tabela(pos_imports, imports.len(), &import_bytes);
+    }
+    tables[3] = tabela(pos_props, 1, &props);
+    tables[4] = tabela(pos_exports, chunks.len(), &exports);
     let mut header = Cr2wHeader { version: 195, flags: 0, timestamp: 0, build_version: 0, objects_end: fim, buffers_end: fim, crc32: 0, num_chunks: 6 };
     header.crc32 = header_crc32(&header, &tables);
     let mut out = write_cr2w_index(&Cr2wIndex { header, tables });
-    for parte in [&dict[..], &names, &props, &export, &chunk] {
+    for parte in [&dict[..], &names, &import_bytes, &props, &exports] {
         out.extend_from_slice(parte);
+    }
+    for (_, chunk) in chunks {
+        out.extend_from_slice(chunk);
     }
     Ok(out)
 }
@@ -1248,6 +1313,13 @@ mod tests {
         jogo.push(0x84);
         jogo.extend_from_slice(b"true");
         assert_eq!(write_c2d_appendix(&cols, &rows), jogo);
+        assert_eq!(read_c2d_appendix(&jogo).unwrap(), (cols, rows));
+        assert!(read_c2d_appendix(&jogo[..jogo.len() - 1]).is_err());
+        assert!(read_c2d_appendix(&[0x81, 0x00]).is_err());
+        assert!(read_c2d_appendix(&[0x00, 0x3f]).is_err());
+        assert!(read_c2d_appendix(&[0x00, 0x00, 0x00]).is_err());
+        assert!(read_c2d_appendix(&[0xc0, 0x80, 0x80, 0x80, 0x10]).is_err());
+        assert!(read_c2d_appendix(&[0x40, 0x80, 0x80, 0x80, 0x20]).is_err());
     }
 
     /// As linhas do `base\gameplay\factories\test\items_test.csv` do jogo (as do bloco de `c2d_appendix_bate_com_o_bloco_do_jogo`).

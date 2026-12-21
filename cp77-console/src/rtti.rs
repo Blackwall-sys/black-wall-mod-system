@@ -39,7 +39,7 @@ const ADDR_POOL_DEFAULT_FREE: u64 = 0x1_0002_292c;
 /// 0x1010b12a0`) pra Handles futuros ao MESMO ponteiro reusarem o mesmo bloco. É a rotina REAL
 /// que o motor chama em TODO `new T()`/factory que devolve `ref<T>` — não uma reimplementação
 /// nossa do refcount.
-const ADDR_HANDLE_CTOR: u64 = 0x1_0102_5c8c;
+pub(crate) const ADDR_HANDLE_CTOR: u64 = 0x1_0102_5c8c;
 /// Tabela de handlers de opcode da VM redscript (__DATA.__common, preenchida em
 /// runtime). `OPCODE_TABLE[*code](ctx, frame, &out, 0)` lê UM valor do frame.
 /// Achado desmontando funcOperatorAdd<int> (lê 2 params via essa tabela).
@@ -100,7 +100,7 @@ pub unsafe fn param_type_cname(p_entries: *const u8, i: usize) -> u64 {
 /// O handler do opcode escreve o valor do param NESTA memória tipada — pra tipos complexos
 /// (String/array/handle) é obrigatório (o handler escreve o objeto inteiro; buf de pilha estoura).
 pub(crate) unsafe fn type_inst_alloc(ty: *mut c_void) -> (*mut c_void, usize) {
-    if ty.is_null() {
+    if ty.is_null() || rebase(ADDR_POOL_DEFAULT_FREE).is_null() {
         return (std::ptr::null_mut(), 0);
     }
     let vt = rd_ptr(ty as *const u8) as *const u8;
@@ -124,9 +124,7 @@ pub(crate) unsafe fn type_inst_alloc(ty: *mut c_void) -> (*mut c_void, usize) {
     } else {
         8
     };
-    let alloc: extern "C" fn(u64, u32) -> *mut c_void =
-        std::mem::transmute(crate::rebase(ADDR_POOL_DEFAULT_ALLOC_ALIGNED));
-    let mem = alloc(size as u64, align as u32);
+    let mem = pool_alloc(size, align);
     if mem.is_null() {
         return (std::ptr::null_mut(), 0);
     }
@@ -138,7 +136,8 @@ pub(crate) unsafe fn type_inst_alloc(ty: *mut c_void) -> (*mut c_void, usize) {
 
 /// Destrói (Destruct@0x48) + libera (PoolDefault::Free) a instância de type_inst_alloc.
 pub(crate) unsafe fn type_inst_free(ty: *mut c_void, inst: *mut c_void, size: usize) {
-    if inst.is_null() {
+    let endereco = rebase(ADDR_POOL_DEFAULT_FREE);
+    if inst.is_null() || endereco.is_null() {
         return;
     }
     if !ty.is_null() {
@@ -151,8 +150,7 @@ pub(crate) unsafe fn type_inst_free(ty: *mut c_void, inst: *mut c_void, size: us
             }
         }
     }
-    let free: extern "C" fn(*mut c_void) =
-        std::mem::transmute(crate::rebase(ADDR_POOL_DEFAULT_FREE));
+    let free: extern "C" fn(*mut c_void) = std::mem::transmute(endereco);
     let block = [inst as u64, size as u64];
     free(block.as_ptr() as *mut c_void);
 }
@@ -210,10 +208,14 @@ pub(crate) unsafe fn type_to_string(ty: *mut c_void, valor: *const c_void) -> Op
     if valor.is_null() || slot_do_tipo(ty, 0x70).is_none() {
         return None;
     }
-    let f: extern "C" fn(*mut c_void, *const c_void, *mut u8) = std::mem::transmute(rebase(TEXTO_DO_VALOR_VM));
+    let endereco = rebase(TEXTO_DO_VALOR_VM);
+    if endereco.is_null() {
+        return None;
+    }
+    let f: extern "C" fn(*mut c_void, *const c_void, *mut u8) = std::mem::transmute(endereco);
     let mut saida = [0u64; 4];
     let cs = saida.as_mut_ptr() as *mut u8;
-    crate::jogo::cstring::nova(cs, "");
+    if !crate::jogo::cstring::nova(cs, "") { return None; }
     f(ty, valor, cs);
     let texto = crate::jogo::cstring::texto(cs);
     crate::jogo::cstring::destroi(cs);
@@ -271,7 +273,11 @@ pub(crate) unsafe fn variante_montar(out: *mut u8, ty: *mut c_void, valor: *cons
     if slot_do_tipo(ty, 0x58).is_none() || valor.is_null() {
         return false;
     }
-    let f: extern "C" fn(*mut u8, *mut c_void, *const c_void) = std::mem::transmute(rebase(VARIANTE_PREENCHE_VM));
+    let endereco = rebase(VARIANTE_PREENCHE_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut u8, *mut c_void, *const c_void) = std::mem::transmute(endereco);
     f(out, ty, valor);
     variante_partes(out).is_some()
 }
@@ -335,6 +341,28 @@ unsafe fn legivel_na_pagina_provada(p: *const u8, len: usize, pagina_provada: &m
     ok
 }
 
+// Handlers sem argumentos podem ignorar o frame. O ParamEnd seguinte pode ser da chamada externa.
+#[inline]
+pub(crate) unsafe fn chamar_nativa(func: *mut c_void, frame: *mut c_void, chamar: impl FnOnce()) {
+    if func.is_null() || frame.is_null() || rd_u32((func as *const u8).add(0x30)) != 0 {
+        return chamar();
+    }
+    let cursor = frame.cast::<*const u8>();
+    let inicio = crate::memoria::is_readable(frame, 8).then(|| cursor.read_unaligned());
+    chamar();
+    if inicio.is_some_and(|antes| cursor.read_unaligned() == antes) {
+        let mut pagina = usize::MAX;
+        consumir_param_end(cursor, &mut pagina);
+    }
+}
+
+unsafe fn consumir_param_end(cursor: *mut *const u8, pagina: &mut usize) {
+    let code = cursor.read_unaligned();
+    if legivel_na_pagina_provada(code, 1, pagina) && *code == 0x26 {
+        cursor.write_unaligned(code.add(1));
+    }
+}
+
 unsafe fn read_params_inner(func: *mut c_void, frame: *mut c_void, consume: bool) -> ArgsLidos {
     read_params_inner_ext(func, frame, consume, None, None)
 }
@@ -382,7 +410,12 @@ unsafe fn read_params_inner_ext3(
         return ArgsLidos::vazio();
     }
     let p_count = rd_u32((func as *const u8).add(0x30)) as usize;
-    if p_count == 0 || p_count > 16 {
+    // Mesmo sem argumentos, a native consome o próprio ParamEnd antes da expressão seguinte.
+    if p_count > 16 || (p_count == 0 && !consume) {
+        return ArgsLidos::vazio();
+    }
+    let table = rebase(OPCODE_TABLE) as *const usize;
+    if p_count != 0 && table.is_null() {
         return ArgsLidos::vazio();
     }
     let p_entries = rd_ptr((func as *const u8).add(0x28)) as *const u8;
@@ -392,7 +425,6 @@ unsafe fn read_params_inner_ext3(
     let save_cnt = *f.add(0x62);
     let save_30 = (f.add(0x30) as *const u64).read_unaligned();
     let save_38 = (f.add(0x38) as *const u64).read_unaligned();
-    let table = rebase(OPCODE_TABLE) as *const usize;
     let mut out = ArgsLidos::vazio();
     let mut pagina_do_bytecode = usize::MAX;
     for i in 0..p_count {
@@ -677,10 +709,7 @@ unsafe fn read_params_inner_ext3(
         // `ldr x8,[frame]; add x8,#1; str x8,[frame]`) — é o `ParamEnd` (opcode 0x26). Sem isso o byte sobra no bytecode: numa chamada solta vira
         // instrução vazia, mas com a native nossa como argumento de outra chamada ele toma o lugar do argumento seguinte (boot 66:
         // `Create(BwmsQuestPhaseResourceGraph(r), recursive)` recebeu `recursive` 0, e na chamada direta o CName chegou como `0x1`, o valor do Int32).
-        let code = (f as *const *const u8).read_unaligned();
-        if legivel_na_pagina_provada(code, 1, &mut pagina_do_bytecode) && *code == 0x26 {
-            (f as *mut *const u8).write_unaligned(code.add(1));
-        }
+        consumir_param_end(f.cast(), &mut pagina_do_bytecode);
     }
     out
 }
@@ -718,6 +747,17 @@ pub unsafe fn read_params_consuming_with_scriptrefs(func: *mut c_void, frame: *m
     (args, scriptrefs)
 }
 
+#[cfg(feature = "devtools")]
+pub(crate) unsafe fn read_params_consuming_with_scriptrefs_visit(
+    func: *mut c_void,
+    frame: *mut c_void,
+    visita: &mut dyn FnMut(usize, *mut c_void, *mut c_void),
+) -> (ArgsLidos, Vec<u64>) {
+    let mut scriptrefs = Vec::new();
+    let args = read_params_inner_ext3(func, frame, true, None, None, Some(&mut scriptrefs), None, None, Some(visita));
+    (args, scriptrefs)
+}
+
 /// Como `read_params_consuming`, mas TAMBÉM captura os 16 bytes crus de qualquer param
 /// `Vector4`/`Quaternion` (POD, 4 floats) — `raw16[i]` = `Some(bytes)` quando o param `i` é um
 /// desses 2 tipos e leu OK; `None` caso contrário. Fecha `StaticEntitySpec.
@@ -748,6 +788,79 @@ pub unsafe fn read_params_consuming_with_cnamearray(func: *mut c_void, frame: *m
 /// handle, array, o conteúdo de um `Variant`) ainda está vivo pra ser copiado pelo `Assign` do tipo.
 pub unsafe fn read_params_consuming_visit(func: *mut c_void, frame: *mut c_void, visita: &mut dyn FnMut(usize, *mut c_void, *mut c_void)) -> ArgsLidos {
     read_params_inner_ext3(func, frame, true, None, None, None, None, None, Some(visita))
+}
+
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct ReferenciaDoArgumento([u64; 2]);
+
+impl ReferenciaDoArgumento {
+    pub(crate) unsafe fn do_objeto(obj: *mut c_void) -> Option<Self> {
+        if obj.is_null() {
+            return None;
+        }
+        let mut h = Self([0; 2]);
+        make_handle(h.0.as_mut_ptr().cast(), obj);
+        (h.0[0] == obj as u64 && h.0[1] != 0).then_some(h)
+    }
+
+    pub(crate) unsafe fn reter(handle: [u64; 2]) -> Option<Self> {
+        let [objeto, bloco] = handle;
+        if !sane(objeto as *mut c_void) || !crate::jogo::objetos::travar_fraco(bloco) {
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    pub(crate) fn objeto(&self) -> *mut c_void {
+        self.0[0] as *mut c_void
+    }
+
+    pub(crate) fn handle(&self) -> [u64; 2] {
+        self.0
+    }
+
+    pub(crate) fn transferir(mut self) -> [u64; 2] {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[test]
+fn transferencia_ao_retorno_conserva_uma_unica_referencia_apos_o_temporario() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let objeto = Box::new(1u64);
+    let bloco = [AtomicU32::new(1), AtomicU32::new(1)];
+    let argumento = [(&*objeto as *const u64) as u64, bloco.as_ptr() as u64];
+    let forte = unsafe { ReferenciaDoArgumento::reter(argumento) }.expect("temporário vivo");
+    let retorno = forte.transferir();
+    assert_eq!(retorno, argumento);
+    assert_eq!(bloco[0].fetch_sub(1, SeqCst), 2, "a VM soltou o argumento");
+    assert_eq!(bloco[0].fetch_sub(1, SeqCst), 1, "o chamador soltou o retorno");
+    assert!(unsafe { ReferenciaDoArgumento::reter(retorno) }.is_none());
+    assert!(unsafe { ReferenciaDoArgumento::reter([0; 2]) }.is_none());
+}
+
+impl Drop for ReferenciaDoArgumento {
+    fn drop(&mut self) {
+        unsafe { crate::jogo::objetos::soltar_handle(&mut self.0) };
+    }
+}
+
+/// Lê os parâmetros e mantém o handle indicado vivo depois que a VM solta
+/// o argumento temporário. Quando solicitado, copia as strings na mesma leitura.
+pub(crate) unsafe fn read_params_consuming_retendo_ref(
+    func: *mut c_void,
+    frame: *mut c_void,
+    indice_ref: usize,
+    textos: Option<&mut Vec<Option<String>>>,
+) -> (ArgsLidos, Option<ReferenciaDoArgumento>) {
+    let mut referencia = None;
+    let mut visitar = |indice: usize, tipo: *mut c_void, instancia: *mut c_void| {
+        if indice == indice_ref && type_kind(tipo) == Some(ertti::HANDLE) && type_size(tipo) == 16 {
+            referencia = ReferenciaDoArgumento::reter(instancia.cast::<[u64; 2]>().read_unaligned());
+        }
+    };
+    let args = read_params_inner_ext3(func, frame, true, textos, None, None, None, None, Some(&mut visitar));
+    (args, referencia)
 }
 
 /// Como `read_params_consuming`, mas captura os 24 bytes brutos de qualquer param `Variant` ANTES do
@@ -882,7 +995,11 @@ pub struct Registry {
 impl Registry {
     /// Chama CRTTISystem::Get e captura GetClass (vtbl+0x10) e GetEnum (vtbl+0x18).
     pub unsafe fn obtain() -> Option<Registry> {
-        let get: extern "C" fn() -> *mut c_void = std::mem::transmute(rebase(ADDR_CRTTI_GET));
+        let endereco = rebase(ADDR_CRTTI_GET);
+        if endereco.is_null() {
+            return None;
+        }
+        let get: extern "C" fn() -> *mut c_void = std::mem::transmute(endereco);
         let reg = get();
         if reg.is_null() {
             return None;
@@ -964,6 +1081,16 @@ impl Registry {
             return nativa;
         }
         self.class_by_script_hash(hash)
+    }
+
+    /// Busca uma função global com o CName original, mesmo que ele não tenha texto no pool.
+    pub(crate) unsafe fn global_por_cname_exato(&self, hash: u64) -> Option<*mut c_void> {
+        let slot = self.vtbl_slot(0x30);
+        if !sane(slot) {
+            return None;
+        }
+        let call: extern "C" fn(*mut c_void, u64) -> *mut c_void = std::mem::transmute(slot);
+        Some(call(self.reg, hash))
     }
 
     /// `IRTTISystem::GetEnumByScriptName(CName) -> CEnum*` (vtbl+0x110, item #83). Ver nota de
@@ -2002,8 +2129,11 @@ pub unsafe fn probe_reflect_derived(reg: &Registry, base: &str) {
 /// casa. NÃO zera (faça você). Reutilizável
 /// pelo registro nativo (construir CGlobalFunction/CClassFunction à mão).
 pub unsafe fn pool_alloc(size: usize, align: usize) -> *mut c_void {
-    let alloc: extern "C" fn(u64, u32) -> *mut c_void =
-        std::mem::transmute(crate::rebase(ADDR_POOL_DEFAULT_ALLOC_ALIGNED));
+    let endereco = rebase(ADDR_POOL_DEFAULT_ALLOC_ALIGNED);
+    if endereco.is_null() {
+        return std::ptr::null_mut();
+    }
+    let alloc: extern "C" fn(u64, u32) -> *mut c_void = std::mem::transmute(endereco);
     alloc(size as u64, align.max(8) as u32)
 }
 
@@ -2228,12 +2358,27 @@ fn guardar_funcao(chave: (usize, u64), funcao: (usize, usize, bool)) {
         .insert(chave, funcao);
 }
 
+/// Game.* tenta a global e depois as estáticas. Sem guardar esse resultado, cada raycast
+/// varre todas as globais de novo. A chave não pode coincidir com uma classe nem com a global (0).
+pub(crate) fn com_cache_de_game(nome: &str, buscar: impl FnOnce() -> Option<ResolvedFn>) -> Option<ResolvedFn> {
+    let chave = (usize::MAX, cname(nome));
+    if let Some((func, ret_type, is_static)) = funcao_guardada(chave) {
+        return Some(ResolvedFn { func: func as *mut c_void, ret_type: ret_type as *mut c_void, is_static });
+    }
+    let f = buscar()?;
+    guardar_funcao(chave, (f.func as usize, f.ret_type as usize, f.is_static));
+    Some(f)
+}
+
 pub unsafe fn resolve_in_class(cls0: *mut c_void, method: &str) -> Option<ResolvedFn> {
     resolve_in_class_hash(cls0, cname(method))
 }
 
 /// `resolve_in_class` pelo hash do nome, pra quem já tem o CName na mão (o despacho de callback não volta ao texto).
 pub unsafe fn resolve_in_class_hash(cls0: *mut c_void, mh: u64) -> Option<ResolvedFn> {
+    if !sane(cls0) {
+        return None;
+    }
     let chave = (cls0 as usize, mh);
     if let Some((func, ret_type, is_static)) = funcao_guardada(chave) {
         return Some(ResolvedFn { func: func as *mut c_void, ret_type: ret_type as *mut c_void, is_static });
@@ -2719,7 +2864,11 @@ pub(crate) unsafe fn create_instance(cls: *mut c_void) -> *mut c_void {
     if !sane(cls) {
         return std::ptr::null_mut();
     }
-    let f: extern "C" fn(*mut c_void, u32, u32) -> *mut c_void = std::mem::transmute(rebase(crate::jogo::objetos::OBJETO_CRIAR_VM));
+    let endereco = rebase(crate::jogo::objetos::OBJETO_CRIAR_VM);
+    if endereco.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f: extern "C" fn(*mut c_void, u32, u32) -> *mut c_void = std::mem::transmute(endereco);
     f(cls, 0, 1)
 }
 
@@ -2745,7 +2894,12 @@ pub unsafe fn make_handle(out: *mut c_void, obj: *mut c_void) {
     if out.is_null() {
         return;
     }
-    let ctor: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(ADDR_HANDLE_CTOR));
+    let endereco = crate::rebase(ADDR_HANDLE_CTOR);
+    if endereco.is_null() {
+        core::ptr::write_bytes(out.cast::<u8>(), 0, 16);
+        return;
+    }
+    let ctor: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
     ctor(out, obj);
 }
 
@@ -2999,11 +3153,28 @@ pub unsafe fn dump_class_funcs(reg: &Registry, class_name: &str) -> String {
 /// no item) — qualquer um batendo conta como achado, sem exigir saber de antemão qual campo o
 /// `name` pedido representa. Read-only, nunca falha alto (retorna null se não achar).
 pub unsafe fn resolve_global_function_robust(reg: &Registry, name: &str) -> *mut c_void {
-    let chave = (0, crate::cname::cname(name));
+    global_por_cname_na_tabela(reg, crate::cname::cname(name), name)
+}
+
+/// Reflection entrega um CName, não uma string. O texto só é necessário para o fallback de nomes curtos.
+pub(crate) unsafe fn resolver_global_por_cname(reg: &Registry, hash: u64) -> *mut c_void {
+    if hash == 0 {
+        return std::ptr::null_mut();
+    }
+    if let Some(f) = reg.global_por_cname_exato(hash).filter(|f| !f.is_null()) {
+        return f;
+    }
+    let nome = crate::cname::resolve_cname(hash);
+    let nome_confirmado = if crate::cname::cname(&nome) == hash { &nome } else { "" };
+    global_por_cname_na_tabela(reg, hash, nome_confirmado)
+}
+
+unsafe fn global_por_cname_na_tabela(reg: &Registry, hash: u64, name: &str) -> *mut c_void {
+    let chave = (0, hash);
     if let Some((f, _, _)) = funcao_guardada(chave) {
         return f as *mut c_void;
     }
-    let f = resolve_global_function_pela_varredura(reg, name);
+    let f = resolve_global_function_pela_varredura(reg, hash, name);
     if !f.is_null() {
         guardar_funcao(chave, (f as usize, 0, true));
     }
@@ -3011,8 +3182,7 @@ pub unsafe fn resolve_global_function_robust(reg: &Registry, name: &str) -> *mut
 }
 
 /// A varredura das ~4435 globais; sem a prova por página eram 2 `is_readable` por função, milissegundos por busca.
-unsafe fn resolve_global_function_pela_varredura(reg: &Registry, name: &str) -> *mut c_void {
-    let target = crate::cname::cname(name);
+unsafe fn resolve_global_function_pela_varredura(reg: &Registry, target: u64, name: &str) -> *mut c_void {
     let mut pagina_dos_slots = usize::MAX;
     let mut pagina_das_funcoes = usize::MAX;
     let (entries, n) = reg.get_global_functions();
@@ -3034,6 +3204,9 @@ unsafe fn resolve_global_function_pela_varredura(reg: &Registry, name: &str) -> 
         if name_h == target || fullname_h == target {
             return f as *mut c_void;
         }
+    }
+    if name.is_empty() {
+        return std::ptr::null_mut();
     }
     // 2ª passada — MODULE-SCOPING (item #55, 2026-08-21). A 1ª passada compara HASH, então
     // uma global declarada dentro de `module X.Y` nunca é achada pelo nome BARE: nem `name`(+0x10)
@@ -3074,29 +3247,23 @@ unsafe fn resolve_global_function_pela_varredura(reg: &Registry, name: &str) -> 
 /// 1. igualdade exata (cobre o caso sem módulo — comportamento de sempre);
 /// 2. último segmento separado por `.` (é o module-scoping: `MeuModulo.MinhaFunc` responde por
 ///    `MinhaFunc`);
-/// 3. o nome real pode vir DECORADO com a assinatura (`Func;Int32Float`, idioma do RTTI do jogo pra
-///    distinguir overload) — corta no `;` antes de comparar.
+/// 3. quando o pedido inclui a assinatura (`Func;Int32Float`), ela também deve casar.
 ///
 /// Deliberadamente NÃO casa o contrário (pedir qualificado e achar bare): quem pede
 /// `Modulo.Func` está sendo específico, e responder com uma `Func` de outro escopo seria pior que
 /// não achar.
 pub(crate) fn global_fn_name_matches(requested: &str, actual: &str) -> bool {
-    if requested.is_empty() || actual.is_empty() {
+    let (nome_pedido, assinatura_pedida) = separar_assinatura_global(requested);
+    let (nome_real, assinatura_real) = separar_assinatura_global(actual);
+    if nome_pedido.is_empty() || nome_real.is_empty() {
         return false;
     }
-    let strip = |s: &str| -> String {
-        let s = s.split(';').next().unwrap_or(s);
-        s.to_string()
-    };
-    let a = strip(actual);
-    let r = strip(requested);
-    if a == r {
-        return true;
-    }
-    match a.rsplit_once('.') {
-        Some((_, short)) => short == r,
-        None => false,
-    }
+    assinatura_pedida.is_none_or(|assinatura| assinatura_real == Some(assinatura))
+        && (nome_real == nome_pedido || nome_real.rsplit_once('.').is_some_and(|(_, curto)| curto == nome_pedido))
+}
+
+fn separar_assinatura_global(nome: &str) -> (&str, Option<&str>) {
+    nome.split_once(';').map_or((nome, None), |(nome, assinatura)| (nome, Some(assinatura)))
 }
 
 /// DIAGNÓSTICO (save-safe se rodado no MENU PRINCIPAL): despeja a vtable do ClassType
@@ -3356,6 +3523,10 @@ pub unsafe fn call_func(rf: &ResolvedFn, ctx: *mut c_void, args: &[Arg]) -> Opti
 
 /// Corpo do [`call_func`]: o executor grava o retorno em `res`, que tem de caber o tipo de retorno. `false` se algo estiver torto.
 unsafe fn chamar_pelo_executor(rf: &ResolvedFn, ctx: *mut c_void, args: &[Arg], res: &mut [u8]) -> bool {
+    let endereco = rebase(crate::jogo::scripts::EXECUTOR_VM);
+    if endereco.is_null() {
+        return false;
+    }
     let fb = rf.func as *const u8;
     let p_entries = rd_ptr(fb.add(0x28)) as *const u8;
     let p_count = rd_u32(fb.add(0x30));
@@ -3390,7 +3561,12 @@ unsafe fn chamar_pelo_executor(rf: &ResolvedFn, ctx: *mut c_void, args: &[Arg], 
             Arg::Raw(b) => std::ptr::copy_nonoverlapping(b.as_ptr(), dst, 16),
             Arg::Str(s) => {
                 // Construtor do motor: o inline (`red_string_write_inline`) recusa mais de 19 bytes e deixava o slot vazio.
-                crate::jogo::cstring::nova(dst, s);
+                if !crate::jogo::cstring::nova(dst, s) {
+                    for anterior in strings {
+                        crate::jogo::cstring::destroi(locals.as_mut_ptr().add(anterior));
+                    }
+                    return false;
+                }
                 strings.push(off);
             }
             Arg::I32(v) => (dst as *mut u32).write_unaligned(*v),
@@ -3426,7 +3602,7 @@ unsafe fn chamar_pelo_executor(rf: &ResolvedFn, ctx: *mut c_void, args: &[Arg], 
     let mut fr = frame_raiz(bc.as_mut_ptr(), locals.as_mut_ptr(), ctx);
 
     let exec: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) =
-        std::mem::transmute(rebase(crate::jogo::scripts::EXECUTOR_VM));
+        std::mem::transmute(endereco);
     exec(
         rf.func,
         ctx,
@@ -3454,6 +3630,10 @@ pub(crate) const fn bool_do_retorno(res: &[u8; 0x20]) -> bool {
 /// Monta um `gameItemID` (16B) a partir do nome do item via `ItemID.FromTDBID`.
 /// Usa o bytecode de literal TweakDBID (opcode `0x11` + 8 bytes + `0x26`).
 pub unsafe fn from_tdbid(reg: &Registry, name: &str) -> Option<[u8; 16]> {
+    let endereco = rebase(crate::jogo::scripts::EXECUTOR_VM);
+    if endereco.is_null() {
+        return None;
+    }
     // Prefere o FromTDBID REAL capturado pela sonda (fn/ctx/ret) — com o ctx certo
     // o ItemID sai com SEED válido (itens não-stackable não crasham). Fallback:
     // resolve nós mesmos + ctx null (só serve p/ money/stackable).
@@ -3477,7 +3657,7 @@ pub unsafe fn from_tdbid(reg: &Registry, name: &str) -> Option<[u8; 16]> {
     // reentrante: RUST_OV_CNAME/route_native/watched_before podem suprimir antes do ORIG_EXEC real).
     let mut out = [0xEEu8; 16];
     let exec: extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void) =
-        std::mem::transmute(rebase(crate::jogo::scripts::EXECUTOR_VM));
+        std::mem::transmute(endereco);
     exec(
         func,
         ctx,
@@ -3661,40 +3841,35 @@ pub unsafe fn probe_property_flags(reg: &Registry, class: &str, prop: &str) {
 // já provado em todo o resto do projeto — `entries@+0x00, cap(u32)@+0x08, size(u32)@+0x0C`).
 // Nenhuma introspecção de valor-default de propriedade existia antes — o campo nunca foi lido.
 
-/// Varre `CClass.defaults` (varredura LINEAR — o array pode estar `NotSorted` no momento da
-/// leitura externa, `Map::Sort()` só roda lazy sob demanda do próprio motor; linear é sempre
-/// correto, custo irrelevante pro tamanho típico de `defaults`) procurando `prop_name`. Devolve os
-/// 24 bytes brutos do `Variant` apontado (mesmo layout já usado por
-/// `read_params_consuming_with_variants`/`variant_type_cname`/`variant_inline_u64`).
-#[cfg(feature = "devtools")]
-pub unsafe fn class_default_value(cls: *mut c_void, prop_name: &str) -> Option<[u8; 24]> {
+/// Procura uma entrada existente sem alterar os arrays do mapa, que podem estar fora de ordem.
+pub(crate) unsafe fn class_default_variant(cls: *mut c_void, prop_name: &str) -> Option<*mut u8> {
+    use bwms_primitives::dynarray::DynArray;
     const DEFAULTS_OFF: usize = 0x158;
-    let base = cls as *const u8;
-    if !crate::memoria::is_readable(base.add(DEFAULTS_OFF) as *const c_void, 0x28) {
+    let mut arrays = [0u8; 0x20];
+    if !sane(cls) || !crate::memoria::read_chunk((cls as usize).checked_add(DEFAULTS_OFF)?, &mut arrays) {
         return None;
     }
-    let keys_entries = rd_ptr(base.add(DEFAULTS_OFF)) as *const u64; // DynArray<CName>
-    let keys_size = rd_u32(base.add(DEFAULTS_OFF + 0x0C));
-    let values_entries = rd_ptr(base.add(DEFAULTS_OFF + 0x10)) as *const *mut u8; // DynArray<Variant*>
-    if keys_entries.is_null() || values_entries.is_null() || keys_size == 0 || keys_size > 100_000 {
+    let keys = DynArray::decodificar(&arrays, 0)?;
+    let values = DynArray::decodificar(&arrays, 0x10)?;
+    if keys.size != values.size || keys.size > 100_000 || !keys.estrutura_valida() || !values.estrutura_valida() {
         return None;
     }
     let target = cname(prop_name);
-    if !crate::memoria::is_readable(keys_entries as *const c_void, keys_size as usize * 8) {
-        return None;
-    }
-    for i in 0..keys_size as usize {
-        if keys_entries.add(i).read_unaligned() == target {
-            let vp = values_entries.add(i).read_unaligned();
-            if vp.is_null() || !crate::memoria::is_readable(vp as *const c_void, 24) {
-                return None;
-            }
-            let mut buf = [0u8; 24];
-            std::ptr::copy_nonoverlapping(vp, buf.as_mut_ptr(), 24);
-            return Some(buf);
+    for i in 0..keys.size as usize {
+        let key = crate::memoria::read_u64((keys.entries as usize).checked_add(i * 8)?)?;
+        if key == target {
+            let vp = crate::memoria::read_u64((values.entries as usize).checked_add(i * 8)?)? as *mut u8;
+            return crate::memoria::is_readable(vp.cast(), 24).then_some(vp);
         }
     }
     None
+}
+
+#[cfg(feature = "devtools")]
+pub unsafe fn class_default_value(cls: *mut c_void, prop_name: &str) -> Option<[u8; 24]> {
+    let mut buf = [0; 24];
+    let variante = class_default_variant(cls, prop_name)?;
+    crate::memoria::read_chunk(variante as usize, &mut buf).then_some(buf)
 }
 
 /// Comando `classdefault <classe> <prop>` — resolve a classe, busca o default em `CClass.defaults`
@@ -4029,6 +4204,81 @@ pub unsafe fn dynarray_remove_at(header_ptr: *mut u8, stride: usize, index: usiz
 
 
 #[cfg(test)]
+mod testes_param_end {
+    use super::*;
+
+    unsafe fn cursor_depois(inicio: usize, quantidade: u32, consumir: bool) -> usize {
+        let mut funcao = [0u64; 8];
+        funcao[0x30 / 8] = quantidade.into();
+        let mut frame = [0u64; 13];
+        frame[0] = inicio as u64;
+        let antes = frame;
+        let args = read_params_inner(funcao.as_mut_ptr().cast(), frame.as_mut_ptr().cast(), consumir);
+        assert!(args.is_empty());
+        assert_eq!(frame[1..], antes[1..]);
+        frame[0] as usize
+    }
+
+    #[test]
+    fn despacho_completa_so_a_nativa_sem_argumentos_que_ignorou_o_frame() {
+        let codigo = [0x26u8, 0x26, 0x18];
+        let mut funcao = [0u64; 8];
+        let func = funcao.as_mut_ptr().cast();
+        let mut frame = [0u64; 13];
+        let f = frame.as_mut_ptr().cast();
+        let inicio = codigo.as_ptr() as u64;
+        unsafe {
+            for (quantidade, deslocamento, esperado) in [(0, 0, 1), (0, 2, 2), (1, 0, 0), (17, 0, 0)] {
+                funcao[0x30 / 8] = quantidade;
+                frame[0] = inicio + deslocamento;
+                let mut chamadas = 0;
+                chamar_nativa(func, f, || chamadas += 1);
+                assert_eq!(chamadas, 1);
+                assert_eq!(frame[0], inicio + esperado);
+            }
+            chamar_nativa(func, std::ptr::null_mut(), || {});
+        }
+    }
+
+    #[test]
+    fn despacho_respeita_param_end_ja_consumido_pela_nativa() {
+        let codigo = [0x26u8, 0x26];
+        let mut funcao = [0u64; 8];
+        let func = funcao.as_mut_ptr().cast();
+        let mut frame = [0u64; 13];
+        let f = frame.as_mut_ptr().cast();
+        let inicio = codigo.as_ptr() as u64;
+        frame[0] = inicio;
+        unsafe {
+            chamar_nativa(func, f, || {
+                assert!(read_params_consuming(func, f).is_empty());
+            });
+        }
+        assert_eq!(frame[0], inicio + 1);
+    }
+
+    #[test]
+    fn nativa_sem_argumentos_consome_so_o_proprio_fim() {
+        let codigo = [0x26u8, 0x26, 0x18];
+        let inicio = codigo.as_ptr() as usize;
+        let cursor = unsafe { cursor_depois(inicio, 0, true) };
+        assert_eq!(cursor, inicio + 1);
+    }
+
+    #[test]
+    fn observador_ou_frame_invalido_nao_avanca() {
+        let codigo = [0x26u8, 0x18];
+        let inicio = codigo.as_ptr() as usize;
+        unsafe {
+            assert_eq!(cursor_depois(inicio, 0, false), inicio);
+            assert_eq!(cursor_depois(inicio, 17, true), inicio);
+            assert_eq!(cursor_depois(inicio + 1, 0, true), inicio + 1);
+            assert_eq!(cursor_depois(0, 0, true), 0);
+        }
+    }
+}
+
+#[cfg(test)]
 mod dynarray_remove_at_tests {
     use super::dynarray_remove_at;
 
@@ -4152,7 +4402,62 @@ mod cstring_tests {
 /// BARE, porque a busca por hash compara `name`/`fullName` já qualificados.
 #[cfg(test)]
 mod global_fn_name_tests {
-    use super::global_fn_name_matches;
+    use super::{global_fn_name_matches, resolver_global_por_cname, Registry};
+    use std::ffi::c_void;
+
+    #[test]
+    fn reflexao_resolve_cname_sem_texto_no_pool() {
+        const HASH_DIRETO: u64 = 0x8bad_b533_6f02_3d38;
+        const HASH_NA_TABELA: u64 = 0x8bad_b533_9261_0905;
+
+        #[repr(C)]
+        struct RttiDeTeste {
+            direto: [u64; 4],
+            listado: [u64; 4],
+            entradas: [*const u64; 1],
+        }
+
+        extern "C" fn busca_exata(reg: *mut c_void, hash: u64) -> *mut c_void {
+            if hash == HASH_DIRETO {
+                unsafe { (*reg.cast::<RttiDeTeste>()).direto.as_mut_ptr().cast() }
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+
+        extern "C" fn listar(reg: *mut c_void, out: *mut c_void) {
+            unsafe {
+                let fake = &*reg.cast::<RttiDeTeste>();
+                out.cast::<u64>().write_unaligned(fake.entradas.as_ptr() as u64);
+                out.cast::<u8>().add(12).cast::<u32>().write_unaligned(1);
+            }
+        }
+
+        let mut fake = RttiDeTeste {
+            direto: [0, HASH_DIRETO, 0, 0],
+            listado: [0, HASH_NA_TABELA, 0, 0],
+            entradas: [std::ptr::null()],
+        };
+        fake.entradas[0] = fake.listado.as_ptr();
+        let mut vtbl = [0usize; 10];
+        vtbl[0x30 / 8] = busca_exata as *const () as usize;
+        vtbl[0x48 / 8] = listar as *const () as usize;
+        let reg = Registry {
+            reg: (&mut fake as *mut RttiDeTeste).cast(),
+            vtbl: vtbl.as_ptr().cast(),
+            get_class: busca_exata,
+            get_enum: busca_exata,
+        };
+        let (direto, listado, vazio) = unsafe {
+            (resolver_global_por_cname(&reg, HASH_DIRETO), resolver_global_por_cname(&reg, HASH_NA_TABELA), resolver_global_por_cname(&reg, 0))
+        };
+        if let Some(cache) = super::FUNCOES_RESOLVIDAS.lock().unwrap().as_mut() {
+            cache.mapa.remove(&(0, HASH_NA_TABELA));
+        }
+        assert_eq!(direto, fake.direto.as_mut_ptr().cast());
+        assert_eq!(listado, fake.listado.as_mut_ptr().cast());
+        assert!(vazio.is_null());
+    }
 
     #[test]
     fn exato_sem_modulo_continua_casando() {
@@ -4179,11 +4484,18 @@ mod global_fn_name_tests {
     }
 
     #[test]
-    fn assinatura_decorada_e_ignorada() {
-        // O RTTI do jogo decora overload com `;<tipos>` — cortar antes de comparar.
+    fn pedido_sem_assinatura_aceita_nome_decorado() {
         assert!(global_fn_name_matches("MinhaFunc", "MeuModulo.MinhaFunc;Int32Float"));
         assert!(global_fn_name_matches("MinhaFunc", "MinhaFunc;String"));
+    }
+
+    #[test]
+    fn assinatura_explicita_restringe_a_sobrecarga() {
         assert!(global_fn_name_matches("MinhaFunc;String", "MinhaFunc;String"));
+        assert!(global_fn_name_matches("MinhaFunc;String", "MeuModulo.MinhaFunc;String"));
+        assert!(!global_fn_name_matches("MinhaFunc;String", "MeuModulo.MinhaFunc;Int32"));
+        assert!(!global_fn_name_matches("MeuModulo.MinhaFunc;String", "MeuModulo.MinhaFunc;Int32"));
+        assert!(!global_fn_name_matches("MinhaFunc;String", "MeuModulo.MinhaFunc"));
     }
 
     #[test]
@@ -4295,8 +4607,22 @@ mod funcoes_resolvidas_tests {
         // Com a classe "esvaziada", só o cache ainda responde.
         c.classe[0x50 / 8] = 0;
         assert!(unsafe { resolve_in_class(cls, "BwmsTesteDoCache") }.is_some());
+        // Mesmo CName, mas outra assinatura. Game.* não pode tomar o lugar da classe ou da global.
+        let nome = "BwmsTesteDoCache";
+        assert!(super::com_cache_de_game(nome, || None).is_none());
+        let mut alvo = [0_u64; 8];
+        let func = alvo.as_mut_ptr().cast();
+        assert!(super::com_cache_de_game(nome, || Some(super::ResolvedFn { func, ret_type: cls, is_static: true })).is_some());
+        let jogo = super::com_cache_de_game(nome, || panic!("varredura repetida")).expect("resultado de Game");
+        assert_eq!((jogo.func, jogo.ret_type, jogo.is_static), (func, cls, true));
+        assert!(super::funcao_guardada((0, cname(nome))).is_none());
+        assert_eq!(unsafe { resolve_in_class(cls, nome) }.expect("classe").func, achada.func);
+        for invalida in [0, usize::MAX] {
+            assert!(unsafe { resolve_in_class(invalida as *mut _, nome) }.is_none());
+        }
         esquecer_funcoes_resolvidas();
-        assert!(unsafe { resolve_in_class(cls, "BwmsTesteDoCache") }.is_none());
+        assert!(super::com_cache_de_game(nome, || None).is_none());
+        assert!(unsafe { resolve_in_class(cls, nome) }.is_none());
     }
 
     #[test]

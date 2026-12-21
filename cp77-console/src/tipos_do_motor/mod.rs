@@ -240,9 +240,9 @@ pub(crate) unsafe extern "C" fn tramp_callmethod_with_arg(_c: *mut c_void, frame
 /// `CallbackSystem.RegisterCallback`. 3 args via compose_params_from_types. O log mora aqui e não em `registrar_pela_via_global`: o
 /// `resolve_cname` lê o pool de nomes do motor, e o corpo é testado offline também com `--features devtools`.
 pub(crate) unsafe extern "C" fn tramp_register_callback(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let (args, ouvinte) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 1, None);
     let ev = args.first().map(|(v, _)| *v).unwrap_or(0);
-    let target = args.get(1).map(|(v, _)| *v).unwrap_or(0);
+    let target = ouvinte.as_ref().map_or(0, |r| r.objeto() as u64);
     let fn_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let guardado = registrar_pela_via_global(ev, target, fn_hash);
     crate::log_dev!(
@@ -259,48 +259,36 @@ pub(crate) unsafe extern "C" fn tramp_register_callback(_c: *mut c_void, frame: 
 /// handler, a entrada não tem `AddTarget`, `RunMode` nem `Lifetime`: não sai no `Session/End` e só sai por `CallbackSystem.UnregisterCallback(evento,
 /// alvo)`. Devolve o hash do evento guardado em `CALLBACKS`.
 pub(crate) unsafe fn registrar_pela_via_global(ev_bruto: u64, alvo: u64, fn_hash: u64) -> Option<u64> {
-    registrar_ouvinte(ev_bruto, alvo as usize, fn_hash, 0)
+    registrar_ouvinte(ev_bruto, alvo as usize, fn_hash, None)
 }
 
-// ===== `CallbackSystem` NATIVO real (CallbackSystem no RTTI, 2026-07-13) ============================
-// Mesmo fix de timing/parent que fechou a Facade (parent-pointer explícito + fullName BARE nos
-// métodos), aplicado a uma classe INSTANCIÁVEL (não abstract) — porque `GetCallbackSystem()`
-// precisa devolver um objeto de verdade. A instância é construída PREGUIÇOSAMENTE (só na 1ª
-// chamada de `GetCallbackSystem`, já em gameplay normal) — o forge da classe + registro dos
-// métodos continua rodando cedo (mesma janela seguro-por-construção da Facade), sem tentar
-// `new_object` durante a janela frágil do bind. Ver `register_callbacksystem` pro forge completo
-// e o escopo exato (o que é funcional vs. stub) de cada um dos 7 métodos.
-pub(crate) static CBS_INSTANCE: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+// O sistema pertence ao processo. Cada chamador recebe uma referência contada,
+// inclusive quando um método usa `this` como argumento de outra chamada.
+static CBS_INSTANCE: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
 
-/// `GameInstance.GetCallbackSystem() -> ref<CallbackSystem>` — devolve o singleton, construindo-o
-/// PREGUIÇOSAMENTE (`new_object`, só na 1ª chamada) — roda em contexto de gameplay normal (um mod
-/// chamando isto já está bem depois do boot), não na janela frágil do bind. `new_object` usa o
-/// vtable/size do MESMO donor (`gameuiInGameMenuGameController`) do forge da classe — Construct
-/// escreve dentro do size certo, sem corromper heap (mesmo mecanismo já provado por `cwregalias`+
-/// `newobj` em 2026-07-12).
-pub(crate) unsafe extern "C" fn tramp_get_callback_system(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
-    let mut ptr = CBS_INSTANCE.load(Ordering::Acquire);
-    if ptr.is_null() {
-        if let Some(reg) = rtti::Registry::obtain() {
-            let obj = rtti::new_object(&reg, "CallbackSystem");
-            if !obj.is_null() {
-                CBS_INSTANCE.store(obj, Ordering::Release);
-                ptr = obj;
-                crate::log_dev!("[cbs] GetCallbackSystem: instância construída {obj:p} (lazy, 1a chamada)");
-            } else {
-                crate::log_dev!("[cbs] GetCallbackSystem: new_object('CallbackSystem') falhou");
-            }
-        } else {
-            crate::log_dev!("[cbs] GetCallbackSystem: Registry::obtain() falhou");
+unsafe fn referencia_do_sistema() -> Option<rtti::ReferenciaDoArgumento> {
+    if CBS_INSTANCE.get().is_none() {
+        let reg = rtti::Registry::obtain()?;
+        let obj = rtti::new_object(&reg, "CallbackSystem");
+        let h = rtti::ReferenciaDoArgumento::do_objeto(obj)?;
+        if let Err(mut outro) = CBS_INSTANCE.set(h.transferir()) {
+            crate::jogo::objetos::soltar_handle(&mut outro);
         }
     }
-    write_handle_ret(out, ptr as u64); // ref<T>, ver write_handle_ret
+    rtti::ReferenciaDoArgumento::reter(*CBS_INSTANCE.get()?)
+}
+
+pub(crate) unsafe extern "C" fn tramp_get_callback_system(_c: *mut c_void, _f: *mut c_void, out: *mut c_void, _rt: i64) {
+    if !out.is_null() {
+        let retorno = referencia_do_sistema().map_or([0; 2], |r| r.transferir());
+        crate::register::entregar_handle(out, retorno);
+    }
 }
 
 /// `BwmsSerializableResourceHash(obj) -> Uint64`: `+0x30` do `CResource` dentro do `BwmsSerializable` (0 fora de recurso).
 pub(crate) unsafe extern "C" fn tramp_resource_hash(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let a = rtti::read_params_consuming(current_native_func(), frame);
-    let obj = recurso_do_script(a.first().map_or(0, |(v, _)| *v));
+    let (_, dono) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    let obj = dono.as_ref().map_or(0, |r| recurso_do_script(r.objeto() as u64));
     let e_recurso = obj != 0 && classe_deriva_de_nome(rtti::class_of(obj as *mut c_void), crate::cname::cname("CResource"));
     let hash = if e_recurso && crate::memoria::is_readable((obj + 0x30) as *const c_void, 8) { ((obj + 0x30) as *const u64).read_unaligned() } else { 0 };
     write_uint_ret(out, hash, 8);
@@ -308,26 +296,41 @@ pub(crate) unsafe extern "C" fn tramp_resource_hash(_c: *mut c_void, frame: *mut
 
 /// `BwmsSerializableClassName(obj) -> CName`: nome da classe do objeto dentro do `BwmsSerializable`.
 pub(crate) unsafe extern "C" fn tramp_resource_class_name(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let a = rtti::read_params_consuming(current_native_func(), frame);
-    let cls = rtti::class_of(recurso_do_script(a.first().map_or(0, |(v, _)| *v)) as *mut c_void);
+    let (_, dono) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    let cls = dono.as_ref().map_or(std::ptr::null_mut(), |r| rtti::class_of(recurso_do_script(r.objeto() as u64) as *mut c_void));
     write_uint_ret(out, if cls.is_null() { 0 } else { rtti::type_name_hash(cls) }, 8);
 }
 
 /// `BwmsSerializableIsA(obj, className) -> Bool`: o `IsA(GetClass(className))`.
 pub(crate) unsafe extern "C" fn tramp_resource_is_a(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let a = rtti::read_params_consuming(current_native_func(), frame);
-    let cls = rtti::class_of(recurso_do_script(a.first().map_or(0, |(v, _)| *v)) as *mut c_void);
+    let (a, dono) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    let cls = dono.as_ref().map_or(std::ptr::null_mut(), |r| rtti::class_of(recurso_do_script(r.objeto() as u64) as *mut c_void));
     let classe = a.get(1).and_then(|(nome, _)| rtti::Registry::obtain().map(|reg| reg.script_class(*nome))).unwrap_or(std::ptr::null_mut());
     write_bool_ret(out, class_is_kind_of(cls, classe));
 }
 
+// IScriptable e ISerializable aparecem como raízes distintas no cache de scripts.
+// Um recurso sem IScriptable não admite o cast de script que lê o tipo em +0x30.
+unsafe extern "C" fn tramp_referencia_de_script(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let (_, referencia) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 0, None);
+    if out.is_null() {
+        return;
+    }
+    let h = referencia
+        .filter(|r| rtti::derives_from_iscriptable(rtti::class_of(r.objeto())))
+        .map_or([0; 2], rtti::ReferenciaDoArgumento::transferir);
+    entregar_handle(out, h);
+}
+
 pub(crate) unsafe fn register_resource_natives(reg: &Registry, proto: *mut c_void) {
     let r = [
+        register_argful_by_types(reg, proto, &["handle:ISerializable"], "ToScriptable", "ToScriptable", tramp_referencia_de_script as NativeHandler),
+        register_argful_by_types(reg, proto, &["handle:IScriptable"], "ToSerializable", "ToSerializable", tramp_referencia_de_script as NativeHandler),
         register_argful_by_types(reg, proto, &["handle:IScriptable"], "BwmsSerializableResourceHash", "BwmsSerializableResourceHash", tramp_resource_hash as NativeHandler),
         register_argful_by_types(reg, proto, &["handle:IScriptable"], "BwmsSerializableClassName", "BwmsSerializableClassName", tramp_resource_class_name as NativeHandler),
         register_argful_by_types(reg, proto, &["handle:IScriptable", "CName"], "BwmsSerializableIsA", "BwmsSerializableIsA", tramp_resource_is_a as NativeHandler),
     ];
-    crate::log_dev!("[reg] register_all: BwmsSerializable {}/3 registradas", r.iter().filter(|x| **x).count());
+    crate::log_dev!("[reg] register_all: BwmsSerializable {}/{} registradas", r.iter().filter(|x| **x).count(), r.len());
 }
 
 // `Scripting::GetStackTrace` (item #60, agente de pesquisa 2026-08-11): anda `frame->parent` (o `CStackFrame*` que TODO native já
@@ -698,9 +701,8 @@ pub(crate) unsafe extern "C" fn tramp_refl_get_enum(_c: *mut c_void, frame: *mut
 pub(crate) unsafe extern "C" fn tramp_refl_get_global_function(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let hash = args.first().map(|(v, _)| *v).unwrap_or(0);
-    let name = crate::cname::resolve_cname(hash);
-    let f = rtti::Registry::obtain().map(|reg| get_function(&reg, &name)).unwrap_or(std::ptr::null_mut());
-    crate::log_dev!("[refl] BwmsReflGetGlobalFunction('{name}') = {f:p}");
+    let f = rtti::Registry::obtain().map(|reg| rtti::resolver_global_por_cname(&reg, hash)).unwrap_or(std::ptr::null_mut());
+    crate::log_dev!("[refl] BwmsReflGetGlobalFunction({hash:#x}) = {f:p}");
     write_uint_ret(out, f as u64, 8);
 }
 
@@ -941,9 +943,9 @@ pub(crate) unsafe extern "C" fn tramp_refl_prop_get_value_string(_c: *mut c_void
     if out.is_null() {
         return;
     }
-    match rtti::campo_e_tipo(obj, prop).filter(|(_, tipo)| rtti::type_name_getname(*tipo) == cname("String")) {
-        Some((campo, _)) => crate::jogo::cstring::copia(out as *mut u8, campo as *const u8),
-        None => write_string_ret(out, ""),
+    let campo = rtti::campo_e_tipo(obj, prop).filter(|(_, tipo)| rtti::type_name_getname(*tipo) == cname("String"));
+    if !campo.is_some_and(|(campo, _)| crate::jogo::cstring::copia(out.cast(), campo as *const u8)) {
+        write_string_ret(out, "");
     }
 }
 
@@ -1365,7 +1367,11 @@ pub(crate) unsafe fn propriedade_nativa(reg: &Registry, classe: &str, nome: &str
     if tamanho == 0 || offset.checked_add(tamanho).is_none_or(|fim| fim > classe_tam) {
         return Err(format!("'{tipo}' ({tamanho} B) em {offset:#x} passa do tamanho da classe ({classe_tam:#x})"));
     }
-    let aloca: extern "C" fn(u64, u32) -> *mut c_void = std::mem::transmute(crate::rebase(PROPRIEDADE_ALOCA_VM));
+    let endereco = crate::rebase(PROPRIEDADE_ALOCA_VM);
+    if endereco.is_null() {
+        return Err("alocador de propriedades indisponível nesta build".into());
+    }
+    let aloca: extern "C" fn(u64, u32) -> *mut c_void = std::mem::transmute(endereco);
     let p = aloca(0x30, 8);
     if p.is_null() {
         return Err("o pool de propriedades não alocou".into());
@@ -1616,29 +1622,113 @@ unsafe fn ouvinte_solta(alvo: usize) {
 /// O ouvinte ainda existe: entrada em `OUVINTES` com bloco e forte > 0, o `Lock` do `WeakHandle` da referência. Fora da lista conta como morto: um
 /// callback anterior do mesmo despacho pode ter desregistrado o ouvinte, e a saída da última entrada solta o nosso fraco antes de a cópia de `CALLBACKS`
 /// chegar nele — o objeto pode já ter sido destruído, e o `sane` só confere a faixa do endereço.
+unsafe fn reter_ouvinte(alvo: usize) -> Option<rtti::ReferenciaDoArgumento> {
+    let ouvintes = OUVINTES.lock().ok()?;
+    let bloco = ouvintes.iter().find(|e| e.0 == alvo)?.1;
+    // Só a referência fraca na tabela garante que o bloco ainda existe.
+    rtti::ReferenciaDoArgumento::reter([alvo as u64, bloco])
+}
+
+#[cfg(test)]
 unsafe fn ouvinte_vivo(alvo: usize) -> bool {
-    OUVINTES.lock().is_ok_and(|o| o.iter().find(|e| e.0 == alvo).is_some_and(|e| crate::jogo::objetos::fraco_vivo(e.1)))
+    reter_ouvinte(alvo).is_some()
 }
 
 // CallbackSystem no RTTI, static callbacks: (event_hash, class_name, fn_name)
-pub(crate) static STATIC_CALLBACKS: Mutex<Vec<(u64, String, String)>> = Mutex::new(Vec::new());
+pub(crate) static STATIC_CALLBACKS: Mutex<Vec<(u64, String, String, usize)>> = Mutex::new(Vec::new());
 
 // CallbackSystem no RTTI, DispatchEvent: mapa type_cname_hash → event_cname_hash (de RegisterEvent)
 pub(crate) static EVENT_TYPE_MAP: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Estado POR-INSTÂNCIA de um `CallbackSystemHandler` real (2026-07-18, handler de callback
-/// fechado — ver `register_callbacksystemhandler`). Chave = ponteiro da instância (`usize`, o
-/// mesmo padrão de `CALLBACKS`). `targets` = lista de ponteiros de `CallbackSystemTarget`
-/// adicionados via `AddTarget` — o "filtro de target" É essa lista (lista vazia = sem filtro,
-/// aceita qualquer alvo; não-vazia = só aceita alvos presentes nela — mesmo esquema documentado
-/// no `gaps-revised.json`). A entrada de `CALLBACKS` guarda o ponteiro do handler; o despacho, o `Unregister()` e o `RunMode.Once`
-/// acham o estado só por ele (`estado_do_handler`). O estado só existe com o handler registrado: as 4 saídas (`Unregister()`, `UnregisterCallback`,
-/// `RunMode.Once` e a varredura do `Session/End`) tiram a entrada, e `IsRegistered` é a presença dela. O ponteiro não se repete na tabela, porque o
-/// handler nunca é solto (`retain_strong_ref_leaked` no registro).
+/// O handler pode receber outro evento enquanto o script ainda está em execução.
+/// A reserva acontece depois do filtro, sem manter a trava durante o callback.
+#[derive(Debug, PartialEq, Eq)]
+enum Entrega {
+    Normal,
+    Unica,
+    PorAlvo { alvo: usize, indice: usize },
+}
+
+#[derive(Default)]
 pub(crate) struct HandlerState {
+    // A cópia do disparo segura o endereço até a entrega acabar, mesmo se o
+    // callback se remover ou registrar outro durante a chamada.
+    dono: Option<std::sync::Arc<rtti::ReferenciaDoArgumento>>,
+    alvos_retidos: Vec<rtti::ReferenciaDoArgumento>,
     pub(crate) targets: Vec<usize>,
     pub(crate) run_mode: i32,
     pub(crate) lifetime: i32,
+    com_filtro: bool,
+    unica_em_curso: bool,
+}
+
+impl HandlerState {
+    fn novo(persistente: bool) -> Self {
+        Self { lifetime: i32::from(persistente), ..Self::default() }
+    }
+
+    fn com_dono(persistente: bool, dono: &std::sync::Arc<rtti::ReferenciaDoArgumento>) -> Self {
+        Self { dono: Some(dono.clone()), ..Self::novo(persistente) }
+    }
+
+    fn soltar_alvo(&mut self, alvo: usize) -> Option<rtti::ReferenciaDoArgumento> {
+        let i = self.alvos_retidos.iter().position(|r| r.objeto() as usize == alvo)?;
+        Some(self.alvos_retidos.swap_remove(i))
+    }
+
+    fn disponivel(&self) -> bool {
+        !self.unica_em_curso && (!self.com_filtro || !self.targets.is_empty())
+    }
+
+    fn reservar(&mut self, modo: i32, filtro: FiltroDoEvento) -> Option<Entrega> {
+        if !self.disponivel() || filtro == FiltroDoEvento::Recusado {
+            return None;
+        }
+        if let FiltroDoEvento::Alvo(alvo) = filtro {
+            let indice = self.targets.iter().position(|p| *p == alvo)?;
+            if modo == 2 {
+                self.targets.remove(indice);
+                self.com_filtro = true;
+                return Some(Entrega::PorAlvo { alvo, indice });
+            }
+        } else if modo == 2 && !self.targets.is_empty() {
+            return None;
+        }
+        if modo == 1 || modo == 2 {
+            self.unica_em_curso = true;
+            return Some(Entrega::Unica);
+        }
+        Some(Entrega::Normal)
+    }
+
+    fn devolver(&mut self, entrega: Entrega) {
+        match entrega {
+            Entrega::Unica => self.unica_em_curso = false,
+            Entrega::PorAlvo { alvo, indice } if !self.targets.contains(&alvo) => {
+                self.targets.insert(indice.min(self.targets.len()), alvo);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reservar_entrega(handler: usize, modo: i32, filtro: FiltroDoEvento) -> Option<Entrega> {
+    if handler == 0 || !matches!(modo, 1 | 2) {
+        return (filtro != FiltroDoEvento::Recusado).then_some(Entrega::Normal);
+    }
+    let mut estados = HANDLER_STATES.lock().ok()?;
+    let (_, estado) = estados.iter_mut().rev().find(|(p, _)| *p == handler)?;
+    estado.reservar(modo, filtro)
+}
+
+fn devolver_entrega(handler: usize, entrega: Entrega) {
+    if entrega != Entrega::Normal {
+        if let Ok(mut estados) = HANDLER_STATES.lock() {
+            if let Some((_, estado)) = estados.iter_mut().rev().find(|(p, _)| *p == handler) {
+                estado.devolver(entrega);
+            }
+        }
+    }
 }
 
 pub(crate) static HANDLER_STATES: Mutex<Vec<(usize, HandlerState)>> = Mutex::new(Vec::new());
@@ -1661,19 +1751,20 @@ fn handler_registrado(handler: usize) -> bool {
 /// entrada dele. Outra entrada da mesma função do mesmo ouvinte (de outro handler ou da global, sem handler) continua. Handler sem estado já saiu, e
 /// nada muda. Devolve quantas entradas saíram de `CALLBACKS`; quem chama tira os hooks sem ouvinte.
 unsafe fn desregistrar_handler(handler: usize) -> usize {
-    let estava = HANDLER_STATES.lock().is_ok_and(|mut states| {
-        let n = states.len();
-        states.retain(|(p, _)| *p != handler);
-        states.len() < n
-    });
-    if !estava {
-        return 0;
-    }
+    let Some(_removido) = HANDLER_STATES.lock().ok().and_then(|mut states| {
+        let i = states.iter().position(|(p, _)| *p == handler)?;
+        Some(states.swap_remove(i))
+    }) else { return 0 };
     let mut saiu: Vec<usize> = Vec::new();
     if let Ok(mut c) = CALLBACKS.lock() {
         c.retain(|(_, t, _, h)| !(*h == handler && { saiu.push(*t); true }));
     }
-    let tiradas = saiu.len();
+    let mut tiradas = saiu.len();
+    if let Ok(mut estaticos) = STATIC_CALLBACKS.lock() {
+        let antes = estaticos.len();
+        estaticos.retain(|(_, _, _, h)| *h != handler);
+        tiradas += antes - estaticos.len();
+    }
     for t in saiu {
         ouvinte_solta(t);
     }
@@ -1683,14 +1774,18 @@ unsafe fn desregistrar_handler(handler: usize) -> usize {
 /// `CallbackLifetime.Session`: sai todo handler que não é `Forever` (`lifetime` 1), como o `OnAfterWorldDetach` da referência. O estado sai de
 /// `HANDLER_STATES` e as entradas dele saem de `CALLBACKS`. Devolve quantos handlers saíram; quem chama tira os hooks sem ouvinte.
 unsafe fn varrer_handlers_da_sessao() -> usize {
-    let mut swept: Vec<usize> = Vec::new();
-    if let Ok(mut states) = HANDLER_STATES.lock() {
-        states.retain(|(p, st)| st.lifetime == 1 || { swept.push(*p); false });
-    }
+    // Soltar o objeto pode executar código do motor. Nenhum destrutor sob a trava.
+    let swept: Vec<_> = match HANDLER_STATES.lock() {
+        Ok(mut states) => states.extract_if(.., |(_, st)| st.lifetime != 1).collect(),
+        Err(_) => return 0,
+    };
     if !swept.is_empty() {
         let mut saiu: Vec<usize> = Vec::new();
         if let Ok(mut c) = CALLBACKS.lock() {
-            c.retain(|(_, t, _, h)| !(swept.contains(h) && { saiu.push(*t); true }));
+            c.retain(|(_, t, _, h)| !(swept.iter().any(|(id, _)| id == h) && { saiu.push(*t); true }));
+        }
+        if let Ok(mut estaticos) = STATIC_CALLBACKS.lock() {
+            estaticos.retain(|(_, _, _, h)| !swept.iter().any(|(id, _)| id == h));
         }
         for t in saiu {
             ouvinte_solta(t);
@@ -1700,31 +1795,39 @@ unsafe fn varrer_handlers_da_sessao() -> usize {
 }
 
 /// Item do despacho: (ouvinte, função, handler, alvos do handler, `RunMode` do handler).
-type ItemDoDisparo = (usize, u64, usize, Vec<usize>, i32);
+type ItemDoDisparo<C = usize, F = u64> = (C, F, usize, Vec<usize>, i32, Option<std::sync::Arc<rtti::ReferenciaDoArgumento>>);
 
-/// As entradas de `CALLBACKS` do evento `eh` com os alvos e o `RunMode` de cada handler, copiados numa trava só de `HANDLER_STATES`, pega depois que a
-/// de `CALLBACKS` cai. O despacho inteiro usa esta cópia, e o `call_func` roda sem trava: um `AddTarget`, `SetRunMode` ou `Unregister()` feito por um
-/// callback do mesmo despacho vale a partir do evento seguinte. Entrada de handler sem estado fica de fora: outra thread tirou o handler entre as 2
-/// travas, ou o registro dele ainda não guardou o estado. Entrada sem handler (a global) vai sem alvos e nunca é `Once`. `None` com a trava de
-/// `CALLBACKS` envenenada.
-fn itens_do_disparo(eh: u64) -> Option<Vec<ItemDoDisparo>> {
-    let mut itens: Vec<ItemDoDisparo> =
-        CALLBACKS.lock().ok()?.iter().filter(|(e, _, _, _)| *e == eh).map(|(_, t, f, h)| (*t, *f, *h, Vec::new(), 0)).collect();
-    if itens.is_empty() {
-        return Some(itens);
-    }
-    if let Ok(states) = HANDLER_STATES.lock() {
-        itens.retain_mut(|(_, _, h, alvos, modo)| {
-            *h == 0
-                || estado_do_handler(&states, *h)
-                    .map(|st| {
-                        alvos.clone_from(&st.targets);
-                        *modo = st.run_mode;
-                    })
-                    .is_some()
+/// A tabela de registros é liberada antes da de estados. Nenhuma das
+/// duas fica travada durante o filtro ou a execução do script.
+fn preparar_disparo<C, F>(mut itens: Vec<ItemDoDisparo<C, F>>) -> Option<Vec<ItemDoDisparo<C, F>>> {
+    if !itens.is_empty() {
+        let states = HANDLER_STATES.lock().ok()?;
+        itens.retain_mut(|(_, _, h, alvos, modo, dono)| {
+            *h == 0 || estado_do_handler(&states, *h).filter(|st| st.disponivel()).is_some_and(|st| {
+                dono.clone_from(&st.dono);
+                alvos.clone_from(&st.targets);
+                *modo = st.run_mode;
+                true
+            })
         });
     }
     Some(itens)
+}
+
+fn itens_do_disparo(eh: u64) -> Option<Vec<ItemDoDisparo>> {
+    let lista = CALLBACKS.lock().ok()?;
+    let itens = lista.iter()
+        .filter(|(e, _, _, _)| *e == eh)
+        .map(|(_, t, f, h)| (*t, *f, *h, Vec::new(), 0, None)).collect();
+    preparar_disparo(itens)
+}
+
+fn estaticos_do_disparo(eh: u64) -> Option<Vec<ItemDoDisparo<String, String>>> {
+    let lista = STATIC_CALLBACKS.lock().ok()?;
+    let itens = lista.iter()
+        .filter(|(e, _, _, _)| *e == eh)
+        .map(|(_, c, f, h)| (c.clone(), f.clone(), *h, Vec::new(), 0, None)).collect();
+    preparar_disparo(itens)
 }
 
 /// Emite um evento PASSANDO ARGS pro callback (= o evento carrega dados, ex. a tecla no input).
@@ -1740,35 +1843,39 @@ pub unsafe fn fire_event_args(event_name: &str, args: &[rtti::Arg]) -> usize {
 pub fn has_listener_for(event_name: &str) -> bool {
     let eh = cname(event_name);
     // Callback estático também é ouvinte: o `RegisterStaticCallback` da referência ativa o evento como o de instância.
-    CALLBACKS.lock().is_ok_and(|c| c.iter().any(|(ev, _, _, _)| *ev == eh)) || STATIC_CALLBACKS.lock().is_ok_and(|c| c.iter().any(|(ev, _, _)| *ev == eh))
+    CALLBACKS.lock().is_ok_and(|c| c.iter().any(|(ev, _, _, _)| *ev == eh)) || STATIC_CALLBACKS.lock().is_ok_and(|c| c.iter().any(|(ev, _, _, _)| *ev == eh))
+}
+
+// O mesmo evento pode ter ouvintes sem argumento e ouvintes tipados.
+// Um handle incompatível não pode chegar ao executor como se fosse do tipo pedido.
+unsafe fn argumentos_do_evento<'a>(rf: &rtti::ResolvedFn, args: &'a [rtti::Arg]) -> Option<&'a [rtti::Arg]> {
+    let [rtti::Arg::Handle(obj, _)] = args else { return Some(args) };
+    if rtti::param_count(rf) == 0 {
+        return Some(&[]);
+    }
+    let tipo = rtti::fn_param_itype(rf.func, 0);
+    if rtti::type_kind(tipo) != Some(rtti::ertti::HANDLE) || rtti::type_size(tipo) != 16 {
+        return None;
+    }
+    let classe = rtti::get_inner_type(tipo)?;
+    class_is_kind_of(rtti::class_of(*obj), classe).then_some(args)
 }
 
 /// Núcleo de `fire_event_args`, mas recebendo o hash JÁ CALCULADO — usado por chamadores que já
 /// têm o CName cru (ex. `CallbackSystem.DispatchEventAs`, que recebe o hash como arg nativo e
 /// evitaria um round-trip hash→string→hash desnecessário se re-chamasse `fire_event_args`).
 pub unsafe fn fire_event_args_by_hash(eh: u64, event_name: &str, args: &[rtti::Arg]) -> usize {
-    // `CallbackLifetime.Session` (2026-08-11, completa a metade que faltou de
-    // `RunMode.Once`): no fim da sessão (logo após
-    // `Session/End`) varre TODO o registry e remove qualquer handler com `lifetime != Forever`
-    // (não só os que dispararam NESTE evento — `Session/End` é o "fim de mundo", todo handler
-    // não-sticky perde validade). `SetLifetime` já provado (2026-07-18); mesma lógica de
-    // unregister já provada 2x (`tramp_csh_unregister`, `RunMode.Once` abaixo). PRECISA rodar
-    // ANTES do early-return por "ninguém registrado pra ESTE evento" — nada costuma se registrar
-    // literalmente em "Session/End", o sweep age sobre OUTROS eventos (ex. "Input/Key").
-    if event_name == "Session/End" {
-        // Por handler: cada `RegisterCallback` é um handler, e 2 registros da mesma função do mesmo ouvinte não se confundem.
-        let varridos = varrer_handlers_da_sessao();
-        if varridos > 0 {
-            crate::log_dev!("[cbs] CallbackLifetime.Session: {varridos} handler(s) não-sticky varridos em Session/End");
-            desativar_hooks_sem_ouvinte();
-        }
+    let n = despachar_evento(eh, event_name, args);
+    // O aviso de encerramento também pertence à sessão que vai terminar.
+    if event_name == "Session/End" && varrer_handlers_da_sessao() > 0 {
+        desativar_hooks_sem_ouvinte();
     }
-    let Some(cbs) = itens_do_disparo(eh) else {
-        return 0;
-    };
-    let static_cbs: Vec<(String, String)> = STATIC_CALLBACKS.lock()
-        .map(|sc| sc.iter().filter(|(e, _, _)| *e == eh).map(|(_, c, f)| (c.clone(), f.clone())).collect())
-        .unwrap_or_default();
+    n
+}
+
+unsafe fn despachar_evento(eh: u64, event_name: &str, args: &[rtti::Arg]) -> usize {
+    let Some(cbs) = itens_do_disparo(eh) else { return 0 };
+    let Some(static_cbs) = estaticos_do_disparo(eh) else { return 0 };
     if cbs.is_empty() && static_cbs.is_empty() {
         return 0;
     }
@@ -1789,91 +1896,54 @@ pub unsafe fn fire_event_args_by_hash(eh: u64, event_name: &str, args: &[rtti::A
     let mut n = 0;
     // Tipo do evento pelo objeto do 1º argumento, calculado 1x e só quando algum handler tem alvo.
     let mut tipo_do_evento_cache: Option<TipoDoEvento> = None;
-    // `CallbackRunMode.Once` (2026-08-11): coleta quem precisa ser desregistrado
-    // DEPOIS do loop de disparo (nunca durante — mutar `HANDLER_STATES`/`CALLBACKS` no meio da
-    // iteração de `cbs`, um snapshot já clonado do lock, é seguro, mas fazer o unregister real
-    // só depois evita qualquer sutileza de reentrância).
-    let mut to_unregister: Vec<(usize, u64, usize)> = Vec::new();
-    for (target_us, fn_hash, handler, handler_targets, run_mode) in &cbs {
-        let target = *target_us as *mut c_void;
-        if target.is_null() || !rtti::sane(target) || !ouvinte_vivo(*target_us) {
-            continue;
-        }
-        // Só contam os alvos cuja família suporta o tipo do evento (o
-        // `AddTarget` recusa o resto); sem nenhum, o handler dispara; com algum, dispara se ALGUM casa. Substitui os filtros por família de
-        // 2026-08-12, que exigiam que cada família presente permitisse e deixavam passar quando o dado do evento faltava. Os alvos são os da cópia
-        // de `itens_do_disparo`.
-        if !handler_targets.is_empty() {
+    let mut retirou = false;
+    let mut enviar = |rf: &rtti::ResolvedFn, target: *mut c_void, handler: usize, alvos: &[usize], modo: i32| {
+        let filtro = if alvos.is_empty() {
+            FiltroDoEvento::Livre
+        } else {
             let tipo = *tipo_do_evento_cache.get_or_insert_with(|| tipo_do_evento(args));
-            if alvos_barram_o_disparo(handler_targets, tipo, args) {
-                if do_log {
-                    crate::log_dev!(
-                        "[cbs]   instance '{}' to {target:p} FILTRADO (nenhum dos {} alvo(s) que suportam {tipo:?} casou: {:?})",
-                        crate::cname::resolve_cname(*fn_hash),
-                        alvos_que_suportam(handler_targets, tipo).count(),
-                        alvos_que_suportam(handler_targets, tipo).map(|s| s.1).collect::<Vec<_>>()
-                    );
+            filtrar_evento(alvos, tipo, args)
+        };
+        let Some(argumentos) = argumentos_do_evento(rf, args) else { return };
+        let Some(entrega) = reservar_entrega(handler, modo, filtro) else { return };
+        if rtti::call_func(rf, target, argumentos).is_some() {
+            n += 1;
+            match entrega {
+                Entrega::Unica => retirou |= desregistrar_handler(handler) != 0,
+                Entrega::PorAlvo { alvo, .. } => {
+                    let _retirado = HANDLER_STATES.lock().ok().and_then(|mut states| {
+                        let (_, st) = states.iter_mut().find(|(p, _)| *p == handler)?;
+                        if st.targets.contains(&alvo) { None } else { st.soltar_alvo(alvo) }
+                    });
                 }
-                continue;
+                Entrega::Normal => {}
             }
+        } else {
+            devolver_entrega(handler, entrega);
         }
-        if let Some(rf) = rtti::resolve_in_class_hash(rtti::class_of(target), *fn_hash) {
-            let r = rtti::call_func(&rf, target, args);
-            if do_log {
-                crate::log_dev!("[cbs]   instance '{}' to {target:p} ok={}", crate::cname::resolve_cname(*fn_hash), r.is_some());
-            }
-            if r.is_some() {
-                n += 1;
-                // `RunMode.Once` (enum valor 1, `SetRunMode` já provado 2026-07-18): dispara UMA
-                // vez, depois se desregistra sozinho pela mesma saída do `Unregister()`
-                // (`desregistrar_handler`), aplicada aqui após o disparo bem-sucedido. O modo é o
-                // da cópia de `itens_do_disparo`.
-                if *run_mode == 1 {
-                    to_unregister.push((*target_us, *fn_hash, *handler));
-                }
-            }
+    };
+    for (alvo, funcao, handler, alvos, modo, _) in &cbs {
+        let Some(ouvinte) = reter_ouvinte(*alvo) else { continue };
+        let destino = ouvinte.objeto();
+        if let Some(rf) = rtti::resolve_in_class_hash(rtti::class_of(destino), *funcao) {
+            enviar(&rf, destino, *handler, alvos, *modo);
         }
     }
-    for (listener, fh, handler) in &to_unregister {
-        desregistrar_handler(*handler);
-        if do_log {
-            crate::log_dev!(
-                "[cbs] RunMode.Once: auto-desregistrado listener={listener:#x} fn_hash={fh:#x} após disparar 1x"
-            );
-        }
-    }
-    if !to_unregister.is_empty() {
-        desativar_hooks_sem_ouvinte();
-    }
-    // Dispatch estático: resolve por classe ou como global, chama com ctx=null
     if !static_cbs.is_empty() {
         if let Some(reg) = rtti::Registry::obtain() {
-            for (cls, fname) in &static_cbs {
-                let rf = rtti::resolve_func(&reg, cls, fname)
-                    .or_else(|| {
-                        let fp = get_function(&reg, fname);
-                        if !fp.is_null() {
-                            Some(rtti::ResolvedFn { func: fp, ret_type: std::ptr::null_mut(), is_static: true })
-                        } else {
-                            None
-                        }
-                    });
-                match rf {
-                    Some(rf) => {
-                        let r = rtti::call_func(&rf, std::ptr::null_mut(), args);
-                        if do_log {
-                            crate::log_dev!("[cbs]   static '{cls}::{fname}' ok={}", r.is_some());
-                        }
-                        if r.is_some() { n += 1; }
-                    }
-                    None => {
-                        if do_log {
-                            crate::log_dev!("[cbs]   static '{cls}::{fname}' não resolveu (mod ainda não carregado?)");
-                        }
-                    }
+            for (cls, nome, handler, alvos, modo, _) in &static_cbs {
+                let rf = rtti::resolve_func(&reg, cls, nome).filter(|r| r.is_static).or_else(|| {
+                    let func = get_function(&reg, nome);
+                    (!func.is_null()).then_some(rtti::ResolvedFn { func, ret_type: std::ptr::null_mut(), is_static: true })
+                });
+                if let Some(rf) = rf {
+                    enviar(&rf, std::ptr::null_mut(), *handler, alvos, *modo);
                 }
             }
         }
+    }
+    if retirou {
+        desativar_hooks_sem_ouvinte();
     }
     n
 }
@@ -2015,6 +2085,8 @@ pub(crate) unsafe fn desativar_hooks_de_recurso() {
     if !GANCHO_DEPENDENCIAS_NO_AR.load(Ordering::Relaxed)
         || crate::curvas::A51G_ATIVO.load(Ordering::Relaxed)
         || crate::mundo::MESCLA_DE_DEVICES_ATIVA.load(Ordering::Relaxed)
+        || crate::interface::MESCLA_DE_INKANIM_ATIVA.load(Ordering::Relaxed)
+        || crate::inicio::intro::pendente()
     {
         return;
     }
@@ -2052,104 +2124,117 @@ pub fn tem_ouvinte(event_name: &str) -> bool {
 /// vira o nome que o despacho usa (`evento_mapeado`, tabela `EVENTOS_RENOMEADOS`), o ouvinte passa a ser seguido em `OUVINTES` e o hook do evento
 /// sobe (`ativar_hooks_do_evento`). `handler` é 0 na global. Devolve o hash do evento guardado, que quem chama só usa no log; `None` com evento,
 /// ouvinte ou função zerados, ou com a trava de `CALLBACKS` envenenada.
-pub(crate) unsafe fn registrar_ouvinte(ev_bruto: u64, alvo: usize, fn_hash: u64, handler: usize) -> Option<u64> {
+unsafe fn registrar_ouvinte(ev_bruto: u64, alvo: usize, fn_hash: u64, registro: Option<(usize, HandlerState)>) -> Option<u64> {
     let ev = evento_mapeado(ev_bruto);
     if ev == 0 || alvo == 0 || fn_hash == 0 {
         return None;
     }
-    // A trava de `CALLBACKS` cai no fim desta linha: `ativar_hooks_do_evento` volta a lê-la por `has_listener_for`.
-    CALLBACKS.lock().ok()?.push((ev, alvo, fn_hash, handler));
-    ouvinte_segura(alvo);
+    // O estado e a inscrição ficam visíveis juntos. A ativação consulta a lista de novo.
+    {
+        let mut entradas = CALLBACKS.lock().ok()?;
+        let handler = if let Some((id, estado)) = registro {
+            if id == 0 {
+                return None;
+            }
+            HANDLER_STATES.lock().ok()?.push((id, estado));
+            id
+        } else {
+            0
+        };
+        ouvinte_segura(alvo);
+        entradas.push((ev, alvo, fn_hash, handler));
+    }
     ativar_hooks_do_evento(ev);
     Some(ev)
 }
 
 /// Corpo de `CallbackSystem.RegisterCallback` depois de a fábrica criar o handler: a entrada em `CALLBACKS` (`registrar_ouvinte`) e, com ela aceita,
 /// o estado do handler em `HANDLER_STATES`. Handler 0 (a fábrica falhou) fica só com a entrada, como a global.
-unsafe fn registrar_handler(ev_bruto: u64, alvo: usize, fn_hash: u64, handler: usize) -> Option<u64> {
-    let ev = registrar_ouvinte(ev_bruto, alvo, fn_hash, handler)?;
-    if handler != 0 {
-        if let Ok(mut states) = HANDLER_STATES.lock() {
-            states.push((handler, HandlerState { targets: Vec::new(), run_mode: 0, lifetime: 0 }));
-        }
-    }
-    Some(ev)
+unsafe fn criar_handler() -> Option<std::sync::Arc<rtti::ReferenciaDoArgumento>> {
+    let reg = rtti::Registry::obtain()?;
+    let obj = rtti::new_object(&reg, "CallbackSystemHandler");
+    rtti::ReferenciaDoArgumento::do_objeto(obj).map(std::sync::Arc::new)
 }
 
 pub(crate) unsafe extern "C" fn tramp_cbs_register_callback(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
+    let (args, ouvinte) = rtti::read_params_consuming_retendo_ref(func, frame, 1, None);
     let ev_bruto = args.first().map(|(v, _)| *v).unwrap_or(0);
-    let target = args.get(1).map(|(v, _)| *v).unwrap_or(0);
+    let target = ouvinte.as_ref().map_or(0, |r| r.objeto() as u64);
     let fn_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
-    // O handler nasce primeiro, porque a entrada guarda o ponteiro dele: o despacho, a remoção e o `RunMode.Once` acham os alvos por ele. A
-    // validade se decide pelo nome bruto, porque o mapeado só é zero quando o bruto é zero.
-    let valido = ev_bruto != 0 && target != 0 && fn_hash != 0;
-    let mut handler: *mut c_void = std::ptr::null_mut();
-    if valido {
-        if let Some(reg) = rtti::Registry::obtain() {
-            handler = rtti::new_object(&reg, "CallbackSystemHandler");
-        }
+    if ev_bruto == 0 || target == 0 || fn_hash == 0 {
+        write_handle_ret(out, 0);
+        return;
     }
-    let ev = if valido { registrar_handler(ev_bruto, target as usize, fn_hash, handler as usize) } else { None };
-    let ok = ev.is_some();
-    if ok && !handler.is_null() {
-        // O registro guarda o ponteiro do handler em `HANDLER_STATES`: sem referência forte própria, o objeto morre quando o script solta o handle e
-        // o endereço volta pra próxima fábrica — no boot 174 o `AddTarget` de um handler novo achou a entrada velha no mesmo endereço e os alvos
-        // foram pro handler errado.
-        retain_strong_ref_leaked(handler);
-    }
-    crate::log_dev!(
-        "[cbs] CallbackSystem.RegisterCallback(event '{}', target={target:#x}, fn '{}') ok={ok} -> handler={handler:p} (handle real via make_handle, ver nota 2026-07-18 acima)",
-        crate::cname::resolve_cname(ev.unwrap_or(ev_bruto)), crate::cname::resolve_cname(fn_hash)
-    );
-    rtti::make_handle(out, handler);
-    // Diagnóstico barato (mantido, 2026-07-18): confirma que `make_handle` realmente escreveu um
-    // bloco de refcount NÃO-NULO em `[+0x08]` (não só o ponteiro do objeto em `[+0x00]`) — achado
-    // que refutou a hipótese de "Context null-check vê isto como null" ao investigar por que a
-    // forma ENCADEADA (`RegisterCallback(...).AddTarget(...)` numa expressão só) pula as chamadas
-    // seguintes mesmo com um handle 100% válido (ver nota grande no topo desta função).
-    if !out.is_null() {
-        let raw0 = core::ptr::read_unaligned(out as *const u64);
-        let raw1 = core::ptr::read_unaligned((out as *const u64).add(1));
-        crate::log_dev!("[cbs][diag] out lido de volta: [+0x00]={raw0:#x} [+0x08]={raw1:#x}");
+    let Some(handler) = criar_handler() else {
+        write_handle_ret(out, 0);
+        return;
+    };
+    let persistente = args.get(3).is_some_and(|a| a.0 != 0);
+    let registro = (handler.objeto() as usize, HandlerState::com_dono(persistente, &handler));
+    if registrar_ouvinte(ev_bruto, target as usize, fn_hash, Some(registro)).is_some() {
+        rtti::make_handle(out, handler.objeto());
+    } else {
+        write_handle_ret(out, 0);
     }
 }
 
-/// `RegisterStaticCallback(eventName, target: CName, function: CName, opt sticky) -> ref<CallbackSystemHandler>`
-/// — FUNCIONAL: guarda (event_hash, class_name, fn_name) em `STATIC_CALLBACKS`; o dispatch ocorre
-/// em `fire_event_args_by_hash` via `rtti::resolve_func` + `call_func` com ctx=null (estático).
+/// A classe pode vir pelo nome de script ou por um objeto temporário.
+/// A assinatura com objeto usa somente sua classe depois do registro.
 pub(crate) unsafe extern "C" fn tramp_cbs_register_static_callback(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let ev_hash   = evento_mapeado(args.first().map(|(v, _)| *v).unwrap_or(0));
-    // A declaração do jogo (2.5) passa o alvo como `ref<IScriptable>` e o contexto é a classe dele; a forma anterior, o nome (`CName`).
-    let cls_hash  = match args.get(1) {
-        Some(&(v, tc)) if tc != cname("CName") => {
-            let cls = rtti::class_of(v as *mut c_void);
-            if rtti::sane(cls) { rtti::type_name_hash(cls) } else { 0 }
-        }
-        Some(&(v, _)) => v,
-        None => 0,
+    let (args, alvo) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 1, None);
+    let ev = evento_mapeado(args.first().map_or(0, |a| a.0));
+    let classe = match args.get(1) {
+        Some(&(v, tc)) if tc == cname("CName") => v,
+        _ => alvo.as_ref().map_or(0, |r| rtti::type_name_getname(rtti::class_of(r.objeto()))),
     };
-    let fn_hash   = args.get(2).map(|(v, _)| *v).unwrap_or(0);
-    let cls_name  = crate::cname::resolve_cname(cls_hash);
-    let fn_name   = crate::cname::resolve_cname(fn_hash);
-    let ev_name   = crate::cname::resolve_cname(ev_hash);
-    let stored = if ev_hash != 0 && cls_hash != 0 && fn_hash != 0 {
-        if let Ok(mut sc) = STATIC_CALLBACKS.lock() {
-            let dup = sc.iter().any(|(e, c, f)| *e == ev_hash && c == &cls_name && f == &fn_name);
-            if !dup { sc.push((ev_hash, cls_name.clone(), fn_name.clone())); true } else { false }
-        } else { false }
-    } else { false };
-    if stored {
-        ativar_hooks_do_evento(ev_hash);
+    let funcao = args.get(2).map_or(0, |a| a.0);
+    if ev == 0 || classe == 0 || funcao == 0 {
+        write_handle_ret(out, 0);
+        return;
     }
-    crate::log_dev!(
-        "[cbs] CallbackSystem.RegisterStaticCallback('{}', class='{}', fn='{}') -> stored={stored}",
-        ev_name, cls_name, fn_name
-    );
-    write_handle_ret(out, 0); // retorna null handler (static não usa handler object)
+    let cls = crate::cname::resolve_cname(classe);
+    let nome = crate::cname::resolve_cname(funcao);
+    let Some(handler) = criar_handler() else {
+        write_handle_ret(out, 0);
+        return;
+    };
+    let persistente = args.get(3).is_some_and(|a| a.0 != 0);
+    let estado = HandlerState::com_dono(persistente, &handler);
+    if guardar_estatico(ev, cls, nome, handler.objeto() as usize, estado) {
+        ativar_hooks_do_evento(ev);
+        rtti::make_handle(out, handler.objeto());
+    } else {
+        write_handle_ret(out, 0);
+    }
+}
+
+fn guardar_estatico(ev: u64, classe: String, funcao: String, id: usize, estado: HandlerState) -> bool {
+    if id == 0 {
+        return false;
+    }
+    let Ok(mut estaticos) = STATIC_CALLBACKS.lock() else { return false };
+    let Ok(mut estados) = HANDLER_STATES.lock() else { return false };
+    estados.push((id, estado));
+    estaticos.push((ev, classe, funcao, id));
+    true
+}
+
+fn remover_estaticos(ev: u64, classe: &str, funcao: Option<&str>) -> usize {
+    let mut retirados = Vec::new();
+    let Ok(mut registros) = STATIC_CALLBACKS.lock() else { return 0 };
+    let Ok(mut estados) = HANDLER_STATES.lock() else { return 0 };
+    let antes = registros.len();
+    registros.retain(|(e, c, f, h)| {
+        let tirar = *e == ev && c == classe && funcao.is_none_or(|nome| f == nome);
+        if tirar && *h != 0 {
+            if let Some(i) = estados.iter().position(|(id, _)| id == h) {
+                retirados.push(estados.swap_remove(i));
+            }
+        }
+        !tirar
+    });
+    antes - registros.len()
 }
 
 /// Corpo de `UnregisterCallback`: tira de `CALLBACKS` as entradas de (`ev`, `target`) e, com `fn_hash` != 0, só as dessa função. O estado do handler
@@ -2175,8 +2260,9 @@ unsafe fn tirar_ouvinte_do_evento(ev: u64, target: u64, fn_hash: u64) -> usize {
         ouvinte_solta(target as usize);
     }
     if !tirados.is_empty() {
+        let mut removidos = Vec::new();
         if let Ok(mut states) = HANDLER_STATES.lock() {
-            states.retain(|(p, _)| !tirados.contains(p));
+            removidos.extend(states.extract_if(.., |(p, _)| tirados.contains(p)));
         }
     }
     removed
@@ -2211,13 +2297,7 @@ pub(crate) unsafe extern "C" fn tramp_cbs_unregister_static_callback(_c: *mut c_
     let fn_hash  = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let cls_name = crate::cname::resolve_cname(cls_hash);
     let fn_name  = crate::cname::resolve_cname(fn_hash);
-    let removed = if let Ok(mut sc) = STATIC_CALLBACKS.lock() {
-        let before = sc.len();
-        sc.retain(|(e, c, f)| {
-            !(*e == ev_hash && c == &cls_name && (fn_hash == 0 || f == &fn_name))
-        });
-        before - sc.len()
-    } else { 0 };
+    let removed = remover_estaticos(ev_hash, &cls_name, (fn_hash != 0).then_some(fn_name.as_str()));
     if removed > 0 {
         desativar_hooks_sem_ouvinte();
     }
@@ -2227,98 +2307,47 @@ pub(crate) unsafe extern "C" fn tramp_cbs_unregister_static_callback(_c: *mut c_
     );
 }
 
-/// `RegisterEvent(eventName, opt eventType) -> Bool` — permissivo: sempre `true`. Guarda o mapa
-/// type_cname→event_cname para que `DispatchEvent` consiga derivar o nome do evento a partir do
-/// tipo do objeto passado.
-pub(crate) unsafe extern "C" fn tramp_cbs_register_event(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+/// O jogo declara RegisterEvent sem retorno e despacha o objeto pelo tipo registrado.
+pub(crate) unsafe extern "C" fn tramp_cbs_register_event(_c: *mut c_void, frame: *mut c_void, _out: *mut c_void, _rt: i64) {
     let func = current_native_func();
     let args = rtti::read_params_consuming(func, frame);
     let ev_hash = args.first().map(|(v, _)| *v).unwrap_or(0);
     let ty_hash = args.get(1).map(|(v, _)| *v).unwrap_or(0);
-    if ty_hash != 0 {
+    if ev_hash != 0 && ty_hash != 0 {
         if let Ok(mut m) = EVENT_TYPE_MAP.lock() {
             if !m.iter().any(|(t, _)| *t == ty_hash) {
                 m.push((ty_hash, ev_hash));
             }
         }
     }
-    crate::log_dev!(
-        "[cbs] CallbackSystem.RegisterEvent('{}', type={:#018x}) -> true",
-        crate::cname::resolve_cname(ev_hash), ty_hash
-    );
-    write_bool_ret(out, true);
 }
 
-/// `DispatchEvent(eventObject: ref<CallbackSystemEvent>)` — FUNCIONAL via EVENT_TYPE_MAP:
-/// lê o tipo do objeto passado via RTTI, consulta o mapa type→event registrado por
-/// `RegisterEvent`, e delega a `fire_event_args_by_hash`. Void. Fallback: loga o tipo
-/// desconhecido (sem crash, sem dispatch silencioso).
-///
-/// FIX 2026-08-11 (5ª rodada de mineração de candidatos baratos, achado de
-/// bookkeeping/dependência-já-implementada): a versão anterior lia `obj_vtable+0x10`
-/// DIRETO no vtable do OBJETO como se fosse "GetName" — isso não bate com o padrão já
-/// PROVADO e usado em TODO o resto do projeto (`rtti::class_of`/`rtti::type_name_getname`,
-/// dezenas de call-sites): o nome do TIPO só é resolvido via um `IRTTIType::GetName()`
-/// (vtable+0x10) chamado numa `CClass*` (o TIPO), nunca direto no vtable da INSTÂNCIA (que
-/// é o vtable C++ da classe concreta, com slots totalmente diferentes — `class_of` é quem
-/// já sabe o slot certo do objeto pra achar o `GetType()`, vtable+0x08, não +0x10). Composição
-/// correta: 2 passos, ambos já mecanicamente provados em produção — `rtti::class_of(obj_ptr)`
-/// (obj vtable+0x08 = `GetType(this) -> CClass*`) seguido de `rtti::type_name_getname(cls_ptr)`
-/// (CClass vtable+0x10 = `GetName()`, a MESMA função que `class_of`+`type_name_getname` já usam
-/// com sucesso em dezenas de outros lugares, ex. `class_own_functions`/`funclistdump`). Zero
-/// endereço novo — só a composição estava errada (faltava o passo intermediário `class_of`).
+/// O objeto sobrevive ao consumo do argumento pela VM e a chamadas aninhadas.
+unsafe fn entregar_evento(ev: u64, evento: &rtti::ReferenciaDoArgumento) {
+    if ev == 0 { return; }
+    let [obj, bloco] = evento.handle();
+    let nome = crate::cname::resolve_cname(ev);
+    let args = [rtti::Arg::Handle(obj as *mut c_void, bloco as *mut c_void)];
+    let n = fire_event_args_by_hash(ev, &nome, &args);
+    crate::log_dev!("[cbs] evento '{nome}' com objeto entregue a {n} ouvinte(s)");
+}
+
 pub(crate) unsafe extern "C" fn tramp_cbs_dispatch_event(_c: *mut c_void, frame: *mut c_void, _out: *mut c_void, _rt: i64) {
-    use std::ffi::c_void;
     let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    // arg0 = ref<CallbackSystemEvent>: handle = (ptr, refcnt) — pegamos só o ptr
-    let obj_ptr = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    if obj_ptr.is_null() || !crate::memoria::is_readable(obj_ptr as *const c_void, 8) {
-        crate::log_dev!("[cbs] DispatchEvent: objeto null ou ilegível");
-        return;
-    }
-    // class_of: obj_vtable+0x08 = GetType(this) -> CClass* (já validado/provado, ganchos::is_readable
-    // + checagem de endereço-no-módulo embutidas). type_name_getname: CClass_vtable+0x10 =
-    // GetName() -> CName hash (idem, já provado em dezenas de call-sites).
-    let cls_ptr = rtti::class_of(obj_ptr);
-    if cls_ptr.is_null() {
-        crate::log_dev!("[cbs] DispatchEvent: class_of(objeto) falhou (vtable ilegível/fora do módulo)");
-        return;
-    }
-    let type_hash = rtti::type_name_getname(cls_ptr);
-    if type_hash == 0 {
-        crate::log_dev!("[cbs] DispatchEvent: type_name_getname(classe) devolveu 0");
-        return;
-    }
-    // Consulta o mapa type→event registrado por RegisterEvent
-    let ev_hash = EVENT_TYPE_MAP.lock().ok()
-        .and_then(|m| m.iter().find(|(t, _)| *t == type_hash).map(|(_, e)| *e));
-    match ev_hash {
-        Some(eh) if eh != 0 => {
-            let ev_name = crate::cname::resolve_cname(eh);
-            let n = fire_event_args_by_hash(eh, &ev_name, &[]);
-            crate::log_dev!("[cbs] DispatchEvent(type={type_hash:#018x} → '{}') → {n} callback(s)", ev_name);
-        }
-        _ => {
-            let type_name = crate::cname::resolve_cname(type_hash);
-            crate::log_dev!("[cbs] DispatchEvent: tipo '{type_name}' sem mapeamento (chamar RegisterEvent antes)");
-        }
+    let (_, evento) = rtti::read_params_consuming_retendo_ref(func, frame, 0, None);
+    let Some(evento) = evento else { return };
+    let tipo = rtti::type_name_getname(rtti::class_of(evento.objeto()));
+    let ev = EVENT_TYPE_MAP.lock().ok().and_then(|mapa| mapa.iter().find(|(t, _)| *t == tipo).map(|(_, e)| *e));
+    if let Some(ev) = ev {
+        entregar_evento(ev, &evento);
     }
 }
 
-/// `DispatchEventAs(eventName, eventObject: ref<CallbackSystemEvent>) -> Void` — PARCIALMENTE
-/// FUNCIONAL: dispara a `CALLBACKS` registry pelo NOME (via `fire_event_args_by_hash`, reusando o
-/// hash já lido, sem round-trip). O PAYLOAD do `eventObject` (campos do evento) não é marshallado
-/// pro alvo — só o disparo por nome funciona, igual ao `fire_event`/`fire_event_args` já provados.
 pub(crate) unsafe extern "C" fn tramp_cbs_dispatch_event_as(_c: *mut c_void, frame: *mut c_void, _out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let ev = args.first().map(|(v, _)| *v).unwrap_or(0);
-    let name = crate::cname::resolve_cname(ev);
-    let n = fire_event_args_by_hash(ev, &name, &[]);
-    crate::log_dev!(
-        "[cbs] CallbackSystem.DispatchEventAs(event '{name}') -> disparou por NOME ({n} callback(s); payload do eventObject não marshallado)"
-    );
+    let (args, evento) = rtti::read_params_consuming_retendo_ref(current_native_func(), frame, 1, None);
+    if let (Some((ev, _)), Some(evento)) = (args.first(), evento) {
+        entregar_evento(*ev, &evento);
+    }
 }
 
 pub unsafe fn register_callbacksystem(reg: &Registry) -> String {
@@ -2376,18 +2405,20 @@ pub unsafe fn register_callbacksystemtarget(reg: &Registry) -> String {
 /// desregistrado não tem estado: o alvo não entra e não ganha a referência forte.
 pub(crate) unsafe extern "C" fn tramp_csh_add_target(c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let target_arg = args.first().map(|(v, _)| *v).unwrap_or(0);
+    let (_, alvo) = rtti::read_params_consuming_retendo_ref(func, frame, 0, None);
+    let target_arg = alvo.as_ref().map_or(0, |r| r.objeto() as u64);
     let mut found = false;
     if !c.is_null() && target_arg != 0 {
         if let Ok(mut states) = HANDLER_STATES.lock() {
             if let Some((_, st)) = states.iter_mut().rev().find(|(p, _)| *p == c as usize) {
                 if !st.targets.contains(&(target_arg as usize)) {
+                    st.com_filtro = true;
                     st.targets.push(target_arg as usize);
-                    // fix 2026-08-12: retenção forte p/ a cópia de vida longa em `targets` — sem
-                    // isso o único dono forte é o `ref<>` temporário do argumento (ver doc de
-                    // `retain_strong_ref_leaked`, mesma causa-raiz das factories de EntityTarget).
-                    retain_strong_ref_leaked(target_arg as *mut c_void);
+                    if let Some(referencia) = alvo {
+                        if !st.alvos_retidos.iter().any(|r| r.objeto() == referencia.objeto()) {
+                            st.alvos_retidos.push(referencia);
+                        }
+                    }
                 }
                 found = true;
             }
@@ -2401,14 +2432,14 @@ pub(crate) unsafe extern "C" fn tramp_csh_add_target(c: *mut c_void, frame: *mut
 /// remove `target` da lista (se presente), devolve `self` (mesmo padrão de `AddTarget`).
 pub(crate) unsafe extern "C" fn tramp_csh_remove_target(c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let target_arg = args.first().map(|(v, _)| *v).unwrap_or(0);
+    let (_, alvo) = rtti::read_params_consuming_retendo_ref(func, frame, 0, None);
+    let target_arg = alvo.as_ref().map_or(0, |r| r.objeto() as usize);
     if !c.is_null() && target_arg != 0 {
-        if let Ok(mut states) = HANDLER_STATES.lock() {
-            if let Some((_, st)) = states.iter_mut().rev().find(|(p, _)| *p == c as usize) {
-                st.targets.retain(|t| *t != target_arg as usize);
-            }
-        }
+        let _retirado = HANDLER_STATES.lock().ok().and_then(|mut states| {
+            let (_, st) = states.iter_mut().rev().find(|(p, _)| *p == c as usize)?;
+            st.targets.retain(|t| *t != target_arg);
+            st.soltar_alvo(target_arg)
+        });
     }
     crate::log_dev!("[csh] CallbackSystemHandler.RemoveTarget(target={target_arg:#x}) on {c:p}");
     rtti::make_handle(out, c); // encadeamento: devolve self via handle REAL (2026-07-18, ver ADDR_HANDLE_CTOR em rtti.rs — reusa/incrementa o bloco JÁ existente do próprio `c`)
@@ -2467,11 +2498,7 @@ pub(crate) unsafe extern "C" fn tramp_csh_unregister(c: *mut c_void, _frame: *mu
     crate::log_dev!("[csh] CallbackSystemHandler.Unregister() on {c:p} — removeu {removed_cb} entrada(s) de CALLBACKS");
 }
 
-/// `HasTarget(target: ref<CallbackSystemTarget>) -> Bool` — BWMS-ONLY (adicionado 2026-07-18 pra tornar o "filtro de target" testável/observável): devolve
-/// `true` se `target` está na lista adicionada via `AddTarget` (ou se a lista está vazia — "sem
-/// filtro" aceita qualquer alvo, mesmo esquema documentado em `HandlerState`). Prova, por chamada
-/// de método REAL (não só leitura de estado interno), que `AddTarget`/`RemoveTarget` mutam um
-/// filtro genuíno e que ele DIFERENCIA alvos corretamente. Handler desregistrado não tem estado: `false`.
+/// Antes do primeiro filtro, o handler aceita qualquer alvo. Um filtro esgotado não aceita nenhum.
 pub(crate) unsafe extern "C" fn tramp_csh_has_target(c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
     let args = rtti::read_params_consuming(func, frame);
@@ -2480,7 +2507,7 @@ pub(crate) unsafe extern "C" fn tramp_csh_has_target(c: *mut c_void, frame: *mut
     if !c.is_null() {
         if let Ok(states) = HANDLER_STATES.lock() {
             if let Some((_, st)) = states.iter().rev().find(|(p, _)| *p == c as usize) {
-                has = st.targets.is_empty() || st.targets.contains(&(target_arg as usize));
+                has = (!st.com_filtro && st.targets.is_empty()) || st.targets.contains(&(target_arg as usize));
             }
         }
     }
@@ -2748,7 +2775,7 @@ pub(crate) unsafe fn classe_do_vptr(vt: u64) -> Option<u64> {
 mod testes {
     use super::{
         atualizar_eventos_de_entidade, desativar_hooks_sem_ouvinte, desregistrar_handler, evento_mapeado, fire_event_args_by_hash, grupo_do_evento,
-        handler_registrado, has_listener_for, itens_do_disparo, ouvinte_vivo, registrar_handler, registrar_pela_via_global, tirar_ouvinte_do_evento,
+        handler_registrado, has_listener_for, itens_do_disparo, ouvinte_vivo, registrar_ouvinte, registrar_pela_via_global, tirar_ouvinte_do_evento,
         varrer_handlers_da_sessao, HandlerState, CALLBACKS, EVENTOS_DO_PIPELINE, GRUPOS_DE_EVENTO, HANDLER_STATES, OUVINTES, PIPELINE_ARMADOS,
         STATIC_CALLBACKS, TESTES_DE_CALLBACKS_EM_SERIE,
     };
@@ -2785,6 +2812,58 @@ mod testes {
     // `ativar_hooks_do_evento` volta sem tocar o binário do jogo. O ouvinte já está em `OUVINTES` com bloco 0: o `ouvinte_segura` só soma, sem o
     // construtor de handle do motor, que offline não existe.
     #[test]
+    fn sem_objeto_nao_vira_inscricao_global() {
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        let evento = cname("Bwms/RegistroSemObjeto");
+        let alvo = 0x7e57_0027_0000usize;
+        let resultado = unsafe { registrar_ouvinte(evento, alvo, 17, Some((0, HandlerState::default()))) };
+        assert_eq!(resultado, None);
+        assert!(!super::guardar_estatico(evento, "Teste".into(), "Ouvir".into(), 0, HandlerState::default()));
+        assert!(itens_do_disparo(evento).expect("instâncias").is_empty());
+        assert!(super::estaticos_do_disparo(evento).expect("estáticos").is_empty());
+        assert!(unsafe { crate::rtti::ReferenciaDoArgumento::do_objeto(std::ptr::null_mut()) }.is_none());
+    }
+
+    #[test]
+    fn disparo_em_andamento_segura_o_handler_ate_sair_da_funcao() {
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        let evento = cname("Bwms/VidaDoRegistro");
+        let objeto = Box::new(1u64);
+        let id = (&*objeto as *const u64) as usize;
+        let bloco = [AtomicU32::new(1), AtomicU32::new(1)];
+        let h = unsafe { crate::rtti::ReferenciaDoArgumento::reter([id as u64, bloco.as_ptr() as u64]) }.expect("objeto");
+        let dono = std::sync::Arc::new(h);
+        let fraco = std::sync::Arc::downgrade(&dono);
+        let estado = HandlerState::com_dono(false, &dono);
+        assert!(super::guardar_estatico(evento, "Teste".into(), "Ouvir".into(), id, estado));
+        drop(dono);
+        let em_curso = super::estaticos_do_disparo(evento).expect("entrega");
+        assert_eq!(em_curso.len(), 1);
+        assert_eq!(unsafe { desregistrar_handler(id) }, 1);
+        assert!(!handler_registrado(id));
+        assert_eq!(fraco.strong_count(), 1);
+        assert_eq!(bloco[0].load(Ordering::SeqCst), 2);
+        drop(em_curso);
+        assert_eq!(fraco.strong_count(), 0);
+        assert_eq!(bloco[0].load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn alvo_removido_devolve_a_referencia_uma_so_vez() {
+        let obj = Box::new(1u64);
+        let id = (&*obj as *const u64) as usize;
+        let bloco = [AtomicU32::new(1), AtomicU32::new(1)];
+        let mut st = HandlerState::default();
+        let alvo = unsafe { crate::rtti::ReferenciaDoArgumento::reter([id as u64, bloco.as_ptr() as u64]) }.expect("objeto");
+        st.alvos_retidos.push(alvo);
+        assert!(st.soltar_alvo(id + 8).is_none());
+        let removido = st.soltar_alvo(id).expect("alvo retido");
+        assert!(st.soltar_alvo(id).is_none());
+        drop(removido);
+        assert_eq!(bloco[0].load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn registro_pela_via_global_mapeia_o_nome_e_ativa_o_evento() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
         let (alvo, f, ev) = (0x7e57_0004_0000usize, cname("OnBwmsTesteGlobal"), cname("Bwms/TesteAtivos"));
@@ -2814,13 +2893,99 @@ mod testes {
     // lê o estado por `itens_do_disparo` e sai do `Once` por `desregistrar_handler`: a entrada sem handler não pega o alvo nem o `Once` do outro, e
     // fica.
     #[test]
+    fn estaticos_e_ouvintes_respeitam_o_fim_da_sessao_e_o_cancelamento() {
+        use super::{estaticos_do_disparo, guardar_estatico, remover_estaticos};
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        let evento = cname("BWMS/FimTeste");
+        let h = [0x7e57_0013_0100, 0x7e57_0013_0200, 0x7e57_0013_0300, 0x7e57_0013_0400];
+        for (i, nome) in ["NaSessao", "Persistente", "Unica", "Outro"].into_iter().enumerate() {
+            assert!(guardar_estatico(evento, "Teste".into(), nome.into(), h[i], HandlerState::novo(i != 0)));
+        }
+        assert_eq!(estaticos_do_disparo(evento).expect("estáticos").len(), 4);
+        assert_eq!(unsafe { desregistrar_handler(h[2]) }, 1);
+        assert_eq!(unsafe { desregistrar_handler(h[2]) }, 0);
+        assert_eq!(remover_estaticos(evento, "Teste", Some("Outro")), 1);
+        assert_eq!(remover_estaticos(evento, "Outra", None), 0);
+        assert_eq!(unsafe { varrer_handlers_da_sessao() }, 1);
+        let restantes = estaticos_do_disparo(evento).expect("estático persistente");
+        assert_eq!(restantes, [("Teste".to_string(), "Persistente".to_string(), h[1], Vec::new(), 0, None)]);
+        assert_eq!(remover_estaticos(evento, "Teste", None), 1);
+        assert!(h.iter().all(|&id| !handler_registrado(id)));
+        assert!(estaticos_do_disparo(evento).expect("fim").is_empty());
+    }
+
+    #[test]
+    fn modo_persistente_preserva_apenas_o_registro_marcado() {
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        let alvo = 0x7e57_0014_0100;
+        let registros = [0x7e57_0014_0200, 0x7e57_0014_0300];
+        let ev = cname("Bwms/TestePersistente");
+        OUVINTES.lock().expect("ouvintes").push((alvo, 0, 0));
+        for (i, &id) in registros.iter().enumerate() {
+            assert_eq!(unsafe { registrar_ouvinte(ev, alvo, 17, Some((id, HandlerState::novo(i == 1)))) }, Some(ev));
+        }
+        assert_eq!(unsafe { varrer_handlers_da_sessao() }, 1);
+        assert!(!handler_registrado(registros[0]));
+        assert!(handler_registrado(registros[1]));
+        assert_eq!(unsafe { desregistrar_handler(registros[1]) }, 1);
+        assert!(!OUVINTES.lock().expect("ouvintes").iter().any(|e| e.0 == alvo));
+    }
+
+    #[test]
+    fn uma_vez_por_alvo_preserva_filtro_vazio_e_restaura_apenas_na_falha() {
+        use super::{Entrega, FiltroDoEvento::*};
+        let mut st = HandlerState { targets: vec![11, 22], com_filtro: true, ..HandlerState::default() };
+        assert_eq!(st.reservar(2, Recusado), None);
+        assert_eq!(st.reservar(2, Livre), None);
+        let primeira = st.reservar(2, Alvo(11)).expect("primeiro alvo");
+        assert_eq!(primeira, Entrega::PorAlvo { alvo: 11, indice: 0 });
+        assert_eq!(st.targets, [22]);
+        assert_eq!(st.reservar(2, Alvo(11)), None);
+        st.devolver(primeira);
+        assert_eq!(st.targets, [11, 22]);
+        assert!(st.reservar(2, Alvo(22)).is_some());
+        assert!(st.reservar(2, Alvo(11)).is_some());
+        assert_eq!(st.reservar(2, Livre), None);
+        assert!(!st.disponivel());
+        st.targets.push(33);
+        assert!(st.disponivel());
+        assert_eq!(st.reservar(0, Alvo(33)), Some(Entrega::Normal));
+        assert_eq!(st.targets, [33]);
+    }
+
+    #[test]
+    fn entrega_unica_aceita_um_so_dos_despachos_concorrentes() {
+        use super::{devolver_entrega, reservar_entrega, Entrega, FiltroDoEvento::*};
+        let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
+        for modo in [1, 2] {
+            let h = 0x7e57_0010_0000;
+            let estado = HandlerState { run_mode: modo, ..HandlerState::default() };
+            HANDLER_STATES.lock().expect("handlers").push((h, estado));
+            let barreira = std::sync::Barrier::new(8);
+            let aceitos = std::thread::scope(|s| {
+                let tentativas: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                    barreira.wait();
+                    reservar_entrega(h, modo, Livre)
+                })).collect();
+                tentativas.into_iter().filter_map(|t| t.join().expect("despacho")).collect::<Vec<_>>()
+            });
+            assert_eq!(aceitos, [Entrega::Unica]);
+            assert_eq!(reservar_entrega(h, modo, Livre), None);
+            devolver_entrega(h, Entrega::Unica);
+            assert_eq!(reservar_entrega(h, modo, Livre), Some(Entrega::Unica));
+            HANDLER_STATES.lock().expect("handlers").retain(|e| e.0 != h);
+            assert_eq!(reservar_entrega(h, modo, Livre), None);
+        }
+    }
+
+    #[test]
     fn entrada_sem_handler_nao_herda_o_estado_de_outro_handler() {
         let _serie = TESTES_DE_CALLBACKS_EM_SERIE.lock().unwrap_or_else(PoisonError::into_inner);
         let (alvo, handler, alvo_do_handler) = (0x7e57_0005_0000usize, 0x7e57_0006_0000usize, 0x7e57_0007_0000usize);
         let (ev, f) = (cname("Bwms/TesteOnce"), cname("OnBwmsTesteOnce"));
         OUVINTES.lock().expect("ouvintes").push((alvo, 0, 2));
         CALLBACKS.lock().expect("callbacks").extend([(ev, alvo, f, 0), (ev, alvo, f, handler)]);
-        let st = HandlerState { targets: vec![alvo_do_handler], run_mode: 1, lifetime: 0 };
+        let st = HandlerState { targets: vec![alvo_do_handler], run_mode: 1, ..HandlerState::default() };
         HANDLER_STATES.lock().expect("handlers").push((handler, st));
         let lidos = itens_do_disparo(ev);
         let tiradas = unsafe { desregistrar_handler(handler) };
@@ -2832,7 +2997,7 @@ mod testes {
         HANDLER_STATES.lock().expect("handlers").retain(|e| e.0 != handler);
         assert_eq!(
             lidos,
-            Some(vec![(alvo, f, 0, vec![], 0), (alvo, f, handler, vec![alvo_do_handler], 1)]),
+            Some(vec![(alvo, f, 0, vec![], 0, None), (alvo, f, handler, vec![alvo_do_handler], 1, None)]),
             "a entrada sem handler vai sem alvo e sem Once; a do handler leva o Once e o alvo"
         );
         assert_eq!(tiradas, 1);
@@ -2854,7 +3019,7 @@ mod testes {
         OUVINTES.lock().expect("ouvintes").extend([(alvo, 0, 1), (alvo2, 0, 1)]);
         let base = HANDLER_STATES.lock().expect("handlers").len();
         let alvo_de = |i: usize| if i == 2 || i == 3 { alvo2 } else { alvo };
-        let aceitos: Vec<Option<u64>> = h.iter().enumerate().map(|(i, &hi)| unsafe { registrar_handler(ev, alvo_de(i), f(i), hi) }).collect();
+        let aceitos: Vec<Option<u64>> = h.iter().enumerate().map(|(i, &hi)| unsafe { registrar_ouvinte(ev, alvo_de(i), f(i), Some((hi, HandlerState::novo(false)))) }).collect();
         let registrados_no_inicio: Vec<bool> = h.iter().map(|&hi| handler_registrado(hi)).collect();
         // `SetLifetime(Forever)` em h6 e h7: o corpo do trampolim só grava o campo.
         for (p, st) in HANDLER_STATES.lock().expect("handlers").iter_mut() {
@@ -2910,8 +3075,8 @@ mod testes {
             (outro, alvo, f, de_outro_evento),
         ]);
         HANDLER_STATES.lock().expect("handlers").extend([
-            (com_estado, HandlerState { targets: vec![alvo_do_handler], run_mode: 1, lifetime: 0 }),
-            (de_outro_evento, HandlerState { targets: vec![], run_mode: 0, lifetime: 0 }),
+            (com_estado, HandlerState { targets: vec![alvo_do_handler], run_mode: 1, ..HandlerState::default() }),
+            (de_outro_evento, HandlerState::default()),
         ]);
         let copia = itens_do_disparo(ev);
         for (p, st) in HANDLER_STATES.lock().expect("handlers").iter_mut() {
@@ -2923,7 +3088,7 @@ mod testes {
         let sem_ouvinte = itens_do_disparo(cname("Bwms/TesteCopiaVazio"));
         CALLBACKS.lock().expect("callbacks").retain(|e| e.1 != alvo);
         HANDLER_STATES.lock().expect("handlers").retain(|e| e.0 != com_estado && e.0 != de_outro_evento);
-        assert_eq!(copia, Some(vec![(alvo, f, 0, vec![], 0), (alvo, f, com_estado, vec![alvo_do_handler], 1)]));
+        assert_eq!(copia, Some(vec![(alvo, f, 0, vec![], 0, None), (alvo, f, com_estado, vec![alvo_do_handler], 1, None)]));
         assert_eq!(sem_ouvinte, Some(vec![]));
     }
 
@@ -3032,12 +3197,12 @@ mod testes {
             desativar_hooks_sem_ouvinte();
             let sem_global = bits();
             let estatico = crate::diagnostico::registrar_callback_estatico(nome, "TestePipeline", "OnEvento").then(bits);
-            STATIC_CALLBACKS.lock().expect("estáticos").retain(|(e, _, _)| *e != ev);
+            STATIC_CALLBACKS.lock().expect("estáticos").retain(|(e, _, _, _)| *e != ev);
             desativar_hooks_sem_ouvinte();
             let sem_estatico = bits();
             // `lifetime` 0 (`Session`): sai na varredura.
             let handler = 0x7e57_0012_0000usize + k * 0x10;
-            let de_handler = unsafe { registrar_handler(ev, alvo, f, handler) }.map(|_| bits());
+            let de_handler = unsafe { registrar_ouvinte(ev, alvo, f, Some((handler, HandlerState::novo(false)))) }.map(|_| bits());
             let entregues = unsafe { fire_event_args_by_hash(cname("Session/End"), "Session/End", &[]) };
             let depois_do_session_end = (bits(), handler_registrado(handler));
             lidos.push((global, tiradas, sem_global, estatico, sem_estatico, de_handler, entregues, depois_do_session_end));

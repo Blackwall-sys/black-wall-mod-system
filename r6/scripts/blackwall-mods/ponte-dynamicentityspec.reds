@@ -1,30 +1,3 @@
-// -----------------------------------------------------------------------------
-// DynamicEntitySpec
-// -----------------------------------------------------------------------------
-//
-// Companion struct do `DynamicEntitySystem`, no MESMO template estrutural do irmão `StaticEntitySpec`
-// (`ponte-staticentityspec.reds`, FECHADO 2026-08-15): a investigação de 2026-08-19 (offline)
-// confirmou que é a MESMA receita (`extends IScriptable` direto, mesmo registry-Rust-
-// por-ponteiro, mesmo `Vector4`/`Quaternion`-como-parâmetro já resolvido, mesmo idioma Count+ByIndex
-// pra tags) — só com 12 campos em vez de 6:
-//
-//   Red::TweakDBID            recordID;       // NOVO
-//   Red::RaRef<>              templatePath;   // igual StaticEntitySpec (ResRef)
-//   uint64_t                  templateHash;   // NOVO
-//   Red::CName                appearanceName; // igual
-//   Red::Vector4               position;       // igual
-//   Red::Quaternion            orientation;    // igual
-//   bool                      persistState;   // NOVO
-//   bool                      persistSpawn;   // NOVO
-//   bool                      alwaysSpawned;  // NOVO
-//   bool                      spawnInView;    // NOVO
-//   Red::DynArray<Red::CName> tags;           // igual
-//   bool                      active;         // NOVO
-//
-// `IsRecord()`/`IsTemplate()`/`PrepareForSaving()`/`RestoreAfterLoading()` (métodos C++ inline,
-// não `RTTI_METHOD`) ficam FORA de escopo — mesma decisão de design do `StaticEntitySpec`
-// (Create+Setters/Getters em vez de campos `native let` diretos).
-
 public native class DynamicEntitySpec extends IScriptable {
     public static native func Create() -> ref<DynamicEntitySpec>
 

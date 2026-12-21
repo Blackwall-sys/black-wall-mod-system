@@ -17,6 +17,10 @@ pub(crate) const SPAWN_FROM_LOCAL_PROLOGO: u32 = 0xa9bc_5ff8;
 pub(crate) const SPAWN_FROM_EXTERNAL_VM: u64 = 0x1_0435_424c;
 pub(crate) const SPAWN_FROM_EXTERNAL_PROLOGO: u32 = 0xd101_43ff;
 
+/// `FindExternalLibrary(origem, caminho)` devolve o Handle da biblioteca em x8, inclusive na consulta que monta o proxy.
+pub(crate) const BUSCAR_BIBLIOTECA_EXTERNA_VM: u64 = 0x1_0435_3edc;
+pub(crate) const BUSCAR_BIBLIOTECA_EXTERNA_PROLOGO: u32 = 0xa9bb_67fa;
+
 /// `InkWidgetLibrary::AsyncSpawnFromLocal(biblioteca, info, item, flag) -> bool`: acha o item pelo nome e passa o `info` (a função da entrega:
 /// tabela de ops em `+0x20`, guarda inline ou em `[info]` pelo `+0x30`) ao `AsyncSpawnFromDefPack` (`0x10431d76c`).
 /// Item sem esse nome: devolve 0 sem efeito. O prólogo é o `stp x26, x25, [sp, #-0x50]!`.

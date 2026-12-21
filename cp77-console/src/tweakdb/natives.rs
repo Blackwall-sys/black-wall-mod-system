@@ -105,90 +105,77 @@ pub(crate) unsafe extern "C" fn tramp_get_record_by_index(_c: *mut c_void, frame
     write_handle_ret(out, instance as u64);
 }
 
-/// `GetRecords<R>() -> array<ref<R>>` — 2026-08-10 (cont.188), a peça final que
-/// faltava do item (GetFlat/GetRecordCount/GetRecordByIndex já fechados, cont.163/169). Composição
-/// de `get_records_of_class` (já provado) + o MESMO layout de elemento 16 bytes (`{instance,
-/// refCount}`) já usado por `dynarray_push_handle16`/`AddComponent` — a novidade real aqui é o
-/// RETORNO ser um `array<T>` inteiro, nunca tentado antes neste projeto (toda native anterior
-/// devolve escalar/handle único). Cabe no MESMO sret de 16 bytes (`out`) que `write_handle_ret`
-/// já usa — um DynArray header É 16 bytes (`entries:ptr@0, cap:u32@8, size:u32@12`), a MESMA forma
-/// já lida (não só escrita) em `get_flat_array_u64_by_id`/etc. Buffer alocado via `rtti::pool_alloc`
-/// (mesma via de `dynarray_push_ptr`/`CreateScriptedBitfield`, já provada). `limit` protege contra
-/// alocar um array gigante sem querer (classes com milhares de records).
+/// `BwmsGetRecordsArray` também roda no menu, quando ScriptableTweak.OnApply ainda não tem um player.
 pub(crate) unsafe extern "C" fn tramp_records_da_classe(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
     let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let class_name = strings.first().cloned().flatten().unwrap_or_default();
-    // ACHADO (cont.188, 1ª tentativa deu ArraySize=0): o `limit` de `get_records_of_class` é um
-    // corte de NÓS VISITADOS na tabela inteira (193354 nós), não um teto de RESULTADOS — passar o
-    // `out_cap` do redscript direto ali faz escanear só os primeiros N nós (quase sempre 0 matches
-    // da classe pedida, que estão espalhados pelo hash). Fix: sempre escaneia a tabela INTEIRA
-    // (5_000_000, mesmo valor já usado por `tramp_get_record_count`/`tramp_get_record_by_index`) e
-    // só DEPOIS corta a saída pro `out_cap` pedido pelo redscript.
-    let out_cap = args.get(1).map(|(v, _)| *v as i32).unwrap_or(0).max(0) as usize;
-    let mut n: usize = 0;
-    let mut entries_ptr: *mut c_void = std::ptr::null_mut();
-    // 2ª TENTATIVA (cont.189): a 1ª (pool_alloc puro, sem trailer) crashou reproduzivelmente no
-    // teardown do array LOCAL (ver proofs/..-CRASH-NAO-FECHADO.log). Hipótese: falta o "trailer de
-    // allocator-vft" que `mkarr`/`set_flat_array_u64` já usam pra arrays TweakDB-flat (mas esses
-    // nunca são expostos como variável LOCAL sujeita a release de escopo). Fix testado aqui:
-    // pega o trailer EMPRESTADO de um DynArray<Handle<T>> REAL e vivo — `Entity+0xA0`
-    // (ComponentsStorage.components do player, já confirmado real/gerenciado pelo motor,
-    // cont.186/187) — mesmo stride de 16 bytes/elemento do nosso array de handles.
-    let alloc_vft: u64 = {
-        let player = crate::current_player();
-        if rtti::sane(player) {
-            let arr = (player as *mut u8).add(0xA0) as *const c_void;
-            if crate::memoria::is_readable(arr, 0x10) {
-                let d_entries = rd_u64(arr, 0x00);
-                let d_cap = core::ptr::read_unaligned((arr as *const u8).add(0x08) as *const u32);
-                if d_cap > 0 && d_entries != 0 {
-                    let tr = (d_entries + d_cap as u64 * 16 + 7) & !7;
-                    if crate::memoria::is_readable(tr as *const c_void, 8) { rd_u64(tr as *const c_void, 0) } else { 0 }
-                } else {
-                    0
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    };
-    // Sem alocador emprestado (menu principal, V ainda não existe), array vazio: o motor solta o array pela palavra depois dos
-    // `cap` elementos, e com 0 ali o teardown do escopo cai (SIGSEGV 2/2, bwms-leitura-de-records.reds). Com cap 0 não solta nada.
-    if out_cap > 0 && alloc_vft != 0 {
-        if let (Some(t), Some(reg)) = (crate::tweakdb::singleton(), crate::rtti::Registry::obtain()) {
-            if let Some(records) = crate::tweakdb::get_records_of_class(t, &reg, &class_name, 5_000_000) {
-                n = records.len().min(out_cap);
-                if n > 0 {
-                    // buffer = n slots de 16B (handle) + 1 slot de 8B (trailer vft), alinhado —
-                    // mesma forma de `set_flat_array_u64_by_id` (elems+trailer), stride diferente.
-                    let total = n * 16 + 8;
-                    let buf = rtti::pool_alloc(total, 8) as *mut u8;
-                    if !buf.is_null() {
-                        for (i, (_, ptr)) in records.iter().take(n).enumerate() {
-                            let slot = buf.add(i * 16);
-                            core::ptr::write_unaligned(slot as *mut u64, *ptr as u64);
-                            core::ptr::write_unaligned(slot.add(8) as *mut u64, 0u64); // refCount=null, "raw"
-                        }
-                        core::ptr::write_unaligned(buf.add(n * 16) as *mut u64, alloc_vft);
-                        entries_ptr = buf as *mut c_void;
-                    } else {
-                        n = 0;
-                    }
-                }
+    if out.is_null() {
+        return;
+    }
+    let classe = strings.first().and_then(|s| s.as_deref()).unwrap_or_default();
+    let limite = args.get(1).map_or(0, |(v, _)| (*v as i32).max(0) as usize);
+    let mut array = [0u64; 2];
+    if limite > 0 {
+        if let (Some(t), Some(reg)) = (crate::tweakdb::singleton(), Registry::obtain()) {
+            // O limite da busca conta nós visitados, inclusive de outras classes.
+            if let Some(records) = crate::tweakdb::get_records_of_class(t, &reg, classe, 5_000_000) {
+                array = array_de_records(&records, limite, |out, n| {
+                    crate::jogo::listas::reservar(out, n, 16, 8, std::ptr::null());
+                });
             }
         }
     }
-    crate::log_dev!(
-        "[getrecordsarr] '{class_name}' out_cap={out_cap} -> {n} elementos (entries={entries_ptr:p} alloc_vft={alloc_vft:#x})"
-    );
-    // DynArray header de 16 bytes: entries(8) + capacity(u32) + size(u32). Cap==size (buffer
-    // exato, sem slack) — array só-leitura do lado redscript, não precisa de espaço de grow.
-    core::ptr::write_unaligned(out as *mut u64, entries_ptr as u64);
-    core::ptr::write_unaligned((out as *mut u8).add(8) as *mut u32, n as u32);
-    core::ptr::write_unaligned((out as *mut u8).add(12) as *mut u32, n as u32);
+    crate::log_dev!("[getrecordsarr] '{classe}' limite={limite} -> {} elementos", array[1] >> 32);
+    out.cast::<[u64; 2]>().write_unaligned(array);
+}
+
+unsafe fn array_de_records(
+    records: &[(u64, *mut c_void)],
+    limite: usize,
+    reservar: impl FnOnce(*mut c_void, u32),
+) -> [u64; 2] {
+    let n = records.len().min(limite);
+    let mut array = [0u64; 2];
+    if n == 0 {
+        return array;
+    }
+    // Com o cabeçalho zerado, o motor escolhe o alocador padrão e grava o trailer usado na liberação.
+    reservar(array.as_mut_ptr().cast(), n as u32);
+    if array[0] == 0 || (array[1] as u32) < n as u32 {
+        return [0; 2];
+    }
+    let entries = array[0] as *mut [u64; 2];
+    for (i, (_, instancia)) in records.iter().take(n).enumerate() {
+        // Os registros pertencem ao TweakDB. O array possui só o buffer de handles.
+        entries.add(i).write_unaligned([*instancia as u64, 0]);
+    }
+    array[1] |= (n as u64) << 32;
+    array
+}
+
+#[cfg(test)]
+mod teste_array_de_records {
+    use super::array_de_records;
+    use std::ffi::c_void;
+
+    #[test]
+    fn records_podem_ser_listados_antes_de_criar_o_player() {
+        let records = [(11, 0x1000 as *mut c_void), (22, 0x2000 as *mut c_void), (33, 0x3000 as *mut c_void)];
+        let mut memoria = [0xCAFEu64; 7]; // 3 handles mais o trailer do alocador.
+        let array = unsafe {
+            array_de_records(&records, 2, |out, n| {
+                let header = &mut *out.cast::<[u64; 2]>();
+                assert_eq!(*header, [0; 2]);
+                assert_eq!(n, 2);
+                *header = [memoria.as_mut_ptr() as u64, 3];
+            })
+        };
+        assert_eq!(array, [memoria.as_ptr() as u64, 3 | (2 << 32)]);
+        assert_eq!(memoria, [0x1000, 0, 0x2000, 0, 0xCAFE, 0xCAFE, 0xCAFE]);
+
+        let vazia = unsafe { array_de_records(&records, 0, |_, _| panic!("lista vazia não precisa de buffer")) };
+        assert_eq!(vazia, [0; 2]);
+    }
 }
 
 pub(crate) unsafe fn registrar_leitura_de_flats_e_records(reg: &Registry, proto: *mut c_void) {
@@ -725,7 +712,15 @@ pub unsafe fn register_tweakdbbatch(reg: &Registry) -> String {
 
 /// Registro do TweakDB pelo id (`Handle`, strong +1), como o `0x10201eaec` sem a checagem de classe.
 pub(crate) unsafe fn a9_registro(id: u64) -> [u64; 2] {
-    let tdb: unsafe extern "C" fn() -> u64 = std::mem::transmute(crate::rebase(crate::jogo::itens::TWEAKDB_VM));
-    chamar_sret_handle(crate::jogo::itens::TWEAKDB_REGISTRO_VM, tdb(), id)
+    let endereco = crate::rebase(crate::jogo::itens::TWEAKDB_VM);
+    if endereco.is_null() {
+        return [0; 2];
+    }
+    let tdb: unsafe extern "C" fn() -> u64 = std::mem::transmute(endereco);
+    let tdb = tdb();
+    if tdb == 0 {
+        return [0; 2];
+    }
+    chamar_sret_handle(crate::jogo::itens::TWEAKDB_REGISTRO_VM, tdb, id)
 }
 

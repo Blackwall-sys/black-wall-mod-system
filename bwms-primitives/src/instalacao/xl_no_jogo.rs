@@ -28,9 +28,9 @@
 //! ele não mexe na ordem dos textos.
 
 use crate::instalacao::localizacao::{e_idioma_conhecido, CODIGOS};
-use crate::instalacao::xl::XlFile;
+use crate::instalacao::xl::{ChunkMask, GarmentOverrideTag, XlFile};
 use crate::json::{self, Valor};
-use std::collections::HashSet;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::{Path, PathBuf};
 
 /// A pasta dos `.json`, relativa ao jogo: dentro da `BWMS-Mods` que o `cp77-console` (`mods_do_usuario::pasta_nativa`) espelha.
@@ -43,7 +43,8 @@ const NIVEL: &str = "xl";
 pub const TETO_DE_CONFIGS: usize = 200;
 
 /// As seções que vão ao jogo, com a chave do relatório da `Mods/`.
-pub const SECOES_NO_JOGO: [&str; 2] = ["localization.onscreens", "factories"];
+pub const SECOES_NO_JOGO: [&str; 3] = ["localization.onscreens", "factories", "overrides.tags"];
+pub const CONFIG_TAGS_DE_ROUPA: &str = "archive/Mac/mod/BWMS-Mods/xl/bwms-garment-overrides.json";
 
 /// O `EnabledMods.json` do jogo, relativo à home: a lista das pastas do mod.io que o `0x101cbd304` varre depois de `archive/mac/mod`
 /// (`GameModService` `vt+0x178` = `0x101d191fc`, lido em `0x101d33310`).
@@ -52,7 +53,7 @@ pub const ENABLED_MODS: &str = "Library/Application Support/CD Projekt Red/Cyber
 /// Uma config que o jogo lê: o `.json` de um `.xl` da `Mods/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigDoJogo {
-    /// O `.xl` de origem.
+    /// O `.xl` de origem. Para tags de roupa, as origens ficam no plano.
     pub xl: PathBuf,
     /// Onde o `.json` fica, relativo ao jogo.
     pub destino: PathBuf,
@@ -71,6 +72,7 @@ impl ConfigDoJogo {
         match secao {
             "localization.onscreens" => !self.onscreens.is_empty(),
             "factories" => !self.factories.is_empty(),
+            "overrides.tags" => self.destino == Path::new(CONFIG_TAGS_DE_ROUPA),
             _ => false,
         }
     }
@@ -80,6 +82,8 @@ impl ConfigDoJogo {
 /// `factories` de um fica sem efeito (`PlanoDoJogo::factories_fora`, `csvs_fora_do_jogo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Motivo {
+    /// Na Steam 2.51, ter o JSON no disco não garante que o GetText receba as chaves.
+    Steam251,
     /// O jogo não tem `archive/Mac/`.
     SemPastaDoJogo,
     /// Mods do mod.io ligados com config de `localization` (nome da pasta de cada um).
@@ -105,6 +109,10 @@ impl Motivo {
         let lista = |v: &[String]| v.join(", ");
         let caminhos = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
         match self {
+            Motivo::Steam251 => (
+                "compatibilidade com os textos de mods na Steam 2.51".into(),
+                "mod text compatibility on Steam 2.51".into(),
+            ),
             Motivo::SemPastaDoJogo => (
                 "o jogo não tem a pasta archive/Mac; verifique a instalação do jogo".into(),
                 "the game has no archive/Mac folder; verify the game installation".into(),
@@ -135,13 +143,11 @@ impl Motivo {
             ),
             Motivo::CsvForaDoJogo(v) => (
                 format!(
-                    "{} não está em nenhum .archive da Mods, de archive/Mac/mod nem do mod.io ligado, e o jogo só registra factory de .csv que ele \
-                     carrega; reinstale o mod com o .archive que traz o .csv (se o .csv é do próprio jogo, nada a corrigir)",
+                    "{} não está em nenhum .archive carregado pelo jogo. Confira se o mod e suas dependências incluem esses arquivos.",
                     lista(v)
                 ),
                 format!(
-                    "{} is not in any .archive from Mods, archive/Mac/mod or an enabled mod.io mod, and the game only registers factories from .csv \
-                     files it loads; reinstall the mod with the .archive that has the .csv (if the .csv is the game's own, nothing to fix)",
+                    "{} is not in any .archive loaded by the game. Check whether the mod and its dependencies provide these files.",
                     lista(v)
                 ),
             ),
@@ -161,21 +167,46 @@ pub struct PlanoDoJogo {
     /// Cada `.xl` da `Mods/` que parseou, em ordem de caminho, com as chaves das seções que têm entrada (o `localization` dividido por grupo,
     /// `localization.onscreens`, `localization.subtitles`, ...): o relatório diz quem aplica cada uma.
     pub secoes: Vec<(PathBuf, Vec<String>)>,
+    /// Origens com pelo menos um componente entregue na config combinada de tags.
+    pub tags_de_roupa: Vec<PathBuf>,
+    /// Regras vencedoras, na mesma ordem da configuração nativa, para a ponte de roupa da Steam 2.51.
+    pub mascaras_de_roupa: Vec<GarmentOverrideTag>,
+    pub conflitos_de_tags: Vec<ConflitoDeTag>,
+    pub tags_em_outras_pastas: Vec<TagEmOutraPasta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflitoDeTag {
+    pub xl: PathBuf,
+    pub vencedor: PathBuf,
+    pub tag: String,
+    pub componente: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TagEmOutraPasta {
+    pub xl: PathBuf,
+    pub tag: String,
+    pub outra_config: String,
 }
 
 impl PlanoDoJogo {
     /// `xl` vai ao jogo com `secao` neste plano.
     pub fn no_jogo(&self, xl: &Path, secao: &str) -> bool {
+        if secao == "overrides.tags" {
+            return self.tags_de_roupa.iter().any(|p| p == xl);
+        }
         SECOES_NO_JOGO.contains(&secao) && self.configs.iter().any(|c| c.xl == xl && c.leva(secao))
     }
 
-    /// As configs do plano só com o `factories`, no mesmo destino: as que ficam no disco quando os textos voltam ao BWMS depois de o plano ter
-    /// sido gravado (tabelas que não gravaram). O `factories` não tem tabela, e sem o `.json` ficaria sem efeito.
-    pub fn so_factories(&self) -> Vec<ConfigDoJogo> {
+    /// Mantém as configurações sem tabela própria quando os textos voltam ao BWMS.
+    pub fn sem_textos(&self) -> Vec<ConfigDoJogo> {
         self.configs
             .iter()
-            .filter(|c| c.leva("factories"))
             .filter_map(|c| {
+                if c.onscreens.is_empty() {
+                    return Some(c.clone());
+                }
                 Some(ConfigDoJogo { conteudo: json_da_config(&[], &c.factories)?, onscreens: Vec::new(), ..c.clone() })
             })
             .collect()
@@ -251,6 +282,68 @@ pub fn json_da_config(onscreens: &[(String, Vec<String>)], factories: &[String])
     (!membros.is_empty()).then(|| format!("{{\n{}\n}}\n", membros.join(",\n")))
 }
 
+/// Combina antes de escrever para que a prioridade entre os .xl independa da ordem do diretório no jogo.
+fn config_tags_de_roupa(mods: &[(PathBuf, &XlFile)], plano: &mut PlanoDoJogo) {
+    let mut tags = BTreeMap::<&str, BTreeMap<&str, (&Path, ChunkMask)>>::new();
+    for (caminho, xl) in mods {
+        let mut entrou = false;
+        for tag in &xl.garment_overrides {
+            let componentes = tags.entry(&tag.tag).or_default();
+            for (nome, mascara) in &tag.components {
+                match componentes.entry(nome) {
+                    Entry::Vacant(vaga) => {
+                        vaga.insert((caminho, *mascara));
+                        entrou = true;
+                    }
+                    Entry::Occupied(vaga) => {
+                        let (vencedor, anterior) = vaga.get();
+                        if anterior == mascara {
+                            entrou = true;
+                        } else {
+                            plano.conflitos_de_tags.push(ConflitoDeTag {
+                                xl: caminho.clone(),
+                                vencedor: vencedor.to_path_buf(),
+                                tag: tag.tag.clone(),
+                                componente: nome.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if entrou {
+            plano.tags_de_roupa.push(caminho.clone());
+        }
+    }
+    let Some(xl) = plano.tags_de_roupa.first().cloned() else { return };
+    let mut entradas = Vec::with_capacity(tags.len());
+    for (tag, componentes) in tags {
+        let mut campos = Vec::with_capacity(componentes.len());
+        let mut ativos = Vec::with_capacity(componentes.len());
+        for (nome, (_, mascara)) in componentes {
+            let valor = if mascara.show {
+                let chunks: Vec<String> = (0..64).filter(|i| mascara.mask & (1u64 << i) != 0).map(|i| i.to_string()).collect();
+                format!("{{\"show\":[{}]}}", chunks.join(","))
+            } else {
+                // O parser nativo lê a máscara de exclusão pronta de uma string decimal.
+                json::texto(&mascara.mask.to_string())
+            };
+            campos.push(format!("{}:{valor}", json::texto(nome)));
+            ativos.push((nome.to_owned(), mascara));
+        }
+        plano.mascaras_de_roupa.push(GarmentOverrideTag { tag: tag.to_owned(), components: ativos });
+        entradas.push(format!("{}:{{{}}}", json::texto(tag), campos.join(",")));
+    }
+    let conteudo = format!("{{\"overrides\":{{\"tags\":{{{}}}}}}}\n", entradas.join(","));
+    plano.configs.insert(0, ConfigDoJogo {
+        xl,
+        destino: PathBuf::from(CONFIG_TAGS_DE_ROUPA),
+        conteudo,
+        onscreens: Vec::new(),
+        factories: Vec::new(),
+    });
+}
+
 /// O destino da config aplicada na posição `k` (0 = a 1ª): `k` níveis abaixo de `PASTA_DOS_JSON`, com `NNNN-<nome sem .xl>.json`, `NNNN` a
 /// posição do `.xl` na ordem de caminho da `Mods/` (1 = o que vence) com o mesmo número de dígitos para todos.
 fn destino(k: usize, posicao: usize, total: usize, xl: &Path) -> PathBuf {
@@ -261,7 +354,13 @@ fn destino(k: usize, posicao: usize, total: usize, xl: &Path) -> PathBuf {
     for _ in 0..k {
         p.push(NIVEL);
     }
-    p.push(format!("{posicao:0digitos$}-{sem_xl}.json"));
+    let arquivo = format!("{posicao:0digitos$}-{sem_xl}.json");
+    // O volume aceita 255 bytes por nome. A gravação usa ".<nome>.bwms-tmp" antes do rename.
+    if arquivo.len() + 10 <= 255 {
+        p.push(arquivo);
+    } else {
+        p.push(format!("{posicao:0digitos$}.json"));
+    }
     p
 }
 
@@ -329,18 +428,20 @@ pub fn planejar(mods: &[(PathBuf, &XlFile)], concorrentes: &Concorrentes, pasta_
         })
     });
     let configs = so_factories.chain(da_corrente).collect();
-    PlanoDoJogo { configs, motivo, factories_fora, secoes }
+    let mut plano = PlanoDoJogo { configs, motivo, factories_fora, secoes, ..PlanoDoJogo::default() };
+    if pasta_do_jogo {
+        config_tags_de_roupa(mods, &mut plano);
+    }
+    plano
 }
 
-/// Cada `.xl` de `plano` cujo `factories` tem `.csv` fora de `montados` (o hash de caminho de cada recurso dos `.archive` que o jogo monta pelo
-/// próprio carregador antes de ler as configs), com a lista: o `Configure` nativo os pula, e eles ficam sem efeito.
-pub fn csvs_fora_do_jogo(plano: &PlanoDoJogo, montados: &HashSet<u64>) -> Vec<(PathBuf, Motivo)> {
-    plano
-        .configs
+/// Os CSVs das configurações entregues que o depot não encontrou após a montagem dos archives.
+pub fn csvs_fora_do_jogo(factories: &[(PathBuf, Vec<String>)], mut existe: impl FnMut(u64) -> bool) -> Vec<(PathBuf, Motivo)> {
+    factories
         .iter()
-        .filter_map(|c| {
-            let fora: Vec<String> = c.factories.iter().filter(|f| !montados.contains(&crate::resource_path_hash(f))).cloned().collect();
-            (!fora.is_empty()).then(|| (c.xl.clone(), Motivo::CsvForaDoJogo(fora)))
+        .filter_map(|(xl, csvs)| {
+            let fora: Vec<String> = csvs.iter().filter(|f| !existe(crate::resource_path_hash(f))).cloned().collect();
+            (!fora.is_empty()).then(|| (xl.clone(), Motivo::CsvForaDoJogo(fora)))
         })
         .collect()
 }
@@ -454,8 +555,63 @@ pub fn concorrentes(game: &Path, home: Option<&Path>) -> Concorrentes {
     Concorrentes { modio, outras_pastas }
 }
 
+/// Origem de cada tag que também aparece num JSON que o motor lê fora da pasta gerada.
+pub(crate) fn tags_em_outras_pastas(
+    jogo: &Path, home: Option<&Path>, mods: &[(PathBuf, &XlFile)], plano: &PlanoDoJogo,
+) -> Vec<TagEmOutraPasta> {
+    let mut origens = BTreeMap::<&str, Vec<&Path>>::new();
+    for (xl, dados) in mods {
+        if plano.no_jogo(xl, "overrides.tags") {
+            for tag in &dados.garment_overrides {
+                origens.entry(&tag.tag).or_default().push(xl);
+            }
+        }
+    }
+    if origens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut repetidas = Vec::new();
+    let mut conferir = |arquivo: &Path, origem: String| {
+        let Ok(texto) = std::fs::read_to_string(arquivo) else { return };
+        let Ok(doc) = json::ler(sem_bom(&texto)) else { return };
+        let Some(Valor::Objeto(tags)) = doc.campo("overrides").and_then(|v| v.campo("tags")) else { return };
+        for (tag, componentes) in tags {
+            if !matches!(componentes, Valor::Objeto(v) if !v.is_empty()) {
+                continue;
+            }
+            if let Some(xls) = origens.get(tag.as_str()) {
+                repetidas.extend(xls.iter().map(|xl| TagEmOutraPasta {
+                    xl: xl.to_path_buf(), tag: tag.clone(), outra_config: origem.clone(),
+                }));
+            }
+        }
+    };
+
+    let raiz = jogo.join("archive/Mac/mod");
+    let mut configs = Vec::new();
+    jsons_em(&raiz, Some(&raiz.join("BWMS-Mods")), &mut configs);
+    for arquivo in configs.drain(..) {
+        conferir(&arquivo, arquivo.strip_prefix(jogo).unwrap_or(&arquivo).display().to_string());
+    }
+    if let Some(mods) = home.and_then(|h| mods_ligados_do_modio(&h.join(ENABLED_MODS)).ok()) {
+        for modulo in mods {
+            let nome = modulo.nome.as_deref().or_else(|| modulo.pasta.file_name().and_then(|n| n.to_str())).unwrap_or("mod.io");
+            jsons_em(&modulo.pasta, None, &mut configs);
+            for arquivo in configs.drain(..) {
+                let relativo = arquivo.strip_prefix(&modulo.pasta).unwrap_or(&arquivo).display();
+                conferir(&arquivo, format!("{nome} (mod.io)/{relativo}"));
+            }
+        }
+    }
+    repetidas.sort();
+    repetidas.dedup();
+    repetidas
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use super::*;
     use crate::instalacao::xl::parse_xl;
 
@@ -464,6 +620,45 @@ mod tests {
 
     fn sem_concorrentes() -> Concorrentes {
         Concorrentes { modio: Ok(Vec::new()), outras_pastas: Vec::new() }
+    }
+
+    #[test]
+    fn tags_de_roupa_preservam_mascaras_e_prioridade_por_componente() {
+        let a = parse_xl("overrides:\n  tags:\n    teste:\n      ocultar: [ 5, 63 ]\n      mostrar:\n        show: [ 0, 63 ]\n      manter_todos: {hide: 18446744073709551615}\n      manter_parcial: {hide: 5}\n").unwrap();
+        let b = parse_xl("overrides:\n  tags:\n    teste:\n      ocultar: 1\n      bruto: 0xffffffffffffffff\n      vazio: []\n").unwrap();
+        let a_path = PathBuf::from("A/a.xl");
+        let b_path = PathBuf::from("B/b.xl");
+        let mods = [(a_path.clone(), &a), (b_path.clone(), &b)];
+        let plano = planejar(&mods, &sem_concorrentes(), true);
+        let [config] = plano.configs.as_slice() else { panic!("esperava uma configuração combinada") };
+        assert_eq!(config.destino, Path::new(CONFIG_TAGS_DE_ROUPA));
+        let json = json::ler(&config.conteudo).unwrap();
+        let tags = json.campo("overrides").unwrap().campo("tags").unwrap().campo("teste").unwrap();
+        assert_eq!(tags.campo("ocultar"), Some(&Valor::Texto((!((1u64 << 5) | (1u64 << 63))).to_string())));
+        assert_eq!(tags.campo("mostrar").unwrap().campo("show"), Some(&Valor::Lista(vec![Valor::Numero("0".into()), Valor::Numero("63".into())])));
+        assert_eq!(tags.campo("bruto"), Some(&Valor::Texto(u64::MAX.to_string())));
+        assert_eq!(tags.campo("manter_todos"), Some(&Valor::Texto(u64::MAX.to_string())), "máscara escalar máxima mantém todos os chunks");
+        assert_eq!(tags.campo("manter_parcial"), Some(&Valor::Texto("5".into())));
+        assert_eq!(tags.campo("vazio"), Some(&Valor::Texto("0".into())));
+        assert!(plano.no_jogo(&a_path, "overrides.tags"));
+        assert!(plano.no_jogo(&b_path, "overrides.tags"));
+        assert_eq!(plano.conflitos_de_tags, [ConflitoDeTag {
+            xl: b_path,
+            vencedor: a_path,
+            tag: "teste".into(),
+            componente: "ocultar".into(),
+        }]);
+        let [regra] = plano.mascaras_de_roupa.as_slice() else { panic!("tag duplicada ou ausente") };
+        assert_eq!(regra.tag, "teste");
+        assert_eq!(regra.components.len(), 6);
+        let valor = |nome: &str| regra.components.iter().find(|(n, _)| n == nome).map(|(_, m)| *m);
+        assert_eq!(valor("ocultar"), Some(ChunkMask { mask: !((1u64 << 5) | (1u64 << 63)), show: false }));
+        assert_eq!(valor("mostrar"), Some(ChunkMask { mask: 1 | (1u64 << 63), show: true }));
+        assert_eq!(valor("vazio"), Some(ChunkMask { mask: 0, show: false }));
+        assert_eq!(plano.sem_textos(), plano.configs);
+        let sem_pasta = planejar(&mods, &sem_concorrentes(), false);
+        assert!(sem_pasta.configs.is_empty());
+        assert!(sem_pasta.mascaras_de_roupa.is_empty());
     }
 
     /// O `onscreens` do `.json` lido de volta: (idioma, arquivos) na ordem do objeto, como o `0x101cdb780` o percorre.
@@ -657,6 +852,21 @@ mod tests {
         assert_eq!(c.outras_pastas, [PathBuf::from("archive/Mac/mod/outro/sub/b.JSON")]);
         let ligados = mods_ligados_do_modio(&home.join(ENABLED_MODS)).unwrap();
         assert_eq!((ligados[0].id, ligados[1].id, ligados[0].nome.clone()), (Some(111), Some(222), None));
+
+        let tag = r#"{"overrides":{"tags":{"Teste":{"outra_manga":[4]}}}}"#;
+        escrever(&com.join("archive/roupa.json"), tag);
+        escrever(&base.join("modio/desligado/roupa.json"), tag);
+        escrever(&game.join("archive/Mac/mod/roupa.json"), tag);
+        escrever(&game.join(CONFIG_TAGS_DE_ROUPA), tag);
+        let xl = game.join("Mods/A/a.xl");
+        let dados = parse_xl("overrides:\n  tags:\n    Teste:\n      manga: [3]\n").unwrap();
+        let mods = [(xl.clone(), &dados)];
+        let plano = planejar(&mods, &c, true);
+        let tags = tags_em_outras_pastas(&game, Some(&home), &mods, &plano);
+        assert!(tags.iter().all(|t| t.xl == xl && t.tag == "Teste"));
+        assert_eq!(tags.iter().map(|t| t.outra_config.as_str()).collect::<Vec<_>>(),
+            ["111 (mod.io)/archive/roupa.json", "archive/Mac/mod/roupa.json"]);
+
         escrever(&home.join(ENABLED_MODS), "{\"version\": 6}");
         assert!(concorrentes(&game, Some(&home)).modio.is_err());
         let _ = std::fs::remove_dir_all(&base);
@@ -718,7 +928,7 @@ mod tests {
         assert!(plano.no_jogo(&p, "factories") && plano.no_jogo(&p, "localization.onscreens"));
         assert!(plano.factories_fora.is_empty());
         // Os textos de volta ao BWMS: o mesmo destino, só com o `factories`.
-        let so = plano.so_factories();
+        let so = plano.sem_textos();
         assert_eq!((so.len(), &so[0].destino), (1, &c.destino));
         assert_eq!(so[0].conteudo, "{\n    \"factories\": [\n        \"mb\\\\f.csv\"\n    ]\n}\n");
         assert!(!so[0].leva("localization.onscreens") && so[0].leva("factories"));
@@ -742,7 +952,8 @@ mod tests {
         assert!(plano.no_jogo(&mods[0].0, "factories") && plano.no_jogo(&mods[1].0, "factories") && !plano.no_jogo(&mods[2].0, "factories"));
         assert_eq!(plano.motivo, None);
         let montados: HashSet<u64> = ["a\\f.csv", "b\\f.csv"].iter().map(|c| crate::resource_path_hash(c)).collect();
-        assert_eq!(csvs_fora_do_jogo(&plano, &montados), [(mods[1].0.clone(), Motivo::CsvForaDoJogo(vec!["b\\g.csv".into()]))]);
+        let factories: Vec<_> = plano.configs.into_iter().map(|config| (config.xl, config.factories)).collect();
+        assert_eq!(csvs_fora_do_jogo(&factories, |h| montados.contains(&h)), [(mods[1].0.clone(), Motivo::CsvForaDoJogo(vec!["b\\g.csv".into()]))]);
         let (pt, en) = Motivo::CsvForaDoJogo(vec!["b\\g.csv".into()]).texto();
         assert!(pt.starts_with("b\\g.csv não está em nenhum .archive") && en.starts_with("b\\g.csv is not in any .archive"), "{pt} / {en}");
     }

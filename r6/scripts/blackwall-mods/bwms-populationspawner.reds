@@ -1,9 +1,3 @@
-// bwms-populationspawner.reds — `PopulationSpawnerWrapper` com nome BWMS, só leitura.
-//
-// `BwmsPopulationSpawner.Get(game, id)` devolve o wrapper quando o `CommunitySystem` tem um spawner com esse id (o `globalNodeID` do nó
-// `worldPopulationSpawnerNode`). O wrapper guarda só o id e resolve o spawner a cada chamada,
-// então nunca segura ponteiro de um spawner que o motor já liberou. Os arrays de `EntityID` saem por índice (hash lido pela native e convertido
-// com `BwmsHashToEntityID`), sem alocar nada no heap do motor. `GetActiveEntityIDs` segue o `vt[0x00]` do motor: stubs do pool e depois spawned.
 native func BwmsSpawnerEntityHash(ptr: Uint64, which: Int32, index: Int32) -> Uint64
 native func BwmsSpawnerPosition(ptr: Uint64) -> Vector4
 native func BwmsSpawnerOrientation(ptr: Uint64) -> Quaternion
@@ -23,7 +17,7 @@ public class BwmsPopulationSpawner {
         if ptr == 0ul {
             return null;
         };
-        let w: ref<BwmsPopulationSpawner> = new BwmsPopulationSpawner();
+        let w: ref<BwmsPopulationSpawner> = new PopulationSpawnerWrapper();
         w.m_game = game;
         w.m_id = spawnerId;
         return w;
@@ -138,3 +132,5 @@ public class BwmsPopulationSpawner {
         return out;
     }
 }
+
+public class PopulationSpawnerWrapper extends BwmsPopulationSpawner {}

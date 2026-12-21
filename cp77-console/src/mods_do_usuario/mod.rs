@@ -12,27 +12,59 @@ pub(crate) mod pipeline;
 
 pub(crate) mod pasta_mods;
 
+pub(crate) mod guarda_roupa;
+
 pub(crate) mod mod_io;
 
 pub(crate) mod lista_dos_mods;
 
 pub(crate) mod pasta_nativa;
 
+pub(crate) mod trocas_de_cabelo;
+
 
 use crate::dylib_dir;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::ffi::c_void;
 use crate::rtti::{self};
 use crate::register::*;
+
+pub(crate) type TraducoesDosMotivos = std::collections::BTreeMap<String, [String; 3]>;
+
+/// A mensagem do relatório e as três versões que a aba Mods usa.
+#[derive(Clone)]
+pub(crate) struct MotivoLocalizado {
+    pub(crate) original: String,
+    pub(crate) interface: [String; 3],
+}
+
+impl MotivoLocalizado {
+    pub(crate) fn novo(original: String, interface: [String; 3]) -> Self {
+        Self { original, interface }
+    }
+
+    pub(crate) fn bilingue(interface: [String; 3]) -> Self {
+        let original = format!("{} / {}", interface[0], interface[1]);
+        Self { original, interface }
+    }
+
+    pub(crate) fn com_contexto(contexto: &str, [pt, en, zh]: [&str; 3]) -> Self {
+        Self::novo(format!("{contexto}: {pt} / {en}"), [pt, en, zh].map(|texto| format!("{contexto}: {texto}")))
+    }
+}
 
 /// Os plugues de framework que o BWMS atende pela porta `<classe>.Version()`/`<classe>.Require(v)`, cada um com a versão
 /// contra a qual o catálogo dele fechou. `Version()` devolve a versão do
 /// BWMS, que é quem responde; `Require(v)` aceita v ≤ a versão coberta, e acima disso o mod pede mais do que o BWMS cobre e o
 /// BWMS precisa ser atualizado (decisão do dono de 2026-10-03, `proofs/20261003-refino-r33-plugues-respondem-pelo-bwms.log`).
-/// `PLUGUE_TWEAKS` 1.12.0 pelo delta de 1.11.3 (2026-10-27): os flats extras novos da 2.5 estão no pool de scripts que o BWMS lê, o hash de tipo de
-/// record já sai do nome, e o mapa de herança da 2.5 vai no pacote (`red4ext/bwms-heranca.yaml`). `PLUGUE_VERSAO` 1.21.1 e `PLUGUE_RECURSOS` 1.28.1 pelo delta
+/// TweakXL 1.12.2 tem as mesmas árvores `src/App`, `scripts` e `data` que 1.12.0. A ponte resolve os endereços e tipos pelo motor do Mac.
+/// A cobertura 1.12.0 inclui os flats da 2.5, o hash do tipo de record e o mapa de herança (`red4ext/bwms-heranca.yaml`).
+/// `PLUGUE_VERSAO` 1.21.1 e `PLUGUE_RECURSOS` 1.28.1 pelo delta
 /// dos commits até elas, provado nas lanes H, I e G de 2026-10-27/28 (`proofs/20261028-lane-I-*`, `proofs/20261028-lane-G-2-*`).
-pub(crate) const VERSOES_COBERTAS: [(&str, &str); 3] = [("Codeware", "1.21.1"), ("ArchiveXL", "1.28.6"), ("TweakXL", "1.12.0")];
+pub(crate) const VERSOES_COBERTAS: [(&str, &str); 3] = [("Codeware", "1.21.1"), ("ArchiveXL", "1.28.6"), ("TweakXL", "1.12.2")];
 
 /// A chave de cada plugue em `VERSOES_COBERTAS`. O registro da fachada a passa para `tramp_version`/`tramp_require`, porque o
 /// handler de native recebe só o frame e não sabe de qual classe foi chamado.
@@ -57,15 +89,144 @@ pub(crate) unsafe extern "C" fn tramp_version<const PLUGUE: usize>(_c: *mut c_vo
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct OrigemDaChamada {
+    arquivo: u32,
+    linha: u32,
+    funcao: u64,
+}
+
+type RequisitoRecusado = (&'static str, String, &'static str, Option<OrigemDaChamada>);
+
+static REQUISITOS_RECUSADOS: Mutex<BTreeSet<RequisitoRecusado>> = Mutex::new(BTreeSet::new());
+static REQUISITOS_MUDARAM: AtomicBool = AtomicBool::new(false);
+static PUBLICANDO_REQUISITOS: AtomicBool = AtomicBool::new(false);
+
+fn guardar_requisito_recusado(recusas: &mut BTreeSet<RequisitoRecusado>, classe: &'static str, pedida: &str, coberta: &'static str, origem: Option<OrigemDaChamada>) -> bool {
+    // Require recebe uma string do mod. O relatório usa apenas texto que cabe em uma linha e parece uma versão.
+    if recusas.len() >= 64 || pedida.is_empty() || pedida.len() > 96
+        || !pedida.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return false;
+    }
+    recusas.insert((classe, pedida.into(), coberta, origem))
+}
+
+fn motivo_do_requisito((classe, pedida, coberta, _): &RequisitoRecusado) -> MotivoLocalizado {
+    MotivoLocalizado::bilingue([
+        format!("{classe} {pedida} foi solicitado por um script. Cobertura do BWMS: {coberta}."),
+        format!("A script requested {classe} {pedida}. BWMS covers {coberta}."),
+        format!("脚本要求 {classe} {pedida}。BWMS 支持至 {coberta}。"),
+    ])
+}
+
+unsafe fn origem_da_chamada(frame: *mut c_void) -> Option<OrigemDaChamada> {
+    // A chamada nativa recebe o frame do script que executa Require. O pai é quem
+    // chamou esse script (por exemplo, o menu que abriu o guarda-roupa).
+    if frame.is_null() { return None; }
+    let funcao = crate::memoria::read_u64((frame as usize).checked_add(0x08)?)? as usize;
+    if funcao == 0 { return None; }
+    // CBaseFunction: nome completo no RTTI e ID/linha de origem copiados pelo carregador da 2.5.
+    let nome = crate::memoria::read_u64(funcao.checked_add(0x08)?)?;
+    let fonte = crate::memoria::read_u64(funcao.checked_add(0x78)?)?;
+    let arquivo = fonte as u32;
+    let linha = (fonte >> 32) as u32;
+    (nome != 0 && arquivo >= 0xcafe_babe && linha > 0).then_some(OrigemDaChamada { arquivo, linha, funcao: nome })
+}
+
+fn nome_no_motor(blob: &crate::scripts::blob::Blob, indice: usize) -> Option<u64> {
+    // No RTTI, só o método estático leva o prefixo Classe::. A função global não tem pai.
+    let d = blob.defs.get(indice)?;
+    if blob.funcao(indice).ok()?.estatica() {
+        Some(crate::cname::cname(&blob.nome_da_funcao(indice)?))
+    } else {
+        Some(crate::cname::cname(blob.nome(d.nome)))
+    }
+}
+
+fn localizar_origens(
+    blob: &crate::scripts::blob::Blob,
+    procuradas: &BTreeSet<OrigemDaChamada>,
+    fontes_adaptadas: &BTreeMap<PathBuf, PathBuf>,
+) -> BTreeMap<OrigemDaChamada, PathBuf> {
+    let mut achadas = BTreeMap::new();
+    let mut ambiguas = BTreeSet::new();
+    for (indice, d) in blob.defs.iter().enumerate() {
+        let Some((arquivo, linha, caminho)) = blob.origem_da_funcao(d) else { continue };
+        if !procuradas.iter().any(|p| p.arquivo == arquivo && p.linha == linha) { continue; }
+        let Some(funcao) = nome_no_motor(blob, indice) else { continue };
+        let origem = OrigemDaChamada { arquivo, linha, funcao };
+        if procuradas.contains(&origem) {
+            let caminho = PathBuf::from(caminho.replace('\\', "/"));
+            let caminho = fontes_adaptadas.get(&caminho).cloned().unwrap_or(caminho);
+            if achadas.insert(origem, caminho.clone()).is_some_and(|outro| outro != caminho) {
+                ambiguas.insert(origem);
+            }
+        }
+    }
+    achadas.retain(|origem, _| !ambiguas.contains(origem));
+    achadas
+}
+
+pub(crate) fn publicar_requisitos_tick() {
+    if !REQUISITOS_MUDARAM.load(Ordering::Acquire) || PUBLICANDO_REQUISITOS.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    REQUISITOS_MUDARAM.store(false, Ordering::Release);
+    if std::thread::Builder::new().name("bwms-dependencias".into()).spawn(|| {
+        publicar_requisitos(true);
+        PUBLICANDO_REQUISITOS.store(false, Ordering::Release);
+    }).is_err() {
+        publicar_requisitos(false);
+        PUBLICANDO_REQUISITOS.store(false, Ordering::Release);
+    }
+}
+
+fn publicar_requisitos(localizar: bool) {
+    let recusas = match REQUISITOS_RECUSADOS.lock() {
+        Ok(lidas) => lidas.clone(),
+        Err(_) => return,
+    };
+    let procuradas: BTreeSet<_> = recusas.iter().filter_map(|r| r.3).collect();
+    let origens = if !localizar || procuradas.is_empty() {
+        Default::default()
+    } else {
+        crate::arquivos_do_jogo::game_dir_from_dylib().and_then(|jogo| {
+            let jogo = PathBuf::from(jogo);
+            let cache = jogo.join("r6/cache/final.redscripts");
+            let fontes_adaptadas = crate::scripts::compilacao_no_lancamento::origens_das_fontes_adaptadas(&jogo, &cache);
+            let blob = crate::scripts::blob::ler(&cache).ok()?;
+            Some(localizar_origens(&blob, &procuradas, &fontes_adaptadas))
+        }).unwrap_or_default()
+    };
+    pasta_mods::publicar_requisitos(recusas.iter().map(|r| {
+        let fonte = r.3.and_then(|origem| origens.get(&origem).cloned());
+        (fonte, motivo_do_requisito(r))
+    }).collect());
+}
+
 /// `<classe>.Require(version: String) -> Bool` do plugue `PLUGUE`: lê o argumento por `read_params_consuming_with_strings` e
 /// responde `cobertura_atende` contra a versão coberta. Sem argumento legível, a pedida é vazia e conta como 0.0.0.
 pub(crate) unsafe extern "C" fn tramp_require<const PLUGUE: usize>(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let (classe, coberta) = const { VERSOES_COBERTAS[PLUGUE] };
+    let (classe, geral) = const { VERSOES_COBERTAS[PLUGUE] };
     let func = current_native_func();
     let (_args, strings) = rtti::read_params_consuming_with_strings(func, frame);
     let requested = strings.first().cloned().flatten().unwrap_or_default();
+    if cobertura_atende(geral, &requested) {
+        crate::log_dev!("[reg] >>> {classe}.Require('{requested}') vs nosso '{geral}' -> true");
+        return write_bool_ret(out, true);
+    }
+    let origem = origem_da_chamada(frame);
+    let coberta = guarda_roupa::cobertura_da_chamada(PLUGUE, &requested, origem);
     let ok = cobertura_atende(coberta, &requested);
-    crate::log_dev!("[reg] >>> {classe}.Require('{requested}') vs nosso '{coberta}' -> {ok}");
+    if !ok {
+        if let Ok(mut recusas) = REQUISITOS_RECUSADOS.lock() {
+            if guardar_requisito_recusado(&mut recusas, classe, &requested, coberta, origem) {
+                REQUISITOS_MUDARAM.store(true, Ordering::Release);
+            }
+        }
+    }
+    crate::veredito_dev!("[reg] {classe}.Require('{requested}') cobertura='{coberta}' origem={origem:?} -> {ok}");
     write_bool_ret(out, ok);
 }
 
@@ -87,8 +248,7 @@ pub(crate) unsafe extern "C" fn tramp_modlog(_c: *mut c_void, frame: *mut c_void
 
 
 /// A luz de um mod no selo do canto, na aba Mods e no relatório: verde entrou inteiro, amarelo entrou em parte, vermelho não funciona, cinza
-/// fora do jogo (plugin inativo, mod do mod.io desligado no menu ou sem estado legível). O discriminante é o índice em `MODS_POR_ESTADO`, a
-/// posição na tupla de `mod_counts` e a da cor no selo (`inicio::splash::CORES_DAS_LUZES`).
+/// fora do jogo (plugin inativo, mod do mod.io desligado no menu ou sem estado legível). O discriminante é a posição na tupla de `mod_counts` e a da cor no selo (`inicio::splash::CORES_DAS_LUZES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModStatus {
     Ok = 0,
@@ -119,33 +279,10 @@ impl From<pasta_mods::CorDoMod> for ModStatus {
     }
 }
 
-/// Plugins `.dylib` carregados por estado. `register_mod` é o único escritor (carga dos plugins, `plugins.rs`) e o selo do canto lê a cada
-/// quadro da gameplay: contador atômico lido sem trava e sem varrer lista.
-static MODS_POR_ESTADO: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-
-pub(crate) fn register_mod(status: ModStatus) {
-    MODS_POR_ESTADO[status as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Os plugins `.dylib` por luz, `[ok, aviso, erro, inativo]`.
-pub(crate) fn contagem_dos_plugins() -> [usize; 4] {
-    MODS_POR_ESTADO.each_ref().map(|n| n.load(Ordering::Relaxed))
-}
-
-/// Põe os contadores dos plugins em `n` e devolve os de antes: a prova visual do terminal desenha a aba Mods ("plugins N") com um número
-/// fixo, e o teste do `register_mod` soma no mesmo processo. Quem chama segura `vr::painel::UM_POR_VEZ`.
-#[cfg(test)]
-pub(crate) fn trocar_contagem_dos_plugins(n: [usize; 4]) -> [usize; 4] {
-    [0, 1, 2, 3].map(|i| MODS_POR_ESTADO[i].swap(n[i], Ordering::Relaxed))
-}
-
-/// `(ok, aviso, erro, inativo)`, lido pelo selo do canto a cada quadro: os plugins `.dylib` mais os mods dos 2 caminhos (a `Mods/` e o
-/// mod.io, `lista_dos_mods::contagem`), só contadores atômicos. `Relaxed`: cada contador é independente, e uma leitura no meio da carga só
-/// adianta ou atrasa um quadro do selo.
+/// A mesma contagem da aba Mods, publicada em contadores atômicos para o selo.
 pub(crate) fn mod_counts() -> (usize, usize, usize, usize) {
-    let p = contagem_dos_plugins();
-    let c = lista_dos_mods::contagem();
-    (p[0] + c[0], p[1] + c[1], p[2] + c[2], p[3] + c[3])
+    let [ok, aviso, erro, inativo] = lista_dos_mods::contagem();
+    (ok, aviso, erro, inativo)
 }
 
 /// Pasta de mods.
@@ -166,10 +303,33 @@ mod testes_dos_plugues {
     use super::*;
 
     #[test]
+    fn require_identifica_quem_pediu_e_nao_o_menu_que_abriu_o_mod() {
+        let origem = OrigemDaChamada { arquivo: 0xcafe_bb17, linha: 8, funcao: 4_314_827_443_357_513_934 };
+        let mut script = [0u64; 16];
+        script[1] = origem.funcao;
+        script[15] = u64::from(origem.arquivo) | (u64::from(origem.linha) << 32);
+        let mut menu = [0u64; 16];
+        menu[1] = 99;
+        menu[15] = 0xcafe_bb18 | (41 << 32);
+        let mut pai = [0u64; 16];
+        pai[1] = menu.as_ptr() as u64;
+        let mut frame = [0u64; 16];
+        frame[1] = script.as_ptr() as u64;
+        frame[9] = pai.as_ptr() as u64;
+        unsafe {
+            assert_eq!(origem_da_chamada(frame.as_mut_ptr().cast()), Some(origem));
+            frame[1] = 0;
+            assert_eq!(origem_da_chamada(frame.as_mut_ptr().cast()), None);
+            assert_eq!(origem_da_chamada(std::ptr::null_mut()), None);
+        }
+        std::hint::black_box((&script, &menu, &pai));
+    }
+
+    #[test]
     fn chave_de_cada_plugue_aponta_a_classe_e_a_versao_decididas() {
         assert_eq!(VERSOES_COBERTAS[PLUGUE_VERSAO], ("Codeware", "1.21.1"));
         assert_eq!(VERSOES_COBERTAS[PLUGUE_RECURSOS], ("ArchiveXL", "1.28.6"));
-        assert_eq!(VERSOES_COBERTAS[PLUGUE_TWEAKS], ("TweakXL", "1.12.0"));
+        assert_eq!(VERSOES_COBERTAS[PLUGUE_TWEAKS], ("TweakXL", "1.12.2"));
     }
 
     /// Os pares que o R33 mediu ao vivo (`proofs/20261003-refino-r33-plugues-respondem-pelo-bwms.log`); os de `PLUGUE_TWEAKS` andaram com a cobertura.
@@ -180,7 +340,9 @@ mod testes_dos_plugues {
             (PLUGUE_RECURSOS, "1.28.6", true),
             (PLUGUE_RECURSOS, "1.28.7", false),
             (PLUGUE_TWEAKS, "1.12.0", true),
-            (PLUGUE_TWEAKS, "1.12.1", false),
+            (PLUGUE_TWEAKS, "1.12.1", true),
+            (PLUGUE_TWEAKS, "1.12.2", true),
+            (PLUGUE_TWEAKS, "1.12.3", false),
             (PLUGUE_VERSAO, "1.20.2", true),
             (PLUGUE_VERSAO, "1.21.1", true),
             (PLUGUE_VERSAO, "1.22.0", false),
@@ -191,17 +353,17 @@ mod testes_dos_plugues {
         }
     }
 
-    /// Único teste que chama `register_mod`: os contadores são do processo, então ele mede pela diferença, com a trava da prova visual do
-    /// terminal, que os zera durante o desenho.
     #[test]
-    fn register_mod_conta_cada_estado_na_sua_posicao() {
-        let _trava = crate::vr::painel::UM_POR_VEZ.lock().unwrap_or_else(|e| e.into_inner());
-        let antes = contagem_dos_plugins();
-        for status in [ModStatus::Ok, ModStatus::Warning, ModStatus::Warning, ModStatus::Error, ModStatus::Inactive, ModStatus::Inactive, ModStatus::Inactive] {
-            register_mod(status);
-        }
-        let depois = contagem_dos_plugins();
-        assert_eq!([depois[0] - antes[0], depois[1] - antes[1], depois[2] - antes[2], depois[3] - antes[3]], [1, 2, 1, 3]);
+    fn requisito_recusado_retem_versoes_exatas_sem_duplicar_a_linha() {
+        let mut recusas = BTreeSet::new();
+        let (classe, coberta) = VERSOES_COBERTAS[PLUGUE_VERSAO];
+        assert!(guardar_requisito_recusado(&mut recusas, classe, "1.21.4", coberta, None));
+        assert!(!guardar_requisito_recusado(&mut recusas, classe, "1.21.4", coberta, None));
+        assert!(!guardar_requisito_recusado(&mut recusas, classe, "1.21.4\nOutro mod", coberta, None));
+        let linhas: Vec<_> = recusas.iter().map(|r| motivo_do_requisito(r).original).collect();
+        assert_eq!(linhas.len(), 1);
+        assert!(linhas[0].contains("Codeware 1.21.4"));
+        assert!(linhas[0].contains("Cobertura do BWMS: 1.21.1."));
     }
 
     #[test]

@@ -41,6 +41,7 @@ fn checar_roda_o_scc_de_redscript_dist() {
     fs::create_dir_all(scc.parent().expect("pasta do scc")).expect("pasta do scc");
     fs::write(&scc, format!("#!/bin/sh\necho \"$0\" > '{}'\n", marca.display())).expect("scc falso");
     fs::set_permissions(&scc, fs::Permissions::from_mode(0o755)).expect("modo do scc falso");
+    fs::write(scc.with_file_name("libscc_lib.dylib"), []).expect("biblioteca ao lado do scc falso");
 
     let saida = checar(&base, &jogo);
     let texto = String::from_utf8_lossy(&saida.stdout);

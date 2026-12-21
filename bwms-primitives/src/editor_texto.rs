@@ -22,6 +22,7 @@ pub struct EditorTexto {
     cursor: usize,
     /// `Some(i)` = seleção ativa de `i` até `cursor`. `None` = sem seleção.
     ancora: Option<usize>,
+    limite: Option<usize>,
 }
 
 /// Para onde uma navegação leva o cursor.
@@ -58,7 +59,7 @@ impl EditorTexto {
     pub fn de_texto(t: &str) -> Self {
         let chars: Vec<char> = t.chars().collect();
         let cursor = chars.len();
-        Self { chars, cursor, ancora: None }
+        Self { chars, cursor, ancora: None, limite: None }
     }
 
     pub fn texto(&self) -> String {
@@ -137,6 +138,13 @@ impl EditorTexto {
     pub fn mover(&mut self, m: Movimento, estender: bool) -> u8 {
         let antes = self.caret();
         self.mover_cursor(m, estender);
+        self.bits(false, antes)
+    }
+
+    pub fn definir_cursor(&mut self, posicao: usize) -> u8 {
+        let antes = self.caret();
+        self.cursor = posicao.min(self.chars.len());
+        self.ancora = None;
         self.bits(false, antes)
     }
 
@@ -223,7 +231,9 @@ impl EditorTexto {
     /// quando o trecho trocado difere do inserido: colar sobre a seleção o mesmo texto muda só o caret.
     pub fn inserir(&mut self, t: &str) -> u8 {
         let antes = self.caret();
-        let novos: Vec<char> = t.chars().collect();
+        let selecionados = antes.1.map_or(0, |(i, f)| f - i);
+        let espaco = self.limite.map_or(usize::MAX, |max| max.saturating_sub(self.chars.len() - selecionados));
+        let novos: Vec<char> = t.chars().take(espaco).collect();
         let texto_mudou = match self.intervalo() {
             Some((i, f)) => self.chars[i..f] != novos[..],
             None => !novos.is_empty(),
@@ -275,13 +285,27 @@ impl EditorTexto {
     /// Troca o conteúdo inteiro; cursor vai para o fim e a seleção some.
     pub fn definir_texto(&mut self, t: &str) -> u8 {
         let antes = self.caret();
-        let texto_mudou = !self.chars.iter().copied().eq(t.chars());
+        let novos = t.chars().take(self.limite.unwrap_or(usize::MAX));
+        let texto_mudou = !self.chars.iter().copied().eq(novos.clone());
         if texto_mudou {
-            self.chars = t.chars().collect();
+            self.chars = novos.collect();
         }
         self.cursor = self.chars.len();
         self.ancora = None;
         self.bits(texto_mudou, antes)
+    }
+
+    /// Limita o buffer em codepoints. Zero deixa o tamanho livre.
+    pub fn definir_limite(&mut self, maximo: usize) -> u8 {
+        self.limite = (maximo > 0).then_some(maximo);
+        if maximo == 0 || self.chars.len() <= maximo {
+            return 0;
+        }
+        let antes = self.caret();
+        self.chars.truncate(maximo);
+        self.cursor = self.cursor.min(maximo);
+        self.ancora = self.ancora.map(|a| a.min(maximo));
+        self.bits(true, antes)
     }
 }
 
@@ -351,6 +375,35 @@ mod tests {
     }
 
     #[test]
+    fn limite_libera_o_espaco_da_selecao_e_preserva_o_sufixo() {
+        let mut e = ed("a甲乙z");
+        assert_eq!(e.definir_limite(4), 0);
+        assert_eq!(e.inserir("!"), 0);
+        e.mover(Inicio, false);
+        e.mover(Direita, false);
+        e.mover(Direita, true);
+        e.mover(Direita, true);
+        assert_ne!(e.inserir("ç🙂漢") & MUDOU_TEXTO, 0);
+        assert_eq!((e.texto().as_str(), e.cursor()), ("aç🙂z", 3));
+        e.selecionar_tudo();
+        e.inserir("novo!");
+        assert_eq!((e.texto().as_str(), e.cursor()), ("novo", 4));
+    }
+
+    #[test]
+    fn limite_reduz_texto_e_clampa_selecao_e_pode_ser_removido() {
+        let mut e = ed("á中文z");
+        e.mover(Esquerda, true);
+        assert_eq!(e.definir_limite(2), MUDOU_TEXTO | MUDOU_CARET);
+        assert_eq!((e.texto().as_str(), e.cursor(), e.intervalo()), ("á中", 2, None));
+        e.definir_texto("ção");
+        assert_eq!(e.texto(), "çã");
+        assert_eq!(e.definir_limite(0), 0);
+        e.inserir("o");
+        assert_eq!(e.texto(), "ção");
+    }
+
+    #[test]
     fn backspace_e_delete() {
         let mut e = ed("abc");
         e.apagar_antes();
@@ -382,6 +435,20 @@ mod tests {
         e.mover(Direita, true); // volta ao ponto de partida
         assert!(!e.tem_selecao(), "âncora coincidente com o cursor é seleção VAZIA");
         assert_eq!(e.texto_selecionado(), "");
+    }
+
+    #[test]
+    fn definir_cursor_posiciona_por_codepoint_e_colapsa_a_selecao() {
+        let mut editor = EditorTexto::de_texto("Ação中");
+        editor.selecionar_tudo();
+        assert_eq!(editor.definir_cursor(2), MUDOU_CARET);
+        assert_eq!(editor.cursor(), 2);
+        assert_eq!(editor.intervalo(), None);
+        assert_eq!(editor.definir_cursor(2), 0);
+        assert_eq!(editor.definir_cursor(usize::MAX), MUDOU_CARET);
+        assert_eq!(editor.cursor(), 5);
+        assert_eq!(editor.definir_cursor(0), MUDOU_CARET);
+        assert_eq!(editor.texto(), "Ação中");
     }
 
     #[test]

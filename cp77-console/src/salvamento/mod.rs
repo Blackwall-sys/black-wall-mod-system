@@ -274,12 +274,14 @@ pub(crate) unsafe fn c252_caminho(rel: &str) -> Result<std::path::PathBuf, Strin
 
 /// Bytes do pacote do motor com `obj` (instância viva); `None` se o motor devolveu buffer vazio.
 pub(crate) unsafe fn c252_serializar(obj: u64) -> Option<Vec<u8>> {
+    let gravar = std::ptr::NonNull::new(crate::rebase(C252_GRAVAR_VM))?;
+    let soltar_buffer = std::ptr::NonNull::new(crate::rebase(C252_DATABUFFER_SOLTAR_VM))?;
     let mut h = [0u64; 2];
     crate::rtti::make_handle(h.as_mut_ptr() as *mut c_void, obj as *mut c_void);
     let mut buf = [0u8; 0x40];
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(C252_GRAVAR_VM) as u64,
+        f = in(reg) gravar.as_ptr() as u64,
         in("x0") h.as_mut_ptr() as u64,
         in("x1") u32::MAX as u64,
         in("x2") C252_LIMITE as u64,
@@ -289,7 +291,7 @@ pub(crate) unsafe fn c252_serializar(obj: u64) -> Option<Vec<u8>> {
     let dados = (buf.as_ptr() as *const u64).read_unaligned();
     let tamanho = (buf.as_ptr().add(8) as *const u32).read_unaligned() as usize;
     let bytes = (dados != 0 && tamanho > 0).then(|| std::slice::from_raw_parts(dados as *const u8, tamanho).to_vec());
-    let soltar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(C252_DATABUFFER_SOLTAR_VM));
+    let soltar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(soltar_buffer.as_ptr());
     soltar(buf.as_mut_ptr());
     crate::jogo::objetos::soltar_handle(&mut h);
     bytes
@@ -300,22 +302,34 @@ pub(crate) unsafe fn c252_desserializar(cls: *mut c_void, pacote: &[u8]) -> Opti
     if cls.is_null() || pacote.is_empty() || pacote.len() > u32::MAX as usize {
         return None;
     }
+    // Resolve também os destrutores antes de inicializar os leitores do motor.
+    let leitor_base = std::ptr::NonNull::new(crate::rebase(C252_LEITOR_BASE_VM))?;
+    let leitor_buffer = std::ptr::NonNull::new(crate::rebase(crate::jogo::recursos::LEITOR_BUFFER_VM))?;
+    let leitor_soltar = std::ptr::NonNull::new(crate::rebase(C252_LEITOR_SOLTAR_VM))?;
+    let leitor_vtable = std::ptr::NonNull::new(crate::rebase(C252_LEITOR_VTABLE_VM))?;
+    let leitor_cabecalho = std::ptr::NonNull::new(crate::rebase(C252_LEITOR_CABECALHO_VM))?;
+    let pacote_criar = std::ptr::NonNull::new(crate::rebase(C252_PACOTE_CRIAR_VM))?;
+    let pacote_abrir = std::ptr::NonNull::new(crate::rebase(C252_PACOTE_ABRIR_VM))?;
+    let pacote_ler = std::ptr::NonNull::new(crate::rebase(C252_PACOTE_LER_VM))?;
+    let pacote_soltar = std::ptr::NonNull::new(crate::rebase(C252_PACOTE_SOLTAR_VM))?;
+    let classe_tamanho = std::ptr::NonNull::new(crate::rebase(C252_CLASSE_TAMANHO_VM))?;
+    let objeto_criar = std::ptr::NonNull::new(crate::rebase(crate::jogo::objetos::OBJETO_CRIAR_VM))?;
     let mut leitor = [0u8; 0x40];
     let mut cabecalho = [0u8; 0x80];
     let mut leitor_pacote = [0u8; 0x100];
-    let base: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(C252_LEITOR_BASE_VM));
-    let buffer: unsafe extern "C" fn(*mut u8, u64, u64) = std::mem::transmute(crate::rebase(crate::jogo::recursos::LEITOR_BUFFER_VM));
-    let soltar_leitor: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(C252_LEITOR_SOLTAR_VM));
-    let criar_pacote: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(C252_PACOTE_CRIAR_VM));
-    let abrir_pacote: unsafe extern "C" fn(*mut u8, *mut u8) = std::mem::transmute(crate::rebase(C252_PACOTE_ABRIR_VM));
-    let soltar_pacote: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(C252_PACOTE_SOLTAR_VM));
+    let base: unsafe extern "C" fn(*mut u8) = std::mem::transmute(leitor_base.as_ptr());
+    let buffer: unsafe extern "C" fn(*mut u8, u64, u64) = std::mem::transmute(leitor_buffer.as_ptr());
+    let soltar_leitor: unsafe extern "C" fn(*mut u8) = std::mem::transmute(leitor_soltar.as_ptr());
+    let criar_pacote: unsafe extern "C" fn(*mut u8) = std::mem::transmute(pacote_criar.as_ptr());
+    let abrir_pacote: unsafe extern "C" fn(*mut u8, *mut u8) = std::mem::transmute(pacote_abrir.as_ptr());
+    let soltar_pacote: unsafe extern "C" fn(*mut u8) = std::mem::transmute(pacote_soltar.as_ptr());
     criar_pacote(leitor_pacote.as_mut_ptr());
     base(leitor.as_mut_ptr());
-    (leitor.as_mut_ptr() as *mut u64).write_unaligned(crate::rebase(C252_LEITOR_VTABLE_VM) as u64);
+    (leitor.as_mut_ptr() as *mut u64).write_unaligned(leitor_vtable.as_ptr() as u64);
     buffer(leitor.as_mut_ptr(), pacote.as_ptr() as u64, pacote.len() as u64);
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(C252_LEITOR_CABECALHO_VM) as u64,
+        f = in(reg) leitor_cabecalho.as_ptr() as u64,
         in("x0") leitor.as_mut_ptr() as u64,
         in("x8") cabecalho.as_mut_ptr() as u64,
         clobber_abi("C"),
@@ -325,12 +339,12 @@ pub(crate) unsafe fn c252_desserializar(cls: *mut c_void, pacote: &[u8]) -> Opti
     let fim = (cabecalho.as_ptr().add(0x10) as *const u64).read_unaligned();
     let mut h = [0u64; 2];
     if fim.wrapping_sub(ini) & 0x7_ffff_fff8 == 8 {
-        let tamanho: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(crate::rebase(C252_CLASSE_TAMANHO_VM));
-        let criar: unsafe extern "C" fn(*mut c_void, u64, u32) -> *mut c_void = std::mem::transmute(crate::rebase(crate::jogo::objetos::OBJETO_CRIAR_VM));
+        let tamanho: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(classe_tamanho.as_ptr());
+        let criar: unsafe extern "C" fn(*mut c_void, u64, u32) -> *mut c_void = std::mem::transmute(objeto_criar.as_ptr());
         let obj = criar(cls, tamanho(cls) as u64, 0);
         if !obj.is_null() {
             crate::rtti::make_handle(h.as_mut_ptr() as *mut c_void, obj);
-            let ler: unsafe extern "C" fn(*mut u8, u64, u32) = std::mem::transmute(crate::rebase(C252_PACOTE_LER_VM));
+            let ler: unsafe extern "C" fn(*mut u8, u64, u32) = std::mem::transmute(pacote_ler.as_ptr());
             ler(leitor_pacote.as_mut_ptr(), h[0], 0);
         }
     }
@@ -372,3 +386,15 @@ pub(crate) unsafe fn c252_ler_arquivo(rel: &str) -> Result<[u64; 2], String> {
     c252_desserializar(cls, pacote).ok_or_else(|| format!("o motor não leu o {classe}"))
 }
 
+#[cfg(test)]
+#[test]
+fn objetos_sem_enderecos_do_motor_recusam_serializacao_e_leitura() {
+    assert!(crate::rebase(C252_GRAVAR_VM).is_null());
+    assert!(crate::rebase(C252_LEITOR_BASE_VM).is_null());
+
+    let classe = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+    unsafe {
+        assert!(c252_serializar(0).is_none());
+        assert!(c252_desserializar(classe, &[0]).is_none());
+    }
+}

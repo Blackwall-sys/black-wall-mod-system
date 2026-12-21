@@ -43,7 +43,7 @@ use crate::diagnostico::{
 #[cfg(feature = "devtools")]
 use crate::diagnostico::{
     tramp_a47_ciclo, tramp_bwms_emit, tramp_c115_guardar, tramp_c115c_montado, tramp_c115c_veredito, tramp_c115e_estado, tramp_c115e_montado,
-    tramp_c116_estado, tramp_c116_montado, tramp_c129_anotar, tramp_c175_anotar, tramp_c176_recebido, tramp_c176e_montado, tramp_c176e_recebido, tramp_c20_anotar, tramp_c239_anotar,
+    tramp_c116_estado, tramp_c116_montado, tramp_c129_anotar, tramp_c175_anotar, tramp_c176_recebido, tramp_c176e_montado, tramp_c176e_recebido, tramp_c239_anotar,
     tramp_c252_anotar, tramp_c73c_anotar, tramp_c75_anotar, tramp_camscan, tramp_dbg_hasf, tramp_dbg_hast, tramp_dbg_meta0, tramp_dbg_skip,
     tramp_dump_runtime_systems, tramp_echo, tramp_engdump, tramp_make_test_axisinputevent, tramp_make_test_entitybuilderwrapper,
     tramp_make_test_entitycomponentevent, tramp_make_test_inkwidgetbrush, tramp_make_test_inkwidgetspawnevent, tramp_make_test_keyinputevent,
@@ -449,20 +449,19 @@ pub(crate) unsafe fn write_cstring_inline_ret(out: *mut c_void, s: &str) -> bool
     if out.is_null() {
         return false;
     }
-    crate::jogo::cstring::nova(out as *mut u8, s);
-    true
+    let dst = out.cast::<u8>();
+    if crate::jogo::cstring::nova(dst, s) || rtti::red_string_write_inline(dst, s) {
+        return true;
+    }
+    rtti::red_string_write_inline(dst, "");
+    false
 }
 
 /// `CRTTISystem::GetFunction(CName)` (vtbl+0x30) — acha um GLOBAL existente. Usado
 /// p/ (a) clonar a vtable de CGlobalFunction e (b) confirmar que nosso registro
 /// entrou (re-resolve por nome).
 pub unsafe fn get_function(reg: &Registry, name: &str) -> *mut c_void {
-    let slot = reg.vtbl_slot(0x30);
-    if !rtti::sane(slot) {
-        return std::ptr::null_mut();
-    }
-    let f: extern "C" fn(*mut c_void, u64) -> *mut c_void = std::mem::transmute(slot);
-    let fast = f(reg.raw(), cname(name));
+    let Some(fast) = reg.global_por_cname_exato(cname(name)) else { return std::ptr::null_mut() };
     if !fast.is_null() {
         return fast;
     }
@@ -1243,8 +1242,7 @@ pub(crate) unsafe fn dono_do_componente(componente: *mut c_void) -> usize {
 /// mapeada — objeto/slot diferente, não falta de registro). Esta função usa o MESMO caminho que
 /// o validador usa de verdade, evitando forjar (arriscado e desnecessário) uma classe que já existe.
 pub(crate) unsafe fn resolve_class_via_validator_getclass(name: &str) -> *mut c_void {
-    let getter: extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(0x1_010b_3288));
-    let singleton = getter();
+    let singleton = classe_pelo_getter(0x1_010b_3288);
     if singleton.is_null() || !crate::memoria::is_readable(singleton as *const c_void, 8) {
         return std::ptr::null_mut();
     }
@@ -1538,6 +1536,8 @@ pub unsafe fn register_all() {
     let _ = registro_de_prova!(register_global(&reg, proto, "BwmsDumpRuntimeSystems", "BwmsDumpRuntimeSystems", corpo_de_prova!(tramp_dump_runtime_systems)));
     let oka1 = register_global(&reg, proto, "BwmsAutoContinueOn", "BwmsAutoContinueOn", tramp_autocontinue_on);
     let oka2 = register_global(&reg, proto, "BwmsAutoContinueOff", "BwmsAutoContinueOff", tramp_autocontinue_off);
+    let _ = register_global(&reg, proto, "BwmsBootMode", "BwmsBootMode", tramp_modo_de_boot);
+    let _ = register_argful_by_types(&reg, proto, &["Int32"], "BwmsSetBootMode", "BwmsSetBootMode", tramp_gravar_modo_de_boot);
     let _ = register_global(&reg, proto, "BwmsAutoContinueSaveIndex", "BwmsAutoContinueSaveIndex", tramp_autocontinue_saveindex);
     let _ = register_global(&reg, proto, "BwmsFireStartOn", "BwmsFireStartOn", tramp_fire_start_on);
     let _ = register_global(&reg, proto, "BwmsFireStartOff", "BwmsFireStartOff", tramp_fire_start_off);
@@ -1758,8 +1758,7 @@ pub unsafe fn register_all() {
     register_quest_accessor_natives(&reg, proto);
     // 2026-09-18: `WorldStateSystem` — `IsReady`, `GetStreamingWorld`, `ToggleNode`/`ToggleVariant` e o `Update` da comunidade.
     register_worldstate_natives(&reg, proto);
-    // Parte 100-2 (2026-09-12): foco do inkSystem lido em `InkSystem+0x2E8`.
-    let ok = registro_de_prova!(register_argful_by_types(&reg, proto, &["handle:IScriptable"], "BwmsInkSystemFocusIs", "BwmsInkSystemFocusIs", corpo_de_prova!(tramp_inksystem_focus_is)));
+    let ok = register_argful_by_types(&reg, proto, &["handle:IScriptable"], "BwmsInkSystemFocusIs", "BwmsInkSystemFocusIs", tramp_inksystem_focus_is);
     crate::log_dev!("[reg] register_all: cw-100 100-2 FocusIs={ok}");
     // `InkSystem` GetLayers/GetLayer/GetWorldWidgets (2026-08-14);
     // usa `ink_system()` (lib.rs, cacheado).
@@ -1859,6 +1858,15 @@ pub unsafe fn register_all() {
     // Jobs de script no pool do motor (`bwms-job-queue.reds`).
     let r = [
         register_argful_by_types(&reg, proto, &["Uint64"], "BwmsJobQueueCreate", "BwmsJobQueueCreate", tramp_job_queue_create as NativeHandler),
+        register_argful_by_types(&reg, proto, &["handle:IScriptable", "Uint64"], "BwmsJobQueueCreateManaged", "BwmsJobQueueCreateManaged", tramp_job_queue_create_managed),
+        register_argful_by_types(
+            &reg,
+            proto,
+            &["handle:IScriptable", "Uint64"],
+            "BwmsJobQueueCreateManaged",
+            "BwmsJobQueueCreateManaged",
+            tramp_job_queue_create_managed,
+        ),
         register_argful_by_types(
             &reg,
             proto,
@@ -1871,7 +1879,7 @@ pub unsafe fn register_all() {
         register_argful_by_types(&reg, proto, &["Uint64"], "BwmsJobQueueFinalize", "BwmsJobQueueFinalize", tramp_job_queue_finalize as NativeHandler),
         register_argful_by_types(&reg, proto, &["Uint64", "Uint32"], "BwmsJobQueueSyncWait", "BwmsJobQueueSyncWait", tramp_job_queue_sync_wait as NativeHandler),
     ];
-    crate::log_dev!("[reg] register_all: cw-204 jobs {}/5 registradas", r.iter().filter(|x| **x).count());
+    crate::log_dev!("[reg] register_all: cw-204 jobs {}/{} registradas", r.iter().filter(|x| **x).count(), r.len());
     // `ScriptInterface.GetFlat->Variant` (`PENDENCIAS-UNIFICADAS.md`). `BwmsGetFlatFloat` entrega a MESMA capacidade prática (leitura dinâmica de
     // flat por TweakDBID) usando `GetTypeName`/`GetDataPtr` já provados nesta sessão.
     registrar_leitura_de_flats_e_records(&reg, proto);
@@ -1940,6 +1948,33 @@ pub unsafe fn register_all() {
     let okcg = register_argful_by_types(&reg, proto, &["String"], "BwmsConfigGet", "BwmsConfigGet", tramp_config_get);
     let okcs = register_argful_by_types(&reg, proto, &["String", "String"], "BwmsConfigSet", "BwmsConfigSet", tramp_config_set);
     crate::log_dev!("[reg] register_all: BwmsConfigGet={okcg} BwmsConfigSet={okcs} (persistência externa ao save)");
+    let _ = register_argful_by_types(&reg, proto, &["handle:IScriptable", "String", "String", "String"], "BwmsApplyModSetting", "BwmsApplyModSetting",
+        crate::scripts::configuracoes_de_mod::tramp_aplicar_opcao);
+    let _ = register_argful_by_types(&reg, proto, &["handle:IScriptable", "String", "String", "String"], "BwmsSaveModSetting", "BwmsSaveModSetting",
+        crate::scripts::configuracoes_de_mod::tramp_salvar_opcao);
+    let _ = register_argful_by_types(&reg, proto, &["handle:IScriptable"], "BwmsRestoreModSettings", "BwmsRestoreModSettings",
+        crate::scripts::configuracoes_de_mod::tramp_restaurar_opcoes);
+    let _ = register_argful_by_types(&reg, proto, &["handle:IScriptable", "Bool", "Bool"], "BwmsListenModSettings", "BwmsListenModSettings",
+        crate::scripts::configuracoes_de_mod::tramp_escutar);
+    let _ = register_argful_by_types(&reg, proto, &["String", "Int32", "Bool"], "BwmsModSettingCatalogName", "BwmsModSettingCatalogName",
+        crate::scripts::configuracoes_de_mod::tramp_nome_do_catalogo);
+    let _ = register_argful_by_types(&reg, proto, &[], "BwmsModSettingCount", "BwmsModSettingCount",
+        crate::scripts::configuracoes_de_mod::tramp_opcoes_contagem);
+    let _ = register_argful_by_types(&reg, proto, &["Int32", "Int32"], "BwmsModSettingText", "BwmsModSettingText",
+        crate::scripts::configuracoes_de_mod::tramp_opcao_texto);
+    let _ = register_argful_by_types(&reg, proto, &["Int32", "String"], "BwmsSaveMenuModSetting", "BwmsSaveMenuModSetting",
+        crate::scripts::configuracoes_de_mod::tramp_gravar_opcao_do_menu);
+    #[cfg(feature = "devtools")]
+    {
+        use crate::scripts::configuracoes_de_mod::{edicao, variaveis};
+        let _ = register_argful_by_types(&reg, proto, &["Int32"], "BwmsModSettingDraftRead", "BwmsModSettingDraftRead", edicao::valor);
+        let _ = register_argful_by_types(&reg, proto, &["Int32", "String"], "BwmsModSettingDraftSet", "BwmsModSettingDraftSet", edicao::propor);
+        let _ = register_argful_by_types(&reg, proto, &["Int32", "String"], "BwmsModSettingDraftAction", "BwmsModSettingDraftAction", edicao::executar);
+        let _ = register_argful_by_types(&reg, proto, &[], "BwmsModSettingDraftPending", "BwmsModSettingDraftPending", edicao::estado);
+        let _ = register_argful_by_types(&reg, proto, &["String", "String", "Int32"], "BwmsModSettingDraftNext", "BwmsModSettingDraftNext", variaveis::proxima);
+        let _ = register_argful_by_types(&reg, proto, &["handle:IScriptable", "Int32"], "BwmsModSettingDraftBind", "BwmsModSettingDraftBind", variaveis::bind);
+        let _ = register_argful_by_types(&reg, proto, &["Int32", "Int32", "Int32"], "BwmsModSettingDraftMeta", "BwmsModSettingDraftMeta", variaveis::metadado);
+    }
     let okla = register_argful_by_types(&reg, proto, &["String"], "BwmsGetLaunchArg", "BwmsGetLaunchArg", tramp_launch_arg as NativeHandler);
     let okha = register_argful_by_types(&reg, proto, &["String"], "BwmsHasLaunchArg", "BwmsHasLaunchArg", tramp_has_launch_arg as NativeHandler);
     crate::log_dev!("[reg] register_all: BwmsGetLaunchArg={okla} BwmsHasLaunchArg={okha} (argumentos de lançamento)");
@@ -1981,9 +2016,6 @@ pub unsafe fn register_all() {
     // Trava de save dos testes que mexem em quest ou mundo (`bwms-trava-save-teste.reds`).
     let a = registro_de_prova!(register_argful_by_types(&reg, proto, &["Int32", "Uint64"], "BwmsTravaAnotar", "BwmsTravaAnotar", corpo_de_prova!(tramp_trava_anotar)));
     crate::log_dev!("[reg] register_all: trava Anotar={a}");
-    // Reinício de rede de segurança real (`bwms-c20-teste.reds`).
-    let a = registro_de_prova!(register_argful_by_types(&reg, proto, &["Int32", "Uint64"], "BwmsC20Anotar", "BwmsC20Anotar", corpo_de_prova!(tramp_c20_anotar)));
-    crate::log_dev!("[reg] register_all: c20 Anotar={a}");
     // 47b: o ciclo do fluxo de edição sem boneco (`bwms-a47b-teste.reds`).
     let a = registro_de_prova!(register_argful_by_types(&reg, proto, &["handle:IScriptable"], "BwmsA47Ciclo", "BwmsA47Ciclo", corpo_de_prova!(tramp_a47_ciclo)));
     crate::log_dev!("[reg] register_all: a47 Ciclo={a}");
@@ -1999,6 +2031,32 @@ pub unsafe fn register_all() {
     register_a11_natives(&reg, proto);
     // A native de anotação do teste da ativação e desativação dos hooks de evento (`bwms-c118-ativacao-teste.reds`).
     register_c118_natives(&reg, proto);
+    register_global(&reg, proto, "BwmsIdiomaDaInterface", "BwmsIdiomaDaInterface", crate::localizacao::tramp_idioma_da_interface);
+    register_argful_by_types(
+        &reg,
+        proto,
+        &["CName"],
+        "BwmsRegistrarIdiomaDaInterface",
+        "BwmsRegistrarIdiomaDaInterface",
+        crate::localizacao::tramp_registrar_idioma_da_interface,
+    );
+    register_global(&reg, proto, "BwmsIniciarColetaDePacotes", "BwmsIniciarColetaDePacotes", crate::localizacao::tramp_iniciar_coleta);
+    register_argful_by_types(
+        &reg,
+        proto,
+        &["Bool"],
+        "BwmsConcluirColetaDePacotes",
+        "BwmsConcluirColetaDePacotes",
+        crate::localizacao::tramp_concluir_coleta,
+    );
+    register_argful_by_types(
+        &reg,
+        proto,
+        &["String", "String", "String"],
+        "BwmsAnotarTextoDePacote",
+        "BwmsAnotarTextoDePacote",
+        crate::localizacao::tramp_anotar_texto_de_pacote,
+    );
     // Árvore de widget e controller anexados à camada da tela (`bwms-widget-building.reds`).
     let r = [
         register_argful_by_types(&reg, proto, &["handle:inkWidget"], "BwmsWidgetAttachTree", "BwmsWidgetAttachTree", tramp_widget_attach_tree as NativeHandler),
@@ -2010,8 +2068,16 @@ pub unsafe fn register_all() {
             "BwmsWidgetAttachController",
             tramp_widget_attach_controller,
         ),
+        register_argful_by_types(
+            &reg,
+            proto,
+            &["handle:IScriptable"],
+            "BwmsWidgetConcluirInicializacao",
+            "BwmsWidgetConcluirInicializacao",
+            tramp_widget_concluir_inicializacao,
+        ),
     ];
-    crate::log_dev!("[reg] register_all: cw-175 widget building {}/2 registradas", r.iter().filter(|x| **x).count());
+    crate::log_dev!("[reg] register_all: cw-175 widget building {}/{} registradas", r.iter().filter(|x| **x).count(), r.len());
     // Teste de cobertura (`bwms-c121-teste.reds`): o estado do controller depois do `AttachController` vanilla.
     #[cfg(feature = "devtools")]
     {
@@ -2166,9 +2232,7 @@ pub unsafe fn register_all() {
 
 /// Retorno `String` de qualquer tamanho, pelo construtor do `CString` do motor (texto maior que o buffer inline vai pro alocador do jogo).
 pub(crate) unsafe fn write_string_ret(out: *mut c_void, s: &str) {
-    if !out.is_null() {
-        crate::jogo::cstring::nova(out as *mut u8, s);
-    }
+    write_cstring_inline_ret(out, s);
 }
 
 /// `ResourceToken<T>`: `resource` `+0x28`, `path` `+0x48`, `job` `+0x50` (`JobHandle`, 8 B), `finished` `+0x58`, `error` `+0x5c`.
@@ -2894,8 +2958,8 @@ mod componentwrapper_offset_tests {
 }
 
 // ===== Leitores de `AppearanceDefinition` e helpers de `DynArray`/trava de `AppearanceResource` =====
-// Overrides de aparência e de máscara ficam no `ComponentState` de `es20_componentes` e a parte
-// ligada em `ES22_COMPONENT_APPEARANCE` (`aparencia`), com chave dupla `(entity_ptr, nome base)`.
+// Overrides de aparência e de máscara ficam no `ComponentState` de `es20_componentes`.
+// O módulo `aparencia` liga cada componente vivo à parte que o forneceu.
 
 /// Caminhos de `partsValues` da definição.
 pub(crate) unsafe fn es20_partes(definicao: *const u8) -> Vec<u64> {
@@ -2939,12 +3003,14 @@ pub(crate) unsafe fn es22_vaga_no_fim(arr: *mut u8, passo: usize) -> Option<*mut
 }
 
 /// Trava exclusiva `+0xF0` do recurso durante `f`.
-pub(crate) unsafe fn es22_com_trava<T>(recurso: *mut u8, f: impl FnOnce() -> T) -> T {
+pub(crate) unsafe fn es22_com_trava<T>(recurso: *mut u8, f: impl FnOnce() -> T) -> Option<T> {
     let trava = recurso.add(ES22_RECURSO_TRAVA);
-    crate::jogo::travas::travar_escrita((trava as *mut c_void) as *mut u8);
+    if !crate::jogo::travas::travar_escrita(trava) {
+        return None;
+    }
     let r = f();
-    crate::jogo::travas::soltar_escrita((trava) as *mut u8);
-    r
+    crate::jogo::travas::soltar_escrita(trava);
+    Some(r)
 }
 
 /// `appearances.PushBack(h)` com a trava exclusiva já tomada.
@@ -3075,7 +3141,8 @@ pub(crate) unsafe fn handle_strong_soma(h: &[u64; 2], delta: i32) {
 pub(crate) unsafe fn resolver_noderef(reg: &Registry, noderef: u64) -> Option<u64> {
     let raiz_f = rtti::resolve_any(reg, &["GlobalNodeID", "worldGlobalNodeID"], "GetRoot")?;
     let raiz = u64::from_le_bytes(rtti::call_func(&raiz_f, std::ptr::null_mut(), &[])?[..8].try_into().ok()?);
-    let f = rtti::resolve_global_function_robust(reg, "ResolveNodeRef");
+    // A entrada nativa exata pode existir fora da lista de globais enumeradas.
+    let f = rtti::resolver_global_por_cname(reg, crate::cname::cname("ResolveNodeRef"));
     if f.is_null() {
         return None;
     }
@@ -4237,11 +4304,13 @@ pub(crate) unsafe fn hashmap_get(mapa: *const u8, chave: u64) -> Option<u64> {
 }
 
 /// `f` com a trava compartilhada do `SharedSpinLock` tomada pelo motor (`0x1000015c8`), solta com −1.
-pub(crate) unsafe fn com_trava_de_leitura<T>(trava: *mut u8, f: impl FnOnce() -> T) -> T {
-    crate::jogo::travas::travar_leitura((trava as *mut c_void) as *mut u8);
+pub(crate) unsafe fn com_trava_de_leitura<T>(trava: *mut u8, f: impl FnOnce() -> T) -> Option<T> {
+    if !crate::jogo::travas::travar_leitura(trava) {
+        return None;
+    }
     let r = f();
-    crate::jogo::travas::soltar_leitura((trava) as *mut u8);
-    r
+    crate::jogo::travas::soltar_leitura(trava);
+    Some(r)
 }
 
 #[cfg(test)]
@@ -4429,72 +4498,94 @@ pub(crate) unsafe fn ler_u64(a: u64) -> u64 {
     rd_u64(a as *const c_void, 0)
 }
 
-// TODO(F2-04, D7 em tmp/decisoes-do-dono-20261003.md): o estado por entidade das natives de `BwmsAparencia` não é solto
-// quando a entidade ou o mundo saem, e uma entidade nova no mesmo endereço herda o que a anterior deixou. O lugar de esvaziar tudo é
-// antes do `GarmentAssembler::OnGameDetach` do motor (o estado dinâmico vai junto com o da entidade). Aqui o `OnGameDetach` (`0x102006b0c`) só existe
-// como sonda dev atrás do marcador `ongamedetach`, com 1 disparo natural na prova de 2026-07-29 (`OnGameDetach` isolado) e sem
-// registro do momento. Os hooks do ciclo de vida (`entidades::ciclo_detach_hook`/`ciclo_uninitialize_hook`/`ciclo_dispose_hook`) só entram com ouvinte
-// de `Entity/*`, e o `Detach` não é a posição: o estado de entidade que sai do mundo e volta tem de ser mantido. Falta, antes de ligar: o hook no
-// produto, prova de que ele dispara em toda saída de sessão (carregar save em jogo, voltar ao menu) e só nela, e a thread em que roda. A soltura
-// esvazia de uma vez `es20_componentes`, `es20_originais`, `es20_componentes_da_parte`, `ES22_COMPONENT_APPEARANCE`, `ES22_RESOURCE_STATE`,
-// `ES67_RESOURCE_OFFSET`, `es20_estados_dinamicos` e `ES20_FILA_DE_ESTADO`. O teste abaixo trava o vazamento de hoje; com a soltura ligada, os
-// asserts de herança viram "nada herdado depois da soltura".
 #[cfg(test)]
-mod estado_sem_gatilho_de_saida_tests {
+mod identidade_da_aparencia_tests {
     use super::{
-        es20_adicionar_mascara, es20_decidir_mascara, es20_esquecer, es20_id_do_componente,
-        es20_ligar_componente, es20_nome_base, es20_nomes_da_parte, es20_original, es22_adicionar_aparencia_do_componente_vivo,
+        es20_adicionar_mascara, es20_decidir_mascara, es20_id_do_componente, es20_ligar_componente,
+        es20_nome_base, es20_nomes_da_parte, es20_original, es22_adicionar_aparencia_do_componente_vivo,
         es22_decidir_aparencia, es22_ligar_componente_vivo, es22_ligar_parte, ES22_RESOURCE_STATE,
     };
+    use crate::aparencia::{add_offset_override, es20_estado_dinamico, es20_guardar_estado, es20_pedir_estado, get_offset_override, ES20_FILA_DE_ESTADO};
+    use crate::aparencia::vida_util::{limpar_donos_expirados, DonoDaAparencia};
     use crate::cname::CName;
-    use crate::diagnostico::{es20_esquecer_originais, es20_esquecer_partes, es22_esquecer};
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     const NOME: &str = "bwms_f204_componente";
 
-    /// Componente em memória: o nome em `+0x40` e `appearanceName`/`appearancePath` em `+0x48`/`+0x68`, o `GetUniqueId`. Vazado: a loja é do
-    /// processo e o endereço tem de ser único.
     fn componente() -> *mut u8 {
-        let c: &'static mut [u64; 32] = Box::leak(Box::new([0u64; 32]));
+        let c = Box::leak(Box::new([0u64; 32]));
         c[0x40 / 8] = crate::cname::intern(NOME);
         c[0x48 / 8] = 0xF204_00A1;
         c[0x68 / 8] = 0xF204_00B1;
         c.as_mut_ptr().cast()
     }
 
+    // Cada bloco tem as contagens forte e fraca; pode sobreviver à entidade que o usava.
+    fn bloco() -> &'static [AtomicU32; 2] {
+        Box::leak(Box::new([AtomicU32::new(1), AtomicU32::new(1)]))
+    }
+
     #[test]
-    fn entidade_nova_no_mesmo_endereco_herda_override_parte_e_originais_da_que_saiu() {
+    fn endereco_reutilizado_nao_herda_estado_e_chamada_atrasada_nao_apaga_o_novo_dono() {
         let e = Box::leak(Box::new([0u64; 32])).as_mut_ptr() as u64;
+        let b = Box::leak(Box::new([0u64; 32])).as_mut_ptr() as u64;
+        let antigo = bloco();
+        let outro = bloco();
+        let novo = bloco();
+        let weak = |entidade, bloco: &[AtomicU32; 2]| [entidade, bloco.as_ptr() as u64];
         let parte = 0xF204_0030u64;
-        // A 1ª entidade pelos caminhos das natives: `AddAppearanceOverrideForComponent`, `LinkComponentToPart`, `LinkPartToAppearanceName`, a
-        // lista da parte do #20, as originais de aparência (0x999) e de máscara (0b1111) lidas na 1ª aplicação e uma tag que esconde o chunk 0.
         let velho = componente();
         let base = unsafe { es20_nome_base(velho) };
-        assert!(unsafe { es22_adicionar_aparencia_do_componente_vivo(e as *mut c_void, velho.cast(), 0xAA, 0x111) });
-        assert!(unsafe { es22_ligar_componente_vivo(e as *mut c_void, velho.cast(), parte) });
-        es22_ligar_parte(e, parte, "bwms_f204_aparencia");
-        unsafe { es20_ligar_componente(e, velho, parte) };
-        let id = unsafe { es20_id_do_componente((0x48, 0x68), velho) };
-        assert_eq!(es20_original(e, id, 1, || 0x999), 0x999);
-        es20_adicionar_mascara(e, 0xAA, CName::lido_do_motor(base), !0b1, false);
-        assert_eq!(unsafe { es20_decidir_mascara(e, velho, || es20_original(e, id, 0, || 0b1111)) }, Some(0b1110));
-        // A entidade sai e nada no produto solta o estado. Entra outra no mesmo endereço, com componente de mesmo nome e mesmo `GetUniqueId`,
-        // aparência 0x555 e máscara 0b0011, que nenhum mod tocou. Sem herança: nada a aplicar, sem parte nem `ResourceState`, originais dela.
-        let novo = componente();
-        let d = unsafe { es22_decidir_aparencia(e, novo, || 0x555) };
-        assert_eq!((d.fontes, d.aparencia, d.parte), ((Some(0x111), None), Some(0x111), Some(parte)), "override e parte da que saiu");
-        assert!(ES22_RESOURCE_STATE.lock().map(|g| g.iter().any(|(k, _)| *k == (e, parte))).unwrap_or(false), "ResourceState da que saiu");
-        assert_eq!(es20_nomes_da_parte(e, parte), vec![crate::cname::intern(NOME)], "lista da parte da que saiu");
-        let id_novo = unsafe { es20_id_do_componente((0x48, 0x68), novo) };
-        assert_eq!(id_novo, id);
-        assert_eq!(es20_original(e, id_novo, 1, || 0x555), 0x999, "original de aparência da que saiu");
-        let mascara = unsafe { es20_decidir_mascara(e, novo, || es20_original(e, id_novo, 0, || 0b0011)) };
-        assert_eq!(mascara, Some(0b1110), "tag e original de máscara da que saiu: sem herança daria None; só com a original nova, 0b0010");
-        // Limpeza do teste; no produto só o selftest chama estas funções.
-        es20_esquecer(e);
-        es20_esquecer_originais(e, id);
-        es20_esquecer_partes(e);
-        es22_esquecer(e, &[base], &[parte]);
+        {
+            let _dono = unsafe { DonoDaAparencia::promover(weak(e, antigo)) }.expect("owner A vivo");
+            assert_eq!(antigo[0].load(Ordering::SeqCst), 2);
+            assert!(unsafe { es22_adicionar_aparencia_do_componente_vivo(e as *mut c_void, velho.cast(), 0xAA, 0x111) });
+            assert!(unsafe { es22_ligar_componente_vivo(e as *mut c_void, weak(velho as u64, bloco()), parte) });
+            es22_ligar_parte(e, parte, "bwms_f204_aparencia!black");
+            unsafe { es20_ligar_componente(e, velho, parte) };
+            let id = unsafe { es20_id_do_componente((0x48, 0x68), velho) };
+            assert_eq!(es20_original(e, id, 1, || 0x999), 0x999);
+            es20_adicionar_mascara(e, 0xAA, CName::lido_do_motor(base), !0b1, false);
+            assert_eq!(unsafe { es20_decidir_mascara(e, velho, || es20_original(e, id, 0, || 0b1111)) }, Some(0b1110));
+            unsafe { add_offset_override(e, 0xAA, parte, 19) };
+            es20_guardar_estado(e, Default::default(), Default::default());
+            es20_pedir_estado(e, parte);
+        }
+        assert_eq!(antigo[0].load(Ordering::SeqCst), 1);
+        {
+            let _dono = unsafe { DonoDaAparencia::promover(weak(b, outro)) }.expect("owner B vivo");
+            es22_ligar_parte(b, parte, "bwms_f204_aparencia!gold");
+            unsafe { add_offset_override(b, 0xAA, parte, 27) };
+        }
+        antigo[0].store(0, Ordering::SeqCst);
+        {
+            let _dono = unsafe { DonoDaAparencia::promover(weak(e, novo)) }.expect("owner A2 vivo no mesmo endereço");
+            let componente_novo = componente();
+            let d = unsafe { es22_decidir_aparencia(e, componente_novo, || 0x555) };
+            assert_eq!((d.fontes, d.aparencia, d.parte), ((None, None), None, None));
+            assert!(!ES22_RESOURCE_STATE.lock().unwrap().iter().any(|(k, _)| *k == (e, parte)));
+            assert!(es20_nomes_da_parte(e, parte).is_empty());
+            assert!(es20_estado_dinamico(e).is_none());
+            assert!(!ES20_FILA_DE_ESTADO.lock().unwrap().iter().any(|(dono, _)| *dono == e));
+            assert_eq!(unsafe { get_offset_override(e, parte) }, 0);
+            let id = unsafe { es20_id_do_componente((0x48, 0x68), componente_novo) };
+            assert_eq!(es20_original(e, id, 1, || 0x555), 0x555);
+            assert_eq!(unsafe { es20_decidir_mascara(e, componente_novo, || 0b0011) }, None);
+            es22_ligar_parte(e, parte, "bwms_f204_aparencia!silver");
+            unsafe { add_offset_override(e, 0xAA, parte, 12) };
+            assert!(unsafe { DonoDaAparencia::promover(weak(e, antigo)) }.is_none());
+            assert_eq!(unsafe { get_offset_override(e, parte) }, 12);
+            assert_eq!(unsafe { get_offset_override(b, parte) }, 27);
+        }
+        novo[0].store(0, Ordering::SeqCst);
+        limpar_donos_expirados();
+        assert!(!ES22_RESOURCE_STATE.lock().unwrap().iter().any(|(k, _)| *k == (e, parte)));
+        assert_eq!(unsafe { get_offset_override(e, parte) }, 0);
+        assert_eq!(unsafe { get_offset_override(b, parte) }, 27);
+        outro[0].store(0, Ordering::SeqCst);
+        limpar_donos_expirados();
+        assert_eq!(unsafe { get_offset_override(b, parte) }, 0);
     }
 }
 

@@ -414,6 +414,15 @@ impl std::fmt::Debug for AnyUserData {
 }
 
 impl AnyUserData {
+    pub fn get<V: FromLua>(&self, k: impl IntoLua) -> Result<V> {
+        let e = self.0.meta.lua.upgrade()
+            .ok_or_else(|| Error::RuntimeError("estado do Lua desfeito".into()))?;
+        let lua = Lua { e };
+        let k = de_rust(k.into_lua(&lua)?);
+        let v = lua.indexar(&Value::UserData(self.clone()), &k)?;
+        V::from_lua(para_rust(v), &lua)
+    }
+
     pub fn is<T: 'static>(&self) -> bool {
         self.0.valor.try_borrow().is_ok_and(|b| b.is::<T>())
     }

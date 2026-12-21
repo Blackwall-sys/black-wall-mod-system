@@ -1,11 +1,5 @@
-// bwms-job-queue.reds — `JobQueue`: roda o método `Handle` de um objeto de script como job no pool de threads do motor, pela fila
-// (`JobQueue`) e pelo despachante que o `MeshComponent::LoadResource` usa. Sem tamanho, `Handle()` roda uma vez; com tamanho, `Handle(from: Int32, to: Int32)`
-// roda em lotes que cobrem [0, size) e `Finish(size: Int32)` uma vez, depois de todos os lotes. O último parâmetro `group: Uint64`, opcional nos dois,
-// recebe o grupo do job, e `Create(group)` abre uma fila nele pra despachar de dentro do job. `DispatchWait` faz os próximos jobs da fila esperarem o job
-// de outra (`Finalize`); `SyncWaitUntilFinished` segura a thread até os jobs da fila terminarem ou o tempo acabar. Os dois fecham a fila. O `Handle`
-// roda fora da thread do jogo: só mexe no próprio objeto.
-
 native func BwmsJobQueueCreate(group: Uint64) -> Uint64;
+native func BwmsJobQueueCreateManaged(owner: ref<IScriptable>, group: Uint64) -> Uint64;
 native func BwmsJobQueueDispatch(queue: Uint64, job: ref<IScriptable>, size: Int32, batch: Int32) -> Bool;
 native func BwmsJobQueueWait(queue: Uint64, job: Uint64) -> Bool;
 native func BwmsJobQueueFinalize(queue: Uint64) -> Uint64;
@@ -16,7 +10,7 @@ public class BwmsJobQueue extends IScriptable {
 
     public static func Create(opt group: Uint64) -> ref<BwmsJobQueue> {
         let fila: ref<BwmsJobQueue> = new BwmsJobQueue();
-        fila.m_queue = BwmsJobQueueCreate(group);
+        fila.m_queue = BwmsJobQueueCreateManaged(fila, group);
         return fila;
     }
 

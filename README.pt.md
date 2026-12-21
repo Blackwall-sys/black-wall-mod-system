@@ -4,18 +4,42 @@
 
 **Runtime nativo de modding de Cyberpunk 2077 para macOS / Apple Silicon.**
 
-100% Rust + redscript. Sem máquina virtual, sem camada de compatibilidade, sem streaming do Windows — os
-mods rodam diretamente dentro do build nativo macOS do jogo.
+O **BWMS 0.1.5c BETA** melhora a compatibilidade dos mods com a atualização 2.51 de Cyberpunk 2077 no Mac e corrige parte dos problemas relatados na 2.50. As demais correções seguem em desenvolvimento para a 0.1.6.
 
-> **Status: BETA 0.1.5** — cedo, mas real. Este README é honesto sobre o que
-> funciona hoje versus o que está no roadmap. Apenas single-player.
+**[Baixar BWMS 0.1.5c BETA para Apple Silicon](https://github.com/Blackwall-sys/black-wall-mod-system/releases/download/v0.1.5c/bwms-0.1.5c-macOS-AppleSilicon.zip)** · [Histórico de alterações](docs/CHANGELOG-0.1.5c-PUBLICO.md)
 
----
+> Apenas para um jogador. Faça backup dos saves antes de atualizar.
+
+O instalador confere a versão do executável e do cache do jogo antes de alterar a instalação. Os testes em partida desta revisão cobrem Steam 2.51 e GOG 2.5.0.
+
+A compatibilidade depende das funções que cada mod usa. Os arquivos `.xl` dos mods devem ficar na estrutura da pasta `Mods/` do jogo. Mods que exigem uma `.dll` do Windows permanecem incompatíveis.
+
+- O guarda-roupa exibe a calça e as botas que podiam sumir da prévia após recarregar uma partida. A janela de salvar traje reconhece o campo de nome e a confirmação.
+- A loja virtual atualiza o saldo ao abrir e após a compra. A correção também cobre saldos altos.
+- O BWMS retoma a tela de carregamento depois que você confirma o aviso de save modificado. O instalador reconhece os metadados da GOG dentro do aplicativo.
+
+Os ensaios usaram peças do próprio jogo e uma loja de teste. Conjuntos de roupas e catálogos de terceiros podem ter resultados diferentes.
+
+## Instalação e atualização
+
+1. Faça backup dos saves e feche o jogo.
+2. Baixe o ZIP para Apple Silicon na [página da versão](https://github.com/Blackwall-sys/black-wall-mod-system/releases/tag/v0.1.5c). O arquivo automático de código-fonte não contém o instalador completo.
+3. Extraia o pacote inteiro e abra `INSTALAR.command` na pasta extraída. Se necessário, indique a pasta da instalação. Mantenha o núcleo e os scripts da mesma versão.
+4. Pela Steam, inicie pela biblioteca. Na GOG, abra `Cyberpunk2077.app` diretamente. O Galaxy pode restaurar o executável original.
+5. Comece sem mods extras e reative um de cada vez. Consulte `Mods/BWMS-RELATORIO.txt` se algum mod falhar. Os mods de terceiros são instalados separadamente.
+
+Na instalação manual, coloque cada mod uma única vez em `Mods/<nome do mod>/` e mantenha as subpastas originais. O BWMS monta os arquivos `.archive` em `archive/Mac/mod/BWMS-Mods/`. Evite duplicá-los. Deixe os pacotes de plugins do Windows fora de `red4ext/plugins/`.
+
+No menu principal ou no de pausa, abra **Configurações de mods** para ver as opções compatíveis. Após carregar a partida, abra **Configurações > Cheats BWMS** para ver o painel completo. No menu de pausa, **Cheats BWMS** oferece atalhos para modo imortal, cura e dinheiro.
+
+### Desinstalação
+
+Desligue God Mode e invisibilidade no jogo e salve a partida antes de desinstalar. O jogo pode gravar esses efeitos no save. Feche o jogo, execute `extras/DESINSTALAR.command` e selecione a mesma instalação. O instalador confere o backup e restaura o executável, a assinatura disponível e o cache original. Se a loja já tiver substituído o executável, siga o aviso do instalador.
 
 ## O que faz
 
 O BWMS é um runtime nativo e um conjunto de ferramentas de dados para o build Apple Silicon
-do jogo. A partir da 0.1.5:
+do jogo. A partir da 0.1.5c:
 
 - **Console in-game** — um console de desenvolvedor desenhado sobre o jogo pelo
   renderizador Metal do próprio BWMS (sem biblioteca de interface de terceiro). É um **console de comandos nativo**,
@@ -23,12 +47,15 @@ do jogo. A partir da 0.1.5:
   `godmode`, `help`. O Rust do BWMS também entende linha de console Lua de Windows colada
   (`Game.AddMoney(N)`, `Game.AddToInventory(...)` e `callm Namespace.Método(args)`) e a
   traduz em chamadas nativas.
+  Abra com **F1** ou com a tecla da crase. Se o console ficar invisível,
+  inclua `red4ext/bwms-ultimo-boot.txt` no relato. As linhas `overlay:` indicam
+  se o BWMS recebeu o atalho, obteve uma textura Metal e codificou um quadro do console.
 - **Mods `.lua`** — mod de Windows feito de `.lua` roda pela pasta `Mods/`: o Rust do próprio BWMS
   lê e executa os `.lua` de Windows, sem código de terceiro. A janela dele sai no terminal do
   BWMS. Mod que precisa de `.dll` não roda. Testado em jogo com um mod de câmera em terceira pessoa.
 - **Cheats** — god mode, capacidade de carga, toggles de dano e recursos, eddies,
   atributos, perks, veículos e conveniências single-player similares (~15), expostos
-  como ações nativas em redscript num painel **Configurações > Mods** próprio (UI em
+  como ações nativas em redscript num painel **Configurações > Cheats BWMS** próprio (UI em
   redscript do BWMS).
 - **Pular boot de 3 níveis** — um seletor (Desligado / até o menu / direto pra gameplay,
   zero input) com tela de carregamento no boot e barra de progresso real; vale a partir
@@ -43,26 +70,10 @@ do jogo. A partir da 0.1.5:
   na pasta do jogo (Nexus e outros sites). O selo do canto superior direito e a aba
   Mods do console mostram os mods dos dois, cada um com luz verde, amarela ou vermelha.
 
-Loja: **Steam, versão 2.5 do jogo, testada e funcionando.** A versão 2.3.1 deixou de
-ser suportada. O instalador recusa GOG e Epic: o bwms usa endereços da build da Steam,
-e noutra build o jogo fecha no boot (`BWMS_IGNORE_BUILD_CHECK=1` força a instalação,
-por sua conta). Mods do Windows: mods com `.reds` que chamam funções que o jogo não
-tem, com `.xl` e com `.yaml`/`.tweak` funcionam dentro do que o bwms cobre — dois mods
-de Windows com telas próprias compilam e carregam, e na 2.5 as telas deles abriram em
-jogo com os itens e o controller do mod (build de desenvolvimento). Os `.xl` da pasta `Mods/` do jogo entram nas tabelas de runtime no boot;
-fora da `Mods/`, seções do `.archive.xl` não são aplicadas.
-
-É software beta. Espere arestas. Sempre faça backup dos seus saves antes de usar
-cheats (veja o disclaimer no rodapé).
-
----
-
 ## O que mudou desde a 0.1.4
 
-Lista completa: [`docs/CHANGELOG-0.1.5-PUBLICO.md`](docs/CHANGELOG-0.1.5-PUBLICO.md).
-
-- **Cyberpunk 2.5.** O 0.1.5 é para a versão 2.5 do jogo (Steam); a 2.3.1 deixou de ser
-  suportada, e o instalador confere 22 pontos do binário. A 2.5 trouxe nativos o
+- **Cyberpunk 2.5.** O instalador confere a impressão digital de cada build
+  compatível. A 2.5 trouxe nativos o
   `CallbackSystem` (só eventos `Session/*` e `Resource/*`), o `ScriptableService`, o
   `GameInstance.GetCallbackSystem()` e métodos de interface (`GetParentWidget`, foco,
   quebra de linha do texto, `SetPath`): o BWMS usa o do jogo onde serve e completa onde
@@ -191,55 +202,17 @@ conquista no Mac: não medido.
 
 ---
 
-## Requisitos
+## Compilação no Mac
 
-- macOS em **Apple Silicon** (M1 / M2 / M3 / M4). Testado no macOS 27; o macOS 26 não
-  foi testado por nós (há um relato de crash com a 0.1.4 no macOS 26.6.2).
-- **Rust** (stable) instalado via [rustup](https://rustup.rs), com o
-  target `aarch64-apple-darwin`.
-- `codesign` (vem com o macOS). Só isso: o passo de alinhamento do Mach-O que o
-  build precisa é um binário Rust pequeno, compilado junto com o resto — então
-  **não é mais preciso ter `python3`**. Antes era; deixou de ser.
-- Uma cópia legítima e instalada de Cyberpunk 2077 (build macOS da Steam,
-  versão 2.5).
-
-Você **não** precisa do app Xcode completo ou do Homebrew para compilar o runtime.
-
-Adicione o build target uma vez:
+Os jogadores só precisam do ZIP da versão. Para compilar o código, use as ferramentas de linha de comando da Apple e [Rust](https://rustup.rs) com o alvo `aarch64-apple-darwin`.
 
 ```sh
 rustup target add aarch64-apple-darwin
-```
-
----
-
-## Compilar a partir do código-fonte
-
-Estes são os comandos exatos e reproduzíveis. O runtime e todas as ferramentas compilam
-só com os crates locais incluídos neste repositório, sem dependências do crates.io —
-nada além disso é necessário.
-
-### 1. Runtime (a dylib do produto)
-
-```sh
 cd cp77-console
 ./build-core.sh
 ```
 
-`build-core.sh` compila com `cargo` (perfil `publico`), remapeia os build paths (por
-privacidade), aplica o conserto de alinhamento da tabela de símbolos (`fix-symtab-align`,
-compilado de `src/bin/`), define um install-name limpo, assina o resultado ad-hoc e
-imprime a conferência do alinhamento (`stroff mod8=0` = carregável). Com o toolchain
-nightly e o `rust-src` instalados, ele também recompila a `std` com `panic=immediate-abort`
-e a dylib sai menor; no stable a única diferença é o tamanho. Se o binário do jogo estiver
-no disco (`CP77_DIR`), ele antes refaz a tabela de endereços em `dados/`; sem ele, vale a
-tabela que já está neste repositório.
-
-**Saída:** `target/libcp77_console-publico.dylib`
-
-O crate `cp77-console` não depende de nenhum pacote do crates.io: além da biblioteca
-padrão, usa só o `bwms-primitives` deste repositório, então compila offline sem setup
-extra.
+O roteiro aplica o alinhamento da tabela de símbolos, ajusta o nome da biblioteca e assina a saída localmente. Ele usa as tabelas distribuídas em `dados/`. A compilação padrão usa `bwms-primitives` e `bwms-lua` deste repositório. O resultado fica em `cp77-console/target/libcp77_console-publico.dylib`.
 
 ### 2. Ferramentas de dados (opcional)
 
@@ -269,49 +242,19 @@ compilação manual separada para os usuários finais. O instalador copia o `scc
 
 ---
 
-## Instalar (usuários finais)
-
-Para jogadores que só querem rodar os mods (sem necessidade de desenvolvimento):
-
-1. Baixe o zip do release e descompacte-o.
-2. Rode **`INSTALAR.command`** (ou `bwms-install.sh "<game dir>"` de um
-   terminal).
-3. Inicie o jogo pela **Steam (Play)** — não pelo Finder.
-
-O instalador adiciona uma entrada `LC_LOAD_DYLIB` ao binário do jogo e reassina o
-`.app` ad-hoc só com as exceções `com.apple.security.cs.*` de que o dylib precisa.
-Os entitlements de identidade da CDPR saem: eles são presos ao certificado da CDPR,
-e numa assinatura ad-hoc o macOS recusa abrir o jogo com eles. Ele usa apenas
-ferramentas base do macOS (`codesign`, `xattr`): sem senha, sem mudanças no SIP ou
-Gatekeeper.
-
-Antes de desinstalar, desligue o God Mode e a invisibilidade no jogo e salve: o
-próprio jogo grava o God Mode no save, e a invisibilidade é um efeito que o jogo
-marca para salvar.
-
-Para desinstalar, rode `extras/DESINSTALAR.command` (de um terminal:
-`bwms-install.sh --restore "<game dir>"`). Ele põe o binário original de volta e
-reassina o jogo ad-hoc; a assinatura da CDPR só volta com o "Verificar integridade
-dos arquivos do jogo" da Steam. Se a Steam já pôs o binário dela (numa atualização
-ou no "Verificar integridade"), ele não copia nada por cima e só tira os scripts do
-BWMS. Limpeza completa opcional: apague `red4ext/`,
-`Mods/BWMS-RELATORIO.txt` e, em `r6/cache/`, `final.redscripts.bwms-bak`,
-`final.redscripts.bk` e `final.redscripts.ts`.
-
----
-
 ## Layout do repositório
 
 ```
 cp77-console/            A dylib do runtime (console in-game, pontes nativas)
 bwms/                    Ferramenta de linha de comando unificada (`bwms mods checar`: checar os scripts do jogo; `bwms tweak`: ler / editar tweakdb.bin; `bwms archive`: ler / extrair containers .archive; `bwms input`: mesclar definições de keybind / input) + `bwms-helper`, o ajudante sem privilégio usado pelo instalador (`src/bin/`)
 bwms-primitives/         Fonte única do que o runtime e as ferramentas calculam igual (crate-folha): hashes, endereços do jogo, parser de `.yaml`/`.tweak`, tabelas de runtime da `Mods/`, migração da biblioteca, núcleos puros
+bwms-lua/                Leitor de mods Lua em Rust
 r6/scripts/blackwall-mods/   fontes redscript (compilados no momento da instalação)
                          — mesmo conjunto que o pacote publicado leva
 example-plugin/          Plugin nativo de exemplo (C ABI), pra autores de mod
                          (o pacote publicado leva esta mesma fonte em `engine/example-plugin/`)
 docs/                    API pro modder, changelog público
-INSTALAR.command         Instalador para usuário final (ponto de entrada)
+INSTALAR.command         Fontes do instalador do pacote
 bwms-install.sh          Script instalador (terminal / scriptável)
 ```
 
@@ -345,5 +288,7 @@ legal do jogo para usá-lo.
 - O BWMS é **gratuito**. Doações são bem-vindas, mas nunca obrigatórias.
 
 Criado por **Blackwall**.
+
+Agradecemos a [@ybeyazid](https://github.com/ybeyazid) pelos caminhos adicionais do instalador no [PR #4](https://github.com/Blackwall-sys/black-wall-mod-system/pull/4), pelo diagnóstico da restauração e de endereços sem correspondência na [issue #5](https://github.com/Blackwall-sys/black-wall-mod-system/issues/5) e pelos testes de apresentação de quadros no Metal e de controle do cursor no [PR #6](https://github.com/Blackwall-sys/black-wall-mod-system/pull/6).
 
 Home do projeto: `https://github.com/Blackwall-sys/black-wall-mod-system`

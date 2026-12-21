@@ -38,7 +38,25 @@ if [ -f "$GOG_BIN" ]; then
     { echo "# Steam 2.5.0 -> GOG 2.5.0, gerado pelo build-core.sh: resolver_em_outro_build contra dados/enderecos-steam-2.5.0$v.bin e o binário GOG"
       echo "# vanilla, mais dados/enderecos-gog-2.5.0-manuais.txt. Não editar à mão."
       { cat "$T/pares"; echo; cat "$T/manuais"; } | grep -v '^$' | sort -u; } > "dados/enderecos-gog-2.5.0$v.txt"
-    echo "gog$v: $(grep -vc '^#' "dados/enderecos-gog-2.5.0$v.txt") pares; sem par: $(grep -vxF -f <(cut -d' ' -f1 "$T/manuais") "$T/sem" | tr '\n' ' ')"
+    sem_par=$(grep -vxF -f <(cut -d' ' -f1 "$T/manuais") "$T/sem" | tr '\n' ' ')
+    echo "gog$v: $(grep -vc '^#' "dados/enderecos-gog-2.5.0$v.txt") pares; sem par: $sem_par"
+    # No GOG o `rebase` devolve nulo para endereço sem par, e quase todo chamador converte o resultado em função sem conferir: endereço sem
+    # par usado em código do build público derruba o jogo da GOG no endereço 0. Comentário e item `cfg(feature = "devtools")` não contam.
+    if [ "$v" = "-publico" ] && [ -n "${sem_par// /}" ]; then
+      usos=""
+      for a in $sem_par; do
+        h=${a#0x}
+        usos+=$(find src -name '*.rs' ! -name selftest.rs ! -name so_dev.rs ! -name terminal_re.rs ! -name vtabledump.rs ! -name camscan.rs \
+          ! -path '*/diagnostico/ai.rs' ! -path '*/vr/captura.rs' -print0 | xargs -0 awk -v a="$a" -v b="0x${h:0:1}_${h:1:4}_${h:5:4}" '
+            FNR == 1 { dev = 0 }
+            /^[[:space:]]*\/\// { next }
+            index(tolower($0), a) || index(tolower($0), b) { if (!dev) print FILENAME ":" FNR ": " a }
+            /^[[:space:]]*#\[cfg\(feature = "devtools"\)\]/ { dev = 1; next }
+            /[^[:space:]]/ { dev = 0 }')
+      done
+      [ -z "$usos" ] || { echo "ABORTADO: endereço sem par no GOG usado no build público (no GOG vira chamada ao endereço 0):"; echo "$usos"
+        echo "Ache o par no binário GOG (dados/enderecos-gog-2.5.0-manuais.txt) ou ponha o uso atrás de devtools."; rm -rf "$T"; exit 1; }
+    fi
   done
   rm -rf "$T"
 fi
@@ -64,12 +82,13 @@ if [ "$DEV" = "0" ] && rustup run nightly rustc --version >/dev/null 2>&1 \
   export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${US}-Zunstable-options${US}-Cpanic=immediate-abort"
 fi
 
+ENTRADAS=$(bash ./manifesto-build.sh entradas "$PERFIL")
 if [ -n "$NIGHTLY" ]; then
   ALVO="$(rustc -vV | awk '/^host:/{print $2}')"
-  cargo "$NIGHTLY" build --profile "$PERFIL" -Z build-std=std,panic_abort --target "$ALVO" "$@"
+  cargo "$NIGHTLY" build --locked -Z checksum-freshness --profile "$PERFIL" -Z build-std=std,panic_abort --target "$ALVO" "$@"
   D=target/$ALVO/$DIR/libcp77_console.dylib
 else
-  cargo build --profile "$PERFIL" "$@"
+  cargo build --locked --profile "$PERFIL" "$@"
   D=target/$DIR/libcp77_console.dylib
 fi
 codesign --remove-signature "$D" 2>/dev/null || true
@@ -90,8 +109,15 @@ codesign -s - --force "$D"
 # nightly entra). Quem empacota não deve ter que adivinhar: fica sempre uma cópia com nome fixo.
 if [ "$DEV" = "0" ]; then
   cp "$D" target/libcp77_console-publico.dylib
-  codesign -s - --force target/libcp77_console-publico.dylib 2>/dev/null || true
+  codesign -s - --force target/libcp77_console-publico.dylib
   echo "publico: target/libcp77_console-publico.dylib ($(wc -c < "$D" | tr -d ' ') B, $([ -n "$NIGHTLY" ] && echo 'nightly+build-std' || echo 'estável'))"
 fi
 m=$(otool -l "$D" 2>/dev/null | awk '/cmd LC_SYMTAB/{x=1} x&&/stroff/{print ($2%8); exit}')
 echo "core: $D  (stroff mod8=$m — 0=loadable)"
+[ "$m" = 0 ] || { echo "Alinhamento inválido."; exit 8; }
+FINAL=$D
+if [ "$DEV" = 0 ]; then FINAL=target/libcp77_console-publico.dylib; fi
+codesign --verify --strict "$FINAL"
+if [ "$#" = 0 ] || { [ "$#" = 2 ] && [ "$1" = --features ] && [ "$2" = devtools,capture ]; }; then
+  bash ./manifesto-build.sh gravar "$PERFIL" "$FINAL" "$ENTRADAS"
+fi

@@ -100,6 +100,10 @@ unsafe fn handle_do_slot(comp: *mut c_void, slot: u64) -> Result<*const c_void, 
 /// `RegisterAffectedItem(comp, itemTDBID, &Handle<ItemObject>)` pro item que está no `slot`. Devolve o TweakDBID
 /// do item (o `ItemObject::ItemID.tdbid`, a chave com que o motor guarda o item afetado).
 pub(crate) unsafe fn registrar_item_do_slot(comp: *mut c_void, slot: u64) -> Result<u64, &'static str> {
+    let endereco = crate::rebase(REGISTER_AFFECTED_VM);
+    if endereco.is_null() {
+        return Err("rotina de registro do slot indisponível");
+    }
     let handle = handle_do_slot(comp, slot)?;
     let obj = rd_u64(handle, 0);
     if obj == 0 {
@@ -110,16 +114,21 @@ pub(crate) unsafe fn registrar_item_do_slot(comp: *mut c_void, slot: u64) -> Res
     }
     let item = rd_u64(obj as *const c_void, ITEMOBJECT_ITEMID_OFF);
     let f: unsafe extern "C" fn(*mut c_void, u64, *const c_void) =
-        std::mem::transmute(crate::rebase(REGISTER_AFFECTED_VM));
+        std::mem::transmute(endereco);
     f(comp, item, handle);
     REGISTRADOS.fetch_add(1, Ordering::Relaxed);
     Ok(item)
 }
 
-unsafe fn desregistrar_item(comp: *mut c_void, item: u64) {
-    let f: unsafe extern "C" fn(*mut c_void, u64) = std::mem::transmute(crate::rebase(UNREGISTER_AFFECTED_VM));
+unsafe fn desregistrar_item(comp: *mut c_void, item: u64) -> bool {
+    let endereco = crate::rebase(UNREGISTER_AFFECTED_VM);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: unsafe extern "C" fn(*mut c_void, u64) = std::mem::transmute(endereco);
     f(comp, item);
     DESREGISTRADOS.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 unsafe extern "C" fn onattach(comp: *mut c_void, a2: u64) {
@@ -169,7 +178,9 @@ unsafe extern "C" fn unequip(comp: *mut c_void, item: u64, slot: u64) {
     if !precisa_ramo_afetado(slot, base, afetados) {
         return;
     }
-    desregistrar_item(comp, item);
+    if !desregistrar_item(comp, item) {
+        return;
+    }
     crate::veredito_dev!(
         "[tpp-slots] unequip slot={slot:#x} base={:#x} item={item:#x} -> desregistrado",
         base.unwrap_or(0)
@@ -286,8 +297,8 @@ pub(crate) unsafe fn desregistrar_teste(slot_nome: &str) {
             return;
         }
     };
-    desregistrar_item(comp, item);
-    crate::veredito_dev!("[tpp-slots] tppdesregteste {slot_nome} item={item:#x} -> desregistrado");
+    let desregistrado = desregistrar_item(comp, item);
+    crate::veredito_dev!("[tpp-slots] tppdesregteste {slot_nome} item={item:#x} -> desregistrado={desregistrado}");
     relatorio();
 }
 

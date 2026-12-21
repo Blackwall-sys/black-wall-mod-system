@@ -1,0 +1,30 @@
+# Impressão digital do binário do jogo que o BWMS conhece: endereço absoluto + os 8 bytes que
+# estão lá. Gerado do Cyberpunk 2077 2.5.0 (Steam, macOS arm64, CFBundleVersion 5814786). O instalador lê os mesmos
+# offsets no binário do usuário; se algum ponto não bater, é outra build e os hooks do BWMS
+# iriam parar no meio de outra função — o SIGTRAP que o relatório de 2026-09-04 (Epic) mostrou.
+# formato: <endereco-vm-hex> <8-bytes-hex>
+0x1000015c8 280080520800e838
+0x10002d170 f657bda9f44f01a9
+0x104ddf868 ff4301d1f65702a9
+0x10198e1c8 ff4305d1f85f11a9
+0x1019b95f4 082c42391f01016b
+0x101a2bf84 f85fbca9f65701a9
+0x1051d71dc f85fbca9f65701a9
+0x104709d58 082440b908020034
+0x104fe5898 088840391f01016b
+0x1016f099c 682e04d0007d44f9
+0x101074b44 010400f9021000b9
+0x1010e4454 ff4301d1f85f01a9
+0x104bbb1c8 ff0307d1fc6f19a9
+0x102803660 ff4301d1e923016d
+0x101ae0ae4 085040f9680000b4
+0x101ea0738 ffc301d1f85f03a9
+0x102008310 ff0301d1f44f02a9
+0x102088fdc 08e20390004d45f9
+0x10151a118 ff4303d1fa6708a9
+0x10494e990 82050034f657bda9
+0x10424ecdc f657bda9f44f01a9
+0x10431d76c ff0307d1f85f18a9
+# Registro das funções globais e das classes nativas antes do bind dos scripts.
+0x1011a8e58 ffc301d1f65704a9
+0x1011a84b4 ff4303d1fc6f07a9

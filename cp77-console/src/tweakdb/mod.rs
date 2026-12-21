@@ -30,16 +30,25 @@ const ADDR_RECORD_EXISTS: u64 = 0x1_037c_eebc; // RecordExists(TweakDB* x0, Twea
 
 /// `RecordExists` do motor ([`ADDR_RECORD_EXISTS`]): 1 se o record já está no mapa de records.
 #[inline(always)]
-unsafe fn registro_existe(tdb: *mut c_void, id: u64) -> u8 {
-    let f: extern "C" fn(*mut c_void, u64) -> u8 = std::mem::transmute(crate::rebase(ADDR_RECORD_EXISTS));
-    f(tdb, id)
+unsafe fn registro_existe(tdb: *mut c_void, id: u64) -> Option<u8> {
+    let endereco = crate::rebase(ADDR_RECORD_EXISTS);
+    if endereco.is_null() {
+        return None;
+    }
+    let f: extern "C" fn(*mut c_void, u64) -> u8 = std::mem::transmute(endereco);
+    Some(f(tdb, id))
 }
 
 /// `CreateRecord` do motor ([`ADDR_CREATE_RECORD`]): aloca e insere o handle do record novo no mapa.
 #[inline(always)]
-unsafe fn criar_registro(tdb: *mut c_void, tipo: u32, id: u64) {
-    let f: extern "C" fn(*mut c_void, u32, u64) = std::mem::transmute(crate::rebase(ADDR_CREATE_RECORD));
-    f(tdb, tipo, id)
+unsafe fn criar_registro(tdb: *mut c_void, tipo: u32, id: u64) -> bool {
+    let endereco = crate::rebase(ADDR_CREATE_RECORD);
+    if endereco.is_null() {
+        return false;
+    }
+    let f: extern "C" fn(*mut c_void, u32, u64) = std::mem::transmute(endereco);
+    f(tdb, tipo, id);
+    true
 }
 
 // ===== hashes — FONTE ÚNICA no crate `bwms-primitives` (a MESMA impl do tweakdb-tool offline).
@@ -73,7 +82,7 @@ pub unsafe fn create_record_rt(class_name: &str, new_name: &str) {
         "[tdb] create: entrando — singleton={t:p} loaded=1 id={id:#x} typeHash={type_hash:#010x}"
     ));
     crate::log("[tdb] create: chamando RecordExists(before)...");
-    let before = registro_existe(t, id);
+    let Some(before) = registro_existe(t, id) else { return };
     crate::log(&format!("[tdb] create: RecordExists(before)={before}"));
     if before != 0 {
         crate::log(&format!(
@@ -82,9 +91,11 @@ pub unsafe fn create_record_rt(class_name: &str, new_name: &str) {
         return;
     }
     crate::log("[tdb] create: chamando CreateRecord...");
-    criar_registro(t, type_hash, id);
+    if !criar_registro(t, type_hash, id) {
+        return;
+    }
     crate::log("[tdb] create: CreateRecord retornou; validando...");
-    let after = registro_existe(t, id);
+    let Some(after) = registro_existe(t, id) else { return };
     crate::log(&format!(
         "[tdb] CreateRecord('{class_name}' typeHash={type_hash:#010x}, '{new_name}' id={id:#x}) -> RecordExists antes={before} depois={after} {}",
         if after != 0 { "✓✓ RECORD REGISTRADO EM RUNTIME (jogo resolve)" } else { "✗ falhou" }
@@ -123,7 +134,7 @@ pub unsafe fn create_record_by_id(type_hash: u32, id: u64) -> bool {
     if !loaded {
         return false;
     }
-    if registro_existe(t, id) != 0 {
+    if registro_existe(t, id) != Some(0) {
         return false; // já existe — CreateRecord real também aborta nesse caso
     }
     // O `CreateRecord` toma a trava do mapa de records (`+0x21`, `0x1037cd264`) exclusiva e gira até o byte zerar, sem teto. Byte não zero
@@ -140,8 +151,7 @@ pub unsafe fn create_record_by_id(type_hash: u32, id: u64) -> bool {
             );
         }
     }
-    criar_registro(t, type_hash, id);
-    let ok = registro_existe(t, id) != 0;
+    let ok = criar_registro(t, type_hash, id) && registro_existe(t, id).is_some_and(|existe| existe != 0);
     crate::log_dev!("[tdbmanager] CreateRecord(id={id:#x}, typeHash={type_hash:#010x}) -> {ok}");
     ok
 }
@@ -149,7 +159,7 @@ pub unsafe fn create_record_by_id(type_hash: u32, id: u64) -> bool {
 /// `RecordExists` do motor (mapa por id, `TweakDB+0x58`).
 pub(crate) unsafe fn record_existe(id: u64) -> bool {
     let Some(t) = singleton() else { return false };
-    registro_existe(t as *mut c_void, id) != 0
+    registro_existe(t as *mut c_void, id).is_some_and(|existe| existe != 0)
 }
 
 /// O nome de propriedade do getter `getter` que tem flat no record `source_id`, e a entrada desse flat no índice.
@@ -556,6 +566,71 @@ pub unsafe fn get_flat_value_by_id(t: *const u8, id: u64) -> Option<*mut u8> {
 /// de flat já provada + `bwms_primitives::tweak_db_id_derive` (derivação de sufixo, já provada).
 pub unsafe fn get_flat_tdbid(t: *const u8, id: u64) -> Option<u64> {
     get_flat_escalar(t, id, "TweakDBID")
+}
+
+/// Para consultas feitas por ganchos de aparência, que podem rodar fora da thread do jogo.
+pub(crate) unsafe fn get_flat_tdbid_protegido(t: *mut u8, id: u64) -> Option<u64> {
+    if !mutex00_lock_shared(t) {
+        return None;
+    }
+    let valor = get_flat_tdbid(t, id);
+    mutex00_unlock_shared(t);
+    valor
+}
+
+/// Consulta os pais dos slots sob uma única trava. O gancho pode rodar antes de
+/// uma escrita no TweakDB soltar a trava, então a consulta não espera por ela.
+pub(crate) unsafe fn algum_slot_tem_pai(t: *mut u8, slots: &[u64], pai: u64) -> bool {
+    if slots.is_empty() {
+        return false;
+    }
+    let trava = &*t.add(0x20).cast::<std::sync::atomic::AtomicU8>();
+    let atual = trava.load(Ordering::Relaxed);
+    if atual >= crate::jogo::travas::TRAVA_ESCRITA - 1
+        || trava.compare_exchange(atual, atual + 1, Ordering::Acquire, Ordering::Relaxed).is_err()
+    {
+        return false;
+    }
+    let encontrou = slots.iter().any(|&slot| {
+        get_flat_tdbid(t, bwms_primitives::tweak_db_id_derive(slot, ".parentSlot"))
+            .is_some_and(|id| bwms_primitives::tweak_db_id_chave(id) == pai)
+    });
+    mutex00_unlock_shared(t);
+    encontrou
+}
+
+#[test]
+fn consulta_de_slot_le_o_pai_atual_e_nao_espera_escrita() {
+    extern "C" fn tipo(_: *mut c_void, _: *mut u64) -> *mut u64 {
+        crate::cname::cname("TweakDBID") as *mut u64
+    }
+    extern "C" fn dado(valor: *mut c_void) -> *mut c_void {
+        valor.cast::<u64>().wrapping_add(1).cast()
+    }
+
+    let slot = tweak_db_id("OutfitSlots.Teste");
+    let pai = tweak_db_id("AttachmentSlots.Head");
+    let outro = tweak_db_id("AttachmentSlots.Eyes");
+    let mut vtable = [0usize; 0xf8 / 8];
+    vtable[0xe8 / 8] = tipo as *const () as usize;
+    vtable[0xf0 / 8] = dado as *const () as usize;
+    let mut flat = [vtable.as_ptr() as u64, pai | (4 << 48), 0];
+    let entradas = [bwms_primitives::tweak_db_id_derive(slot, ".parentSlot")];
+    let mut banco = [0u64; 0x100];
+    banco[FLATS_OFF / 8] = entradas.as_ptr() as u64;
+    banco[FLATS_CAP_OFF / 8] = 1 | (1 << 32);
+    banco[FLAT_DATA_BUFFER_OFF / 8] = flat.as_mut_ptr() as u64;
+    banco[0x20 / 8] = crate::jogo::travas::TRAVA_ESCRITA as u64;
+    let t = banco.as_mut_ptr().cast();
+    assert!(!unsafe { algum_slot_tem_pai(t, &[slot], pai) });
+    assert_eq!(banco[0x20 / 8], crate::jogo::travas::TRAVA_ESCRITA as u64);
+    banco[0x20 / 8] = 0;
+    assert!(!unsafe { algum_slot_tem_pai(t, &[slot], outro) });
+    assert!(unsafe { algum_slot_tem_pai(t, &[slot], pai) });
+    unsafe { flat.as_mut_ptr().add(1).write(outro) };
+    assert!(!unsafe { algum_slot_tem_pai(t, &[slot], pai) });
+    assert!(unsafe { algum_slot_tem_pai(t, &[slot], outro) });
+    assert_eq!(banco[0x20 / 8], 0);
 }
 
 /// Flat `CName` por ID (o `<record>.appearanceName` do pedido do ItemFactory): mesma leitura do
@@ -1776,7 +1851,7 @@ struct ConsultaDoTweakDb(*mut u8);
 impl bwms_primitives::operacoes::ConsultaDeHeranca for ConsultaDoTweakDb {
     // `RecordExists` do motor: só no TweakDB do jogo (o falso dos testes não chega aqui).
     fn record_existe(&self, record: &str) -> bool {
-        unsafe { registro_existe(self.0 as *mut c_void, tweak_db_id(record)) != 0 }
+        unsafe { registro_existe(self.0 as *mut c_void, tweak_db_id(record)).is_some_and(|existe| existe != 0) }
     }
     fn flat_existe(&self, flat: &str) -> bool {
         unsafe { find_flat_entry_by_id(self.0, tweak_db_id(flat)).is_some() }
@@ -2025,6 +2100,10 @@ pub(crate) fn ops_do_arquivo(path: &str, is_ep1: impl FnOnce() -> bool) -> Resul
 /// Os arquivos de tweak num conjunto só, na ordem dada (a de precedência do `mods_do_usuario::pipeline::apply_mod_tweaks`): no mesmo flat
 /// vale a atribuição do último, e as mutações de array de todos se aplicam por cima dela.
 pub(crate) fn aplicar_arquivos(caminhos: &[String]) {
+    aplicar_arquivos_com(caminhos, |_, _| {});
+}
+
+pub(crate) fn aplicar_arquivos_com(caminhos: &[String], mut ao_ler: impl FnMut(&str, &[bwms_primitives::operacoes::Op])) {
     let mut ep1 = None;
     let mut lidos = Vec::new();
     for path in caminhos {
@@ -2032,6 +2111,7 @@ pub(crate) fn aplicar_arquivos(caminhos: &[String]) {
             Ok(o) if o.is_empty() => crate::log_dev!("[xlauto] '{path}': sem operações"),
             Ok(o) => {
                 crate::log_dev!("[xlauto] '{path}': {} ops", o.len());
+                ao_ler(path, &o);
                 lidos.push(o);
             }
             Err(e) => crate::log_dev!("[xlauto] '{path}': {e}"),

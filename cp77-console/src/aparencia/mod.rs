@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 
 pub(crate) mod do_record;
+pub(crate) mod tags_herdadas;
+pub(crate) mod tipo_de_corpo;
+pub(crate) mod vida_util;
 #[cfg(test)]
 mod testes_da_mescla;
 
@@ -12,10 +15,9 @@ use crate::mods_do_usuario::tramp_version;
 use crate::mods_do_usuario::PLUGUE_RECURSOS;
 use crate::jogo::objetos::destravar_fraco;
 use crate::jogo::objetos::travar_fraco;
-use crate::jogo::listas::MOVER_HANDLES_VM;
 use crate::marcador_individual;
 use crate::tweakdb::natives::a9_registro;
-use crate::jogo::aparencia::{APPDEF_NAME_OFF, APPDEF_PARTSVALUES_OFF, APPDEF_VISUALTAGS_OFF};
+use crate::jogo::aparencia::{APPDEF_INHERITED_VISUALTAGS_OFF, APPDEF_NAME_OFF, APPDEF_PARTSVALUES_OFF, APPDEF_VISUALTAGS_OFF};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicPtr;
 use crate::ganchos::original_publicado;
@@ -37,7 +39,8 @@ use crate::corpo_e_rosto::*;
 use crate::roupas_e_armas::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use crate::rtti::{self, Registry};
 use crate::cname::CName;
 use crate::register::*;
@@ -1522,10 +1525,8 @@ pub(crate) unsafe extern "C" fn tramp_contar_componentes_da_tag(_c: *mut c_void,
 /// Chamadas com tags diferentes no mesmo componente se combinam como as de mods diferentes (o esconder vence, em qualquer ordem), e
 /// `RemoveVisualTagOverrideForMod(entity, tag, 0)` desfaz. Devolve quantos componentes foram escritos.
 pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let tag = strings.get(1).cloned().flatten().unwrap_or_default();
+    let (_, dono, tag) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let (checked, matched, applied) = match crate::registry() {
         Some(reg) if rtti::sane(entity) => apply_visual_tag_override_for_mod(reg, entity, &tag, 0, false),
         _ => (0, 0, 0),
@@ -1540,10 +1541,8 @@ pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual(_c: *mut c_void, frame:
 /// entidade sob a fonte (tag, mod) e cada componente que bate recebe a máscara combinada de todas as fontes (`apply_visual_tag_override_for_mod`).
 /// Devolve quantos componentes foram escritos.
 pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual_do_mod(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let tag = strings.get(1).cloned().flatten().unwrap_or_default();
+    let (args, dono, tag) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let (checked, matched, applied) = match crate::registry() {
         Some(reg) if rtti::sane(entity) => apply_visual_tag_override_for_mod(reg, entity, &tag, mod_hash, false),
@@ -1559,10 +1558,8 @@ pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual_do_mod(_c: *mut c_void,
 /// overrides de outros mods e de outras tags do mesmo mod no mesmo componente intactos (removal-safety, a regra-mãe do projeto). Componente sem
 /// fonte nenhuma volta à máscara original (`es20_originais`). Devolve quantos componentes foram reescritos.
 pub(crate) unsafe extern "C" fn tramp_remover_tag_visual_do_mod(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let tag = strings.get(1).cloned().flatten().unwrap_or_default();
+    let (args, dono, tag) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let (with_state, removed, rewritten) = match crate::registry() {
         Some(reg) if rtti::sane(entity) => remove_visual_tag_override_for_mod(reg, entity, &tag, mod_hash, false),
@@ -1578,10 +1575,8 @@ pub(crate) unsafe extern "C" fn tramp_remover_tag_visual_do_mod(_c: *mut c_void,
 /// cada componente escrito, pelo portão medido (`es20_refresh_medido`: vtable e slot 81 de um par de `ES20_REFRESH_MEDIDOS`). A variante sem refresh
 /// só grava o campo.
 pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual_do_mod_com_refresh(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let tag = strings.get(1).cloned().flatten().unwrap_or_default();
+    let (args, dono, tag) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let (checked, matched, applied) = match crate::registry() {
         Some(reg) if rtti::sane(entity) => apply_visual_tag_override_for_mod(reg, entity, &tag, mod_hash, true),
@@ -1596,10 +1591,8 @@ pub(crate) unsafe extern "C" fn tramp_aplicar_tag_visual_do_mod_com_refresh(_c: 
 /// `BwmsAparencia.RemoveVisualTagOverrideForModWithRefresh(entity, tag, modHash) -> Int32`: o `RemoveVisualTagOverrideForMod` com o mesmo refresh da
 /// variante de aplicar.
 pub(crate) unsafe extern "C" fn tramp_remover_tag_visual_do_mod_com_refresh(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let tag = strings.get(1).cloned().flatten().unwrap_or_default();
+    let (args, dono, tag) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let (with_state, removed, rewritten) = match crate::registry() {
         Some(reg) if rtti::sane(entity) => remove_visual_tag_override_for_mod(reg, entity, &tag, mod_hash, true),
@@ -1818,9 +1811,8 @@ pub(crate) unsafe extern "C" fn tramp_componentwrapper_load_resource(_c: *mut c_
                         garment_chunk_mask_offset(inst, kind)
                     );
                     let carregar: unsafe extern "C" fn(*mut c_void, *mut c_void) = core::mem::transmute(slot as usize);
-                    crate::jogo::fila::com_fila_de_jobs(&mut |fila| carregar(inst, fila));
-                    ok = true;
-                    motivo = "fila + LoadResource + SyncWait + destrutor";
+                    ok = crate::jogo::fila::com_fila_de_jobs(&mut |fila| carregar(inst, fila));
+                    motivo = if ok { "fila + LoadResource + SyncWait + destrutor" } else { "rotinas da fila indisponíveis" };
                 }
             }
         }
@@ -1872,17 +1864,30 @@ pub(crate) unsafe fn resetar_cache_de_material(app: *mut c_void) -> bool {
     }
     let a = app as *mut u8;
     let job = a.add(MESHAPP_JOB) as *const u64;
-    let terminou: unsafe extern "C" fn(*const u64) -> bool = std::mem::transmute(crate::rebase(crate::jogo::fila::TAREFA_TERMINOU_VM));
-    let fim = std::time::Instant::now() + ESPERA_DO_JOB_DE_MATERIAL;
-    while job.read_unaligned() != 0 && !terminou(job) && std::time::Instant::now() < fim {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    if job.read_unaligned() != 0 {
+        let endereco = crate::rebase(crate::jogo::fila::TAREFA_TERMINOU_VM);
+        if endereco.is_null() {
+            return false;
+        }
+        let terminou: unsafe extern "C" fn(*const u64) -> bool = std::mem::transmute(endereco);
+        let fim = std::time::Instant::now() + ESPERA_DO_JOB_DE_MATERIAL;
+        while job.read_unaligned() != 0 && !terminou(job) && std::time::Instant::now() < fim {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     let trava = a.add(MESHAPP_LOCK);
-    crate::jogo::travas::travar_escrita(trava);
+    if !crate::jogo::travas::travar_escrita(trava) {
+        return false;
+    }
     let dados = a.add(MESHAPP_MATERIAL_DATA) as *mut u64;
     let d = dados.read_unaligned();
     if d != 0 {
-        let soltar: unsafe extern "C" fn(u64) = std::mem::transmute(crate::rebase(RENDERDATA_RELEASE_VM));
+        let endereco = crate::rebase(RENDERDATA_RELEASE_VM);
+        if endereco.is_null() {
+            crate::jogo::travas::soltar_escrita(trava);
+            return false;
+        }
+        let soltar: unsafe extern "C" fn(u64) = std::mem::transmute(endereco);
         soltar(d);
         dados.write_unaligned(0);
     }
@@ -2346,37 +2351,49 @@ pub(crate) const ES20_REFRESH_MEDIDOS: [(u64, u64); 5] = [
 
 
 /// `BwmsAparencia.LinkComponentToPart(entity: wref<Entity>, component: ref<IComponent>,
-/// resourcePath: Uint64) -> Bool`: liga o nome base do componente à parte, numa entidade EXPLÍCITA (a loja é por ponteiro de entidade).
-/// Setup necessário ANTES de `ApplyAppearanceOverride`/`ToggleConditionalComponents`: sem parte em `ES22_COMPONENT_APPEARANCE`, os 2
-/// recusam aplicar.
+/// resourcePath: Uint64) -> Bool`: liga o componente à parte da entidade explícita.
 pub(crate) unsafe extern "C" fn tramp_ligar_componente_a_parte(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let component = args.get(1).map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, componente) = vida_util::ler_argumentos_com_componente(frame);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
+    let component = componente.as_ref().map_or(std::ptr::null_mut(), rtti::ReferenciaDoArgumento::objeto);
     let resource_path = args.get(2).map(|(v, _)| *v).unwrap_or(0);
-    let ok = es22_ligar_componente_vivo(entity, component, resource_path);
+    let ok = componente.as_ref().is_some_and(|ref_componente| {
+        es22_ligar_componente_vivo(entity, ref_componente.handle(), resource_path)
+    });
     crate::log_dev!(
         "[reg] >>> BwmsAparencia.LinkComponentToPart(entity={entity:p}, component={component:p}, resourcePath={resource_path:#018x}) -> ok={ok}"
     );
     write_bool_ret(out, ok);
 }
 
-/// O corpo do `BwmsAparencia.LinkComponentToPart`, fora da leitura dos argumentos: a parte vai para o nome base do componente vivo, na loja que o
-/// pipeline do #20 também lê (`es22_parte_do_componente`).
-pub(crate) unsafe fn es22_ligar_componente_vivo(entity: *mut c_void, component: *mut c_void, parte: u64) -> bool {
-    rtti::sane(entity) && rtti::sane(component) && es22_ligar_componente(entity as u64, es20_nome_base(component as *const u8), parte)
+/// O chamador mantém o handle forte durante o registro. A ligação guarda
+/// um fraco para distinguir um componente novo que ocupe o mesmo endereço.
+pub(crate) unsafe fn es22_ligar_componente_vivo(entity: *mut c_void, component: [u64; 2], parte: u64) -> bool {
+    let [objeto, bloco] = component;
+    if !rtti::sane(entity) || !crate::memoria::is_readable(objeto as *const c_void, 0x48)
+        || !crate::jogo::objetos::fraco_vivo(bloco)
+    {
+        return false;
+    }
+    let base = es20_nome_base(objeto as *const u8);
+    let chave = (entity as u64, base, objeto);
+    let mut novo = VinculoDeParte { componente: [0; 2], parte };
+    crate::jogo::objetos::gravar_handle_fraco(novo.componente.as_mut_ptr(), component);
+    let Ok(mut vinculos) = ES22_PARTES_POR_COMPONENTE.lock() else { return false };
+    let expirados: Vec<_> = vinculos.extract_if(intervalo_dos_vinculos(chave.0, base), |_, vinculo| !vinculo.vivo()).collect();
+    let anterior = vinculos.insert(chave, novo);
+    drop(vinculos);
+    drop((anterior, expirados));
+    true
 }
 
 /// `BwmsAparencia.LinkPartToAppearanceName(entity: wref<Entity>, resourcePath: Uint64, appearance:
 /// String) -> Bool`: liga a parte à aparência ativa, lida do texto por `DynamicAppearanceName::parse`. Setup necessário pra
 /// `ToggleConditionalComponents` (a aparência ativa da parte) e pra guarda de `ApplyAppearanceOverride`.
 pub(crate) unsafe extern "C" fn tramp_ligar_parte_a_aparencia(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, appearance) = vida_util::ler_argumentos(frame, Some(2));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let resource_path = args.get(1).map(|(v, _)| *v).unwrap_or(0);
-    let appearance = strings.get(2).cloned().flatten().unwrap_or_default();
     let mut ok = false;
     if rtti::sane(entity) {
         let parsed = DynamicAppearanceName::parse(&appearance);
@@ -2400,10 +2417,9 @@ pub(crate) unsafe extern "C" fn tramp_ligar_parte_a_aparencia(_c: *mut c_void, f
 /// `(entidade, nome base)`, a mesma loja do registro de item, então os dois caminhos decidem a aparência igual. Aparência vazia ou
 /// `default` não registra nada (`es20_adicionar_aparencia`).
 pub(crate) unsafe extern "C" fn tramp_adicionar_aparencia_do_componente(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let component = args.get(1).map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, componente) = vida_util::ler_argumentos_com_componente(frame);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
+    let component = componente.as_ref().map_or(std::ptr::null_mut(), rtti::ReferenciaDoArgumento::objeto);
     let mod_hash = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let appearance = args.get(3).map(|(v, _)| *v).unwrap_or(0);
     let ok = es22_adicionar_aparencia_do_componente_vivo(entity, component, mod_hash, appearance);
@@ -2444,7 +2460,7 @@ pub(crate) unsafe fn es22_decidir_aparencia(entidade: u64, inst: *const u8, orig
     Es22DecisaoDeAparencia {
         fontes: (estado.as_ref().and_then(|s| s.aparencia_sobrescrita()), prefixo.as_ref().and_then(|s| s.aparencia_sobrescrita())),
         aparencia: bwms_primitives::override_state::aparencia_aplicada(original, estado.as_ref(), prefixo.as_ref()),
-        parte: es22_parte_do_componente(entidade, base),
+        parte: parte_do_componente_vivo(entidade, base, inst as u64),
     }
 }
 
@@ -2454,6 +2470,9 @@ unsafe fn aplicar_aparencia_texto(reg: &crate::rtti::Registry, entity: *mut c_vo
     *escreveu = false;
     if !rtti::sane(entity) || !rtti::sane(inst) {
         return format!("[aparencia] entidade {entity:p} ou componente {inst:p} insano");
+    }
+    if dono_do_componente(inst) != entity as usize {
+        return "[aparencia] componente não pertence à entidade".to_string();
     }
     if (inst as *const u8).add(0x8b).read() == 0 {
         return "[aparencia] componente desligado".to_string();
@@ -2471,13 +2490,12 @@ unsafe fn aplicar_aparencia_texto(reg: &crate::rtti::Registry, entity: *mut c_vo
     let Some(parte) = d.parte else {
         return format!("[aparencia] fontes {:x?}: nome base sem parte ligada", d.fontes);
     };
-    let ligada = ES22_RESOURCE_STATE.lock().map(|g| g.iter().any(|(k, _)| *k == (entidade, parte))).unwrap_or(false);
-    if !ligada {
+    let Some(seletor) = es22_aparencia_da_parte(entidade, parte) else {
         return format!("[aparencia] parte {parte:#x} sem aparência ligada");
-    }
+    };
     let valor = match crate::cname::name_of(aparencia) {
         Some(texto) if is_dynamic_value(&texto) => {
-            let resolvido = resolver_nome_da_entidade(reg, entity, &texto);
+            let resolvido = resolver_nome_da_entidade_com_partes(reg, entity, &texto, &seletor.parts);
             if resolvido.is_empty() { 0 } else { crate::cname::registrar_no_pool(&resolvido) }
         }
         _ => aparencia,
@@ -2499,10 +2517,9 @@ unsafe fn aplicar_aparencia_texto(reg: &crate::rtti::Registry, entity: *mut c_vo
 }
 
 pub(crate) unsafe extern "C" fn tramp_aplicar_aparencia_do_componente(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let component = args.get(1).map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (_, dono, componente) = vida_util::ler_argumentos_com_componente(frame);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
+    let component = componente.as_ref().map_or(std::ptr::null_mut(), rtti::ReferenciaDoArgumento::objeto);
     let mut ok = false;
     let mut detail = String::new();
     if let Some(reg) = crate::registry() {
@@ -2513,16 +2530,15 @@ pub(crate) unsafe extern "C" fn tramp_aplicar_aparencia_do_componente(_c: *mut c
 }
 
 /// Corpo do `BwmsAparencia.ToggleConditionalComponents`: a native não passa estado da entidade, então critério com condição não casa.
-pub unsafe fn run_toggle_conditional_components(reg: &crate::rtti::Registry, entity: *mut c_void) -> (String, i32) {
-    run_toggle_conditional_components_com(reg, entity, None)
+pub unsafe fn run_toggle_conditional_components(entity: *mut c_void) -> (String, i32) {
+    run_toggle_conditional_components_com(entity, None)
 }
 
 pub(crate) unsafe extern "C" fn tramp_alternar_componentes_condicionais(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (_, dono, _) = vida_util::ler_argumentos(frame, None);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let (detail, total) = match crate::registry() {
-        Some(reg) => run_toggle_conditional_components(reg, entity),
+        Some(_) => run_toggle_conditional_components(entity),
         None => ("[togglecond] sem registry".to_string(), -1),
     };
     crate::log_dev!("[reg] >>> BwmsAparencia.ToggleConditionalComponents(entity={entity:p}) -> total={total} | {detail}");
@@ -2578,8 +2594,12 @@ pub unsafe fn run_toggle_dissolve_sequence(
         if name_hash != hash_wanted {
             continue;
         }
+        let endereco = crate::rebase(0x1_0199_1450);
+        if endereco.is_null() {
+            return "[dissolve] rotina do motor indisponível".to_string();
+        }
         type OneArgVoidFn = unsafe extern "C" fn(*mut c_void);
-        let rebuild: OneArgVoidFn = core::mem::transmute(crate::rebase(0x1_0199_1450));
+        let rebuild: OneArgVoidFn = core::mem::transmute(endereco);
 
         core::ptr::write_unaligned((inst as *mut u8).add(0x8b), 1u8);
         let cur_253 = (inst as *const u8).add(0x25b).read_unaligned();
@@ -2684,13 +2704,14 @@ pub(crate) unsafe fn renderproxy_visibilidade(frame: *mut c_void, out: *mut c_vo
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let inst = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
     let visivel = args.get(1).map(|(v, _)| rtti::bool_do_script(*v)).unwrap_or(true);
+    let endereco = crate::rebase(vm);
     let ok = match renderproxy_de(inst) {
-        Some(p) => {
-            let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(crate::rebase(vm));
+        Some(p) if !endereco.is_null() => {
+            let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(endereco);
             f(p, visivel as u32);
             true
         }
-        None => false,
+        _ => false,
     };
     crate::log_dev!("[renderproxy] {nome}(component={inst:p}, {visivel}) -> {ok}");
     write_bool_ret(out, ok);
@@ -2714,13 +2735,14 @@ pub(crate) unsafe extern "C" fn tramp_renderproxy_set_scanning_state(_c: *mut c_
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let inst = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
     let estado = args.get(1).map(|(v, _)| *v as u32 & 0xff).unwrap_or(0);
+    let endereco = crate::rebase(RENDERPROXY_SCANNING_VM);
     let ok = match renderproxy_de(inst) {
-        Some(p) => {
-            let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(crate::rebase(RENDERPROXY_SCANNING_VM));
+        Some(p) if !endereco.is_null() => {
+            let f: unsafe extern "C" fn(*mut c_void, u32) = std::mem::transmute(endereco);
             f(p, estado);
             true
         }
-        None => false,
+        _ => false,
     };
     crate::log_dev!("[renderproxy] SetScanningState(component={inst:p}, {estado}) -> {ok}");
     write_bool_ret(out, ok);
@@ -2741,13 +2763,14 @@ pub(crate) unsafe extern "C" fn tramp_renderproxy_set_highlight_params(_c: *mut 
     params[3] = outline;
     params[4..8].copy_from_slice(&opacidade.to_le_bytes());
     params[8] = atraves as u8;
+    let endereco = crate::rebase(RENDERPROXY_HIGHLIGHT_VM);
     let ok = match renderproxy_de(inst) {
-        Some(p) => {
-            let f: unsafe extern "C" fn(*mut c_void, *const u8) = std::mem::transmute(crate::rebase(RENDERPROXY_HIGHLIGHT_VM));
+        Some(p) if !endereco.is_null() => {
+            let f: unsafe extern "C" fn(*mut c_void, *const u8) = std::mem::transmute(endereco);
             f(p, params.as_ptr());
             true
         }
-        None => false,
+        _ => false,
     };
     crate::log_dev!(
         "[renderproxy] SetHighlightParams(component={inst:p}, fill={fill}, outline={outline}, opacity={opacidade}, atraves={atraves}) -> {ok}"
@@ -2852,9 +2875,13 @@ pub(crate) unsafe fn renderproxy_material_override(proxy: *mut c_void) -> Option
 /// `SetMaterialOverride` do motor com os ponteiros dos dois `RenderDataPtr` (o motor faz AddRef no que enfileira).
 #[cfg(feature = "devtools")]
 pub(crate) unsafe fn renderproxy_set_material_override(proxy: *mut c_void, material: u64, flag: u32) {
+    let endereco = crate::rebase(RENDERPROXY_SET_MATERIAL_OVERRIDE_VM);
+    if endereco.is_null() {
+        return;
+    }
     let alternativo: u64 = 0;
     let f: unsafe extern "C" fn(*mut c_void, *const u64, *const u64, u32) =
-        std::mem::transmute(crate::rebase(RENDERPROXY_SET_MATERIAL_OVERRIDE_VM));
+        std::mem::transmute(endereco);
     f(proxy, &material, &alternativo, flag);
 }
 
@@ -2890,24 +2917,21 @@ pub(crate) unsafe extern "C" fn tramp_renderproxy_set_fallback_material_override
     let inst = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
     let replace = args.get(1).map(|(v, _)| rtti::bool_do_script(*v)).unwrap_or(true);
     let mut mat: u64 = 0;
+    let liberar = crate::rebase(RENDERDATA_RELEASE_VM);
+    let carregar = crate::rebase(RENDERDATA_FALLBACK_MATERIAL_VM);
+    let aplicar = crate::rebase(RENDERPROXY_SET_MATERIAL_OVERRIDE_VM);
     let ok = match renderproxy_de(inst) {
-        Some(p) => {
-            let slot: *mut u64 = &mut mat;
-            core::arch::asm!(
-                "blr {f}",
-                f = in(reg) crate::rebase(RENDERDATA_FALLBACK_MATERIAL_VM),
-                in("x8") slot,
-                clobber_abi("C"),
-            );
+        Some(p) if !liberar.is_null() && !carregar.is_null() && !aplicar.is_null() => {
+            crate::jogo::chamada::sret_chamar(carregar, [0; 4], (&mut mat as *mut u64).cast());
             if mat != 0 {
                 renderproxy_set_material_override(p, mat, replace as u32);
-                let soltar: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(crate::rebase(RENDERDATA_RELEASE_VM));
+                let soltar: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(liberar);
                 soltar(mat as *mut c_void);
                 CW254_ULTIMO_MATERIAL.store(mat, Ordering::Relaxed);
             }
             mat != 0
         }
-        None => false,
+        _ => false,
     };
     crate::veredito_dev!("[cw254-mat] set component={inst:p} replace={replace} mat={mat:#x} -> {ok}");
     write_bool_ret(out, ok);
@@ -3089,23 +3113,6 @@ pub(crate) unsafe extern "C" fn tramp_recarregar_tabelas_de_runtime(_c: *mut c_v
     crate::mods_do_usuario::pipeline::recarregar_tabelas_de_runtime(true);
 }
 
-/// `GetBodyType(puppet)` da fachada de recursos (2026-08-11, achado direto após fechar #32):
-/// sem tags de corpo devolve o corpo base — as tags só vêm do
-/// `.xl` `player.bodyTypes`, nunca wired num runtime consumido por este projeto, logo SEMPRE
-/// vazias aqui — `GetBodyType` é DETERMINÍSTICO, sempre devolve `"BaseBody"`,
-/// independente do puppet passado. Zero endereço nativo
-/// novo, zero RE — mesma bookkeeping-closure category já usada váras vezes nesta sessão.
-/// `puppet` (arg) é ignorado de propósito (a precondição do projeto já garante o resultado).
-pub(crate) unsafe extern "C" fn tramp_tipo_de_corpo(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    // Drena o param `puppet` do frame (mesmo se não usado) — mesma disciplina de qualquer
-    // native argful deste projeto, evita deixar o cursor da CScriptStackFrame desalinhado.
-    let func = current_native_func();
-    let _ = rtti::read_params_consuming(func, frame);
-    let h = crate::cname::intern("BaseBody");
-    crate::log_dev!("[reg] >>> GetBodyType chamado -> 'BaseBody' (determinístico, tags de corpo sempre vazias neste projeto)");
-    write_uint_ret(out, h, 8);
-}
-
 /// `BwmsAparencia.IsDynamicValue(value: String) -> Bool`: o texto começa com o marcador `*`.
 pub(crate) unsafe extern "C" fn tramp_valor_e_dinamico(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
@@ -3114,6 +3121,46 @@ pub(crate) unsafe extern "C" fn tramp_valor_e_dinamico(_c: *mut c_void, frame: *
     let dynamic = is_dynamic_value(&value);
     crate::log_dev!("[reg] >>> BwmsAparencia.IsDynamicValue('{value}') -> {dynamic}");
     write_bool_ret(out, dynamic);
+}
+
+// O contexto após '%' pertence à instância da roupa. Só a primeira
+// condição com o nome exato muda, sem reordenar o nome usado como chave.
+fn ajustar_variante(nome: &str, chave: &str, valor: &str) -> String {
+    let Some((base, restante)) = nome.split_once('!') else {
+        let (de, para) = match (chave, valor) {
+            ("camera", "fpp") => ("&TPP", "&FPP"),
+            ("camera", "tpp") => ("&FPP", "&TPP"),
+            ("sleeves", "part") => ("&Full", "&Part"),
+            ("sleeves", "full") => ("&Part", "&Full"),
+            _ => return nome.to_owned(),
+        };
+        return nome.replace(de, para);
+    };
+    let (partes, contexto) = restante.split_at(restante.find('%').unwrap_or(restante.len()));
+    let mut pos = base.len() + 1;
+    for parte in partes.split('+') {
+        if let Some((atributo, anterior)) = parte.split_once('=') {
+            if atributo == chave {
+                let fim = pos + parte.len();
+                let mut novo = nome.to_owned();
+                novo.replace_range(fim - anterior.len()..fim, valor);
+                return novo;
+            }
+        }
+        pos += parte.len() + 1;
+    }
+    let uniao = if partes.is_empty() { "" } else { "+" };
+    format!("{base}!{partes}{uniao}{chave}={valor}{contexto}")
+}
+
+unsafe extern "C" fn tramp_ajustar_variante(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let (_, dados) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
+    let [Some(nome), Some(chave), Some(valor)] = dados.as_slice() else {
+        write_cstring_inline_ret(out, "");
+        return;
+    };
+    let novo = ajustar_variante(nome, chave, valor);
+    write_cstring_inline_ret(out, &novo);
 }
 
 /// `BwmsAparencia.ProcessDynamicString(input: String, attrName: String, attrValue: String) -> String` —
@@ -3144,31 +3191,35 @@ pub(crate) unsafe extern "C" fn tramp_processar_texto_dinamico(_c: *mut c_void, 
 
 /// `DynamicAppearanceController::ResolveName`/`ResolvePath` pro redscript, com assinatura reduzida
 /// `(entity, valor)`: o estado dinâmico da entidade (sufixos, customização e cor do cabelo) é calculado na hora por
-/// `selftest::resolver_nome_da_entidade`, e o `ProcessString` troca os atributos (`*t_{gender}_{camera}`). Sem variante
+/// `resolver_nome_da_entidade`, e o `ProcessString` troca os atributos (`*t_{gender}_{camera}`). Sem variante
 /// (locais vazios) e sem item equipado no estado.
 pub(crate) unsafe extern "C" fn tramp_resolver_nome_dinamico(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let name = strings.get(1).cloned().flatten().unwrap_or_default();
-    let resolvido = match crate::registry() {
-        Some(reg) if rtti::sane(entity) => crate::aparencia::resolver_nome_da_entidade(reg, entity, &name),
-        _ => name.clone(),
+    let (_, dono, name) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
+    let resolvido = if is_dynamic_value(&name) && !entity.is_null() {
+        crate::registry().map(|reg| resolver_nome_da_entidade(reg, entity, &name))
+    } else {
+        None
     };
-    let ok = write_cstring_inline_ret(out, &resolvido);
+    let resolvido = resolvido.as_deref().unwrap_or(&name);
+    let ok = write_cstring_inline_ret(out, resolvido);
     crate::log_dev!("[reg] >>> BwmsAparencia.ResolveName(entity={entity:p}, name='{name}') -> '{resolvido}' (escrito={ok})");
 }
 
 pub(crate) unsafe extern "C" fn tramp_resolver_caminho_dinamico(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let (args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
-    let path_str = strings.get(1).cloned().flatten().unwrap_or_default();
-    let resolvido = match crate::registry() {
-        Some(reg) if rtti::sane(entity) => crate::aparencia::resolver_nome_da_entidade(reg, entity, &path_str),
-        _ => path_str.clone(),
+    let (_, dono, path_str) = vida_util::ler_argumentos(frame, Some(1));
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
+    let resolvido = if is_dynamic_value(&path_str) && rtti::sane(entity) {
+        crate::registry().and_then(|reg| estado_dinamico_do_player(reg, entity, 0)).map(|estado| {
+            resolver_caminho_dinamico(&estado.globais(), &std::collections::HashMap::new(), &path_str, |caminho| {
+                crate::resource_exists_hash(bwms_primitives::resource_path_hash(caminho))
+            })
+        })
+    } else {
+        None
     };
-    let ok = write_cstring_inline_ret(out, &resolvido);
+    let resolvido = resolvido.as_deref().unwrap_or(&path_str);
+    let ok = write_cstring_inline_ret(out, resolvido);
     crate::log_dev!("[reg] >>> BwmsAparencia.ResolvePath(entity={entity:p}, path='{path_str}') -> '{resolvido}' (escrito={ok})");
 }
 
@@ -3224,6 +3275,23 @@ pub(crate) fn appearance_matches_reference_com(
         return true;
     }
     condicoes.is_some_and(|c| reference.matches_conditions_with_overrides(c, &appearance.overrides))
+}
+
+/// O pedido do motor pode trazer o sufixo literal (`FPP`, `Female`) enquanto
+/// a definição usa o atributo correspondente (`camera=fpp`, `gender=w`).
+pub(crate) fn condicoes_explicitas_do_pedido(sem_contexto: &str) -> std::collections::BTreeSet<u64> {
+    use crate::cname::cname;
+    let mut condicoes = DynamicAppearanceRef::parse(sem_contexto).conditions;
+    for pares in [
+        [[cname("FPP"), cname("camera=fpp")], [cname("TPP"), cname("camera=tpp")]],
+        [[cname("Male"), cname("gender=m")], [cname("Female"), cname("gender=w")]],
+    ] {
+        let identificadas = pares.map(|par| par.iter().any(|condicao| condicoes.contains(condicao)));
+        if identificadas[0] != identificadas[1] {
+            condicoes.extend(pares[usize::from(identificadas[1])]);
+        }
+    }
+    condicoes
 }
 
 /// `BwmsAparencia.IsDynamicAppearanceName(name: String) -> Bool`.
@@ -3369,9 +3437,8 @@ pub(crate) unsafe extern "C" fn tramp_expandir_caminho_do_recurso(_c: *mut c_voi
 /// offset: Int32) -> Bool` — ZERO mutação de memória nativa (só escreve no registry próprio do
 /// BWMS) — mesma categoria de risco ZERO dos outros `Add*Override` do item `#22` acima.
 pub(crate) unsafe extern "C" fn tramp_adicionar_offset_de_roupa(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, _) = vida_util::ler_argumentos(frame, None);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(1).map(|(v, _)| *v).unwrap_or(0);
     let resource_path = args.get(2).map(|(v, _)| *v).unwrap_or(0);
     let offset = args.get(3).map(|(v, _)| *v as i32).unwrap_or(0);
@@ -3388,9 +3455,8 @@ pub(crate) unsafe extern "C" fn tramp_adicionar_offset_de_roupa(_c: *mut c_void,
 /// `BwmsAparencia.RemoveOffsetOverrides(entity: wref<Entity>, modHash: Uint64) -> Uint32` — devolve a
 /// contagem de recursos que tinham o mod: confirma o round-trip num teste ao vivo sem precisar de um 2º comando.
 pub(crate) unsafe extern "C" fn tramp_remover_offsets_de_roupa_do_mod(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, _) = vida_util::ler_argumentos(frame, None);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let mod_hash = args.get(1).map(|(v, _)| *v).unwrap_or(0);
     let n = if rtti::sane(entity) { remove_offset_overrides(entity as u64, mod_hash) } else { 0 };
     crate::log_dev!(
@@ -3402,9 +3468,8 @@ pub(crate) unsafe extern "C" fn tramp_remover_offsets_de_roupa_do_mod(_c: *mut c
 /// `BwmsAparencia.GetOffsetOverride(entity: wref<Entity>, resourcePath: Uint64) -> Int32` — leitura
 /// pura, zero mutação, confirma o round-trip Add/Remove num teste ao vivo.
 pub(crate) unsafe extern "C" fn tramp_offset_de_roupa(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
-    let func = current_native_func();
-    let args = rtti::read_params_consuming(func, frame);
-    let entity = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let (args, dono, _) = vida_util::ler_argumentos(frame, None);
+    let entity = vida_util::DonoDaAparencia::ponteiro(dono.as_ref());
     let resource_path = args.get(1).map(|(v, _)| *v).unwrap_or(0);
     let v = if rtti::sane(entity) { get_offset_override(entity as u64, resource_path) } else { 0 };
     crate::log_dev!(
@@ -3423,7 +3488,7 @@ const METODOS_DA_FACHADA_DE_RECURSOS: [(&str, NativeHandler); 8] = [
     ("Reload", tramp_recarregar_tabelas_de_runtime),
     ("EnableGarmentOffsets", tramp_offsets_de_roupa_ligar),
     ("DisableGarmentOffsets", tramp_offsets_de_roupa_desligar),
-    ("GetBodyType", tramp_tipo_de_corpo),
+    ("GetBodyType", tipo_de_corpo::tramp_tipo_de_corpo),
 ];
 
 pub unsafe fn registrar_fachada_de_recursos(reg: &Registry) -> String {
@@ -3433,14 +3498,16 @@ pub unsafe fn registrar_fachada_de_recursos(reg: &Registry) -> String {
 /// As funções de aparência que o BWMS criou (aliases de `resource.link`, aparência e caminho dinâmicos, tags visuais, override de
 /// aparência por componente e deslocamento de roupa). Nenhum mod do Windows as chama, então moram
 /// numa classe própria, forjada pela linha dela em `CLASSES_FORJADAS`. Declaradas em `bwms-aparencia.reds`.
-const METODOS_BWMSAPARENCIA: [(&str, NativeHandler); 33] = [
+const METODOS_BWMSAPARENCIA: [(&str, NativeHandler); 35] = [
     ("RegisterLink", tramp_registrar_alias),
     ("GetAliasCount", tramp_contar_aliases),
     ("GetAliasHash", tramp_hash_do_alias),
     ("IsDynamicValue", tramp_valor_e_dinamico),
     ("ProcessDynamicString", tramp_processar_texto_dinamico),
+    ("SetAppearanceCondition", tramp_ajustar_variante),
     ("ResolveName", tramp_resolver_nome_dinamico),
     ("ResolvePath", tramp_resolver_caminho_dinamico),
+    ("HasGarmentOverrides", tramp_tem_regras_de_roupa),
     ("GetVisualTagOverrideCount", tramp_contar_componentes_da_tag),
     ("ApplyVisualTagOverride", tramp_aplicar_tag_visual),
     ("ApplyVisualTagOverrideForMod", tramp_aplicar_tag_visual_do_mod),
@@ -3882,12 +3949,16 @@ pub unsafe fn run_toggle_and_rebuild(
         if name_hash != hash_wanted {
             continue;
         }
+        let endereco = crate::rebase(0x1_0199_1450);
+        if endereco.is_null() {
+            return "[togglerebuild] rotina do motor indisponível".to_string();
+        }
         let before = (inst as *const u8).add(0x8b).read_unaligned();
         core::ptr::write_unaligned((inst as *mut u8).add(0x8b), 1u8);
         let after_write = (inst as *const u8).add(0x8b).read_unaligned();
         let res_before = ((inst as *const u8).add(0x200) as *const u64).read_unaligned();
         type OneArgVoidFn = unsafe extern "C" fn(*mut c_void);
-        let rebuild: OneArgVoidFn = core::mem::transmute(crate::rebase(0x1_0199_1450));
+        let rebuild: OneArgVoidFn = core::mem::transmute(endereco);
         rebuild(inst);
         let res_after = ((inst as *const u8).add(0x200) as *const u64).read_unaligned();
         return format!(
@@ -4090,12 +4161,49 @@ pub(crate) static TAGS_EMBUTIDAS: [(u64, &[EntradaDeTag]); 14] = [
     ),
 ];
 
+type RegrasDeRoupa = BTreeMap<u64, Vec<EntradaDeTag>>;
+static REGRAS_DE_ROUPA: std::sync::OnceLock<RegrasDeRoupa> = std::sync::OnceLock::new();
+
+fn regras_de_roupa(tags: &[bwms_primitives::instalacao::xl::GarmentOverrideTag]) -> RegrasDeRoupa {
+    let nome_valido = |s: &str| !s.is_empty() && s != "None" && !s.contains('\0');
+    let mut regras = BTreeMap::new();
+    for tag in tags.iter().filter(|t| nome_valido(&t.tag)) {
+        let componentes: Vec<_> = tag.components.iter()
+            .filter(|(nome, _)| nome_valido(nome))
+            .map(|(nome, m)| (CName::cname(nome), m.show, m.mask))
+            .collect();
+        if !componentes.is_empty() {
+            regras.insert(crate::cname::cname(&tag.tag), componentes);
+        }
+    }
+    regras
+}
+
+pub(crate) fn registrar_tags_de_roupa(tags: &[bwms_primitives::instalacao::xl::GarmentOverrideTag]) {
+    let regras = regras_de_roupa(tags);
+    crate::log_dev!("[roupas] Steam 2.51: {} tag(s) de roupa dos .xl", regras.len());
+    if REGRAS_DE_ROUPA.set(regras).is_err() {
+        crate::log("[roupas] A configuração de roupas deste boot já estava definida");
+    }
+}
+
+unsafe extern "C" fn tramp_tem_regras_de_roupa(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let tem = args.first().is_some_and(|&(tag, _)| {
+        REGRAS_DE_ROUPA.get().is_some_and(|regras| {
+            if tag == 0 { !regras.is_empty() } else { regras.contains_key(&tag) }
+        })
+    });
+    write_bool_ret(out, tem);
+}
+
 /// Entradas da tag pelo CName (caixa importa); 0 ou desconhecida → `None`.
 pub(crate) fn tag_por_hash(tag: u64) -> Option<&'static [EntradaDeTag]> {
     if tag == 0 {
         return None;
     }
-    TAGS_EMBUTIDAS.iter().find(|(h, _)| *h == tag).map(|(_, t)| *t)
+    REGRAS_DE_ROUPA.get().and_then(|regras| regras.get(&tag)).map(Vec::as_slice)
+        .or_else(|| TAGS_EMBUTIDAS.iter().find(|(h, _)| *h == tag).map(|(_, t)| *t))
 }
 
 /// Componentes de `Entity+0xA0` com estado na tabela da tag: o nome base ou o prefixo do nome (`chaves_do_componente`) é chave da tabela (as mesmas duas
@@ -4223,6 +4331,78 @@ pub(crate) const CNAME_DEFAULT: u64 = 0xebad_a516_8620_c5fe;
 /// Parte de recurso a que o componente foi ligado, por `(entidade, nome base)`.
 pub(crate) static ES22_COMPONENT_APPEARANCE: Mutex<Vec<((u64, u64), u64)>> = Mutex::new(Vec::new());
 
+struct VinculoDeParte {
+    componente: [u64; 2],
+    parte: u64,
+}
+
+impl VinculoDeParte {
+    fn vivo(&self) -> bool {
+        unsafe { crate::jogo::objetos::fraco_vivo(self.componente[1]) }
+    }
+}
+
+impl Drop for VinculoDeParte {
+    fn drop(&mut self) {
+        unsafe { crate::jogo::objetos::soltar_fraco(&mut self.componente) };
+    }
+}
+
+type ChaveDeVinculo = (u64, u64, u64);
+static ES22_PARTES_POR_COMPONENTE: Mutex<std::collections::BTreeMap<ChaveDeVinculo, VinculoDeParte>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn intervalo_dos_vinculos(entidade: u64, base: u64) -> std::ops::RangeInclusive<ChaveDeVinculo> {
+    (entidade, base, 0)..=(entidade, base, u64::MAX)
+}
+
+fn parte_do_componente_vivo(entidade: u64, base: u64, componente: u64) -> Option<u64> {
+    let vinculos = ES22_PARTES_POR_COMPONENTE.lock().ok()?;
+    if let Some(vinculo) = vinculos.get(&(entidade, base, componente)) {
+        return vinculo.vivo().then_some(vinculo.parte);
+    }
+    let mut partes = vinculos.range(intervalo_dos_vinculos(entidade, base))
+        .filter_map(|(_, vinculo)| vinculo.vivo().then_some(vinculo.parte));
+    if let Some(parte) = partes.next() {
+        // Uma ligação serve às alternativas apenas quando a parte é inequívoca.
+        return partes.all(|outra| outra == parte).then_some(parte);
+    }
+    drop(vinculos);
+    es22_parte_do_componente(entidade, base)
+}
+
+pub(crate) fn es22_parte_ligada_diretamente(entidade: u64, base: u64, componente: [u64; 2]) -> Option<u64> {
+    let vinculos = ES22_PARTES_POR_COMPONENTE.lock().ok()?;
+    vinculos.get(&(entidade, base, componente[0]))
+        .filter(|vinculo| vinculo.componente == componente && vinculo.vivo())
+        .map(|vinculo| vinculo.parte)
+}
+
+pub(crate) fn es22_restaurar_parte_direta(entidade: u64, base: u64, componente: [u64; 2], anterior: Option<u64>) {
+    let Ok(mut vinculos) = ES22_PARTES_POR_COMPONENTE.lock() else { return };
+    let chave = (entidade, base, componente[0]);
+    if vinculos.get(&chave).is_none_or(|vinculo| vinculo.componente != componente) {
+        return;
+    }
+    if let Some(parte) = anterior {
+        if let Some(vinculo) = vinculos.get_mut(&chave).filter(|vinculo| vinculo.vivo()) {
+            vinculo.parte = parte;
+        }
+    } else {
+        let anterior = vinculos.remove(&chave);
+        drop(vinculos);
+        drop(anterior);
+    }
+}
+
+pub(crate) fn es22_retirar_partes_diretas(entidade: u64, remover: impl Fn(u64, u64) -> bool) {
+    let Ok(mut vinculos) = ES22_PARTES_POR_COMPONENTE.lock() else { return };
+    let intervalo = (entidade, 0, 0)..=(entidade, u64::MAX, u64::MAX);
+    let retirados: Vec<_> = vinculos.extract_if(intervalo, |(_, base, _), vinculo| remover(*base, vinculo.parte)).collect();
+    drop(vinculos);
+    drop(retirados);
+}
+
 /// Liga (ou religa) o nome base à parte. `false` só com a trava envenenada.
 pub(crate) fn es22_ligar_componente(entidade: u64, nome_base: u64, parte: u64) -> bool {
     let Ok(mut g) = ES22_COMPONENT_APPEARANCE.lock() else { return false };
@@ -4235,6 +4415,10 @@ pub(crate) fn es22_ligar_componente(entidade: u64, nome_base: u64, parte: u64) -
 
 pub(crate) fn es22_ligar_parte(entidade: u64, parte: u64, aparencia: &str) {
     es22_ligar_parte_seletor(entidade, parte, &DynamicAppearanceName::parse(aparencia));
+}
+
+fn es22_aparencia_da_parte(entidade: u64, parte: u64) -> Option<DynamicAppearanceName> {
+    ES22_RESOURCE_STATE.lock().ok()?.iter().find(|(k, _)| *k == (entidade, parte)).map(|(_, s)| s.clone())
 }
 
 pub(crate) fn es22_ligar_parte_seletor(entidade: u64, parte: u64, seletor: &DynamicAppearanceName) {
@@ -4494,6 +4678,10 @@ pub(crate) unsafe fn es20_aplicar_mascara(m: &Es20Malhas, entidade: u64, inst: *
     Some(mascara)
 }
 
+fn es20_par_de_refresh(vtable: u64, alvo: u64, traduzir: impl Fn(u64) -> u64) -> bool {
+    vtable != 0 && alvo != 0 && ES20_REFRESH_MEDIDOS.iter().any(|&(v, a)| traduzir(v) == vtable && traduzir(a) == alvo)
+}
+
 /// O `RefreshAppearance` do componente, só com vtable e slot 81 iguais a um par medido.
 pub(crate) unsafe fn es20_refresh_medido(inst: *mut c_void) -> Option<unsafe extern "C" fn(*mut c_void)> {
     if inst.is_null() {
@@ -4504,11 +4692,7 @@ pub(crate) unsafe fn es20_refresh_medido(inst: *mut c_void) -> Option<unsafe ext
         return None;
     }
     let alvo = ((vtable + 81 * 8) as *const u64).read_unaligned();
-    let base = crate::rebase(0x1_0000_0000) as u64;
-    let estatico = |x: u64| x.wrapping_sub(base).wrapping_add(0x1_0000_0000);
-    ES20_REFRESH_MEDIDOS
-        .iter()
-        .any(|(v, a)| *v == estatico(vtable) && *a == estatico(alvo))
+    es20_par_de_refresh(vtable, alvo, |endereco| crate::rebase(endereco) as u64)
         .then(|| std::mem::transmute::<usize, unsafe extern "C" fn(*mut c_void)>(alvo as usize))
 }
 
@@ -4562,6 +4746,31 @@ pub(crate) fn es20_esquecer_estado_dinamico(entidade: u64) {
 
 
 
+/// Limpa apenas o estado do BWMS. O coletor do motor mantém o seu próprio ciclo de vida.
+fn limpar_estado_da_entidade(entidade: u64) {
+    es20_esquecer(entidade);
+    if let Ok(mut m) = es20_originais().lock() {
+        m.retain(|(dono, _, _), _| *dono != entidade);
+    }
+    if let Ok(mut m) = es20_componentes_da_parte().lock() {
+        m.retain(|(dono, _), _| *dono != entidade);
+    }
+    if let Ok(mut m) = ES22_COMPONENT_APPEARANCE.lock() {
+        m.retain(|((dono, _), _)| *dono != entidade);
+    }
+    es22_retirar_partes_diretas(entidade, |_, _| true);
+    if let Ok(mut m) = ES22_RESOURCE_STATE.lock() {
+        m.retain(|((dono, _), _)| *dono != entidade);
+    }
+    if let Ok(mut m) = ES67_RESOURCE_OFFSET.lock() {
+        m.retain(|((dono, _), _)| *dono != entidade);
+    }
+    es20_esquecer_estado_dinamico(entidade);
+    if let Ok(mut m) = ES20_FILA_DE_ESTADO.lock() {
+        m.retain(|(dono, _)| *dono != entidade);
+    }
+}
+
 /// Aparência ativa (nome de aparência analisado) por `(entidade, caminho da parte)`.
 pub(crate) static ES22_RESOURCE_STATE: Mutex<Vec<((u64, u64), DynamicAppearanceName)>> = Mutex::new(Vec::new());
 
@@ -4587,10 +4796,10 @@ pub(crate) fn component_prefix_of(name_str: &str) -> Option<u64> {
     Some(bwms_primitives::fnv1a64(&b[..=fim]))
 }
 
-/// Índices a desligar: por nome base, entre os que casaram, um grupo com mais de 1 e peso máximo > 0 fica só com o PRIMEIRO (na ordem
+/// Índices a desligar por grupo: entre os que casaram, um grupo com mais de 1 e peso máximo > 0 fica só com o PRIMEIRO (na ordem
 /// de entrada) de peso máximo.
-pub(crate) fn toggle_conditional_group_disable_indices(entries: &[(u64, i32, bool)]) -> Vec<usize> {
-    let mut grupos: Vec<(u64, Vec<usize>)> = Vec::new();
+pub(crate) fn toggle_conditional_group_disable_indices<K: Copy + Eq>(entries: &[(K, i32, bool)]) -> Vec<usize> {
+    let mut grupos: Vec<(K, Vec<usize>)> = Vec::new();
     for (i, (base, _, casou)) in entries.iter().enumerate() {
         if !*casou {
             continue;
@@ -4612,10 +4821,9 @@ pub(crate) fn toggle_conditional_group_disable_indices(entries: &[(u64, i32, boo
     desligar
 }
 
-/// `isEnabled` (`+0x8b`) de cada componente condicional da entidade pela aparência ativa da parte dele; depois o desempate por nome base.
-/// Componente não condicional só entra no desempate (pode ser desligado, nunca ligado aqui). Total = componentes avaliados; -1 sem lista.
+/// `isEnabled` (`+0x8b`) de cada componente condicional pela aparência ativa da própria parte; depois o desempate por parte e nome base.
+/// Só componentes do próprio dono entram. Componente não condicional só entra no desempate. Total = componentes avaliados; -1 sem lista.
 pub(crate) unsafe fn run_toggle_conditional_components_com(
-    _reg: &crate::rtti::Registry,
     entity: *mut c_void,
     condicoes: Option<&std::collections::BTreeSet<u64>>,
 ) -> (String, i32) {
@@ -4627,28 +4835,31 @@ pub(crate) unsafe fn run_toggle_conditional_components_com(
         return (format!("[togglecond] entity={entity:p} sem lista de componentes legível (n={n})"), -1);
     }
     let entidade = entity as u64;
-    let mut entradas: Vec<(u64, i32, bool)> = Vec::new();
+    let mut entradas = Vec::new();
     let mut componentes: Vec<*mut u8> = Vec::new();
     let (mut avaliados, mut casados) = (0, 0);
     for i in 0..n as usize {
         let comp = ((e + i * 16) as *const u64).read_unaligned() as *mut u8;
-        if comp.is_null() || !crate::memoria::is_readable(comp as *const c_void, 0x90) {
+        if comp.is_null() || !crate::memoria::is_readable(comp as *const c_void, 0x90)
+            || dono_do_componente(comp.cast()) != entity as usize
+        {
             continue;
         }
         let referencia = parse_reference_live((comp.add(0x40) as *const u64).read_unaligned());
+        let parte = parte_do_componente_vivo(entidade, referencia.name, comp as u64);
+        let grupo = (referencia.name, parte);
         if !referencia.is_dynamic || referencia.weight <= 0 {
-            entradas.push((referencia.name, 0, true));
+            entradas.push((grupo, 0, true));
             componentes.push(comp);
             continue;
         }
-        let Some(parte) = es22_parte_do_componente(entidade, referencia.name) else { continue };
-        let ativa = ES22_RESOURCE_STATE.lock().ok().and_then(|g| g.iter().find(|(k, _)| *k == (entidade, parte)).map(|(_, a)| a.clone()));
-        let Some(aparencia) = ativa else { continue };
+        let Some(parte) = parte else { continue };
+        let Some(aparencia) = es22_aparencia_da_parte(entidade, parte) else { continue };
         let casou = appearance_matches_reference_com(&referencia, &aparencia, condicoes);
         comp.add(0x8b).write(u8::from(casou));
         avaliados += 1;
         casados += usize::from(casou);
-        entradas.push((referencia.name, referencia.weight, casou));
+        entradas.push((grupo, referencia.weight, casou));
         componentes.push(comp);
     }
     let desligar = toggle_conditional_group_disable_indices(&entradas);
@@ -4805,7 +5016,8 @@ pub(crate) struct DynamicAppearanceName {
     pub(crate) value: u64,
     pub(crate) name: u64,
     pub(crate) variant: u64,
-    pub(crate) parts: std::collections::BTreeMap<u64, u64>,
+    /// Valores locais usados para resolver o nome dinâmico da parte.
+    pub(crate) parts: std::collections::HashMap<u64, String>,
     pub(crate) overrides: std::collections::BTreeSet<u64>,
     pub(crate) context: u64,
     pub(crate) is_dynamic: bool,
@@ -4830,7 +5042,7 @@ impl DynamicAppearanceName {
             return nome;
         }
         nome.variant = dynref_extract_name_hash(secao);
-        nome.parts.insert(crate::cname::cname("variant"), nome.variant);
+        nome.parts.insert(crate::cname::cname("variant"), secao.to_owned());
         // Pedaço sem `=` entra como `variant.<c>`, com `c` um byte que começa em '1' e sobe um código por pedaço.
         let mut contador = b'1';
         for pedaco in secao.split('+').filter(|p| !p.is_empty()) {
@@ -4838,11 +5050,11 @@ impl DynamicAppearanceName {
                 None => {
                     let mut chave = *b"variant._";
                     chave[8] = contador;
-                    nome.parts.insert(bwms_primitives::fnv1a64(&chave), dynref_extract_name_hash(pedaco));
+                    nome.parts.insert(bwms_primitives::fnv1a64(&chave), pedaco.to_owned());
                     contador = contador.wrapping_add(1);
                 }
                 Some(eq) => {
-                    nome.parts.insert(dynref_extract_name_hash(&pedaco[..eq]), dynref_extract_name_hash(&pedaco[eq + 1..]));
+                    nome.parts.insert(dynref_extract_name_hash(&pedaco[..eq]), pedaco[eq + 1..].to_owned());
                     // O override é o hash dos primeiros `tamanho - posição do '='` bytes do pedaço: é contra esse hash que os critérios `&x`
                     // dos mods casam nos componentes condicionais.
                     nome.overrides.insert(bwms_primitives::fnv1a64(&pedaco.as_bytes()[..pedaco.len() - eq]));
@@ -4858,21 +5070,33 @@ impl DynamicAppearanceName {
 pub(crate) struct Es67ResourceOffset {
     /// `(mod_hash, offset)`.
     pub(crate) overrides: Vec<(u64, i32)>,
+    // Ao reequipar, a primeira atualização pode vir sem o ajuste da camada.
+    retirados: Vec<(u64, i32)>,
 }
 
 impl Es67ResourceOffset {
     /// Um valor por mod; o mesmo mod atualiza no lugar, sem perder a posição.
     pub(crate) fn add_offset_override(&mut self, mod_hash: u64, offset: i32) {
         match self.overrides.iter_mut().find(|(m, _)| *m == mod_hash) {
-            Some((_, o)) => *o = offset,
-            None => self.overrides.push((mod_hash, offset)),
+            Some((_, atual)) if offset != 0 => *atual = offset,
+            Some(_) => {}
+            None => {
+                let anterior = self.retirados.iter().position(|(m, _)| *m == mod_hash)
+                    .map_or(0, |i| self.retirados.swap_remove(i).1);
+                self.overrides.push((mod_hash, if offset == 0 { anterior } else { offset }));
+            }
         }
     }
 
     pub(crate) fn remove_offset_override(&mut self, mod_hash: u64) -> bool {
-        let antes = self.overrides.len();
-        self.overrides.retain(|(m, _)| *m != mod_hash);
-        self.overrides.len() != antes
+        let Some(indice) = self.overrides.iter().position(|(m, _)| *m == mod_hash) else {
+            return false;
+        };
+        let ajuste = self.overrides.remove(indice);
+        if ajuste.1 != 0 {
+            self.retirados.push(ajuste);
+        }
+        true
     }
 
     /// O do mod que entrou primeiro: a roupa fica com o deslocamento que o 1º mod carregado pediu.
@@ -4907,6 +5131,23 @@ pub(crate) unsafe fn get_offset_override(entity: u64, resource_path: u64) -> i32
     ES67_RESOURCE_OFFSET.lock().ok().and_then(|g| g.iter().find(|(k, _)| *k == (entity, resource_path)).map(|(_, s)| s.get_overridden_offset())).unwrap_or(0)
 }
 
+pub(crate) fn offsets_de_roupa_registrados(dono: [u64; 2]) -> std::collections::HashMap<u64, i32> {
+    // O montador mantém o handle forte durante a consulta. Confira o bloco antes de usar o endereço.
+    if !vida_util::mesmo_dono_registrado(dono) {
+        return std::collections::HashMap::new();
+    }
+    let Ok(registros) = ES67_RESOURCE_OFFSET.lock() else {
+        return std::collections::HashMap::new();
+    };
+    registros
+        .iter()
+        .filter(|((entidade, _), _)| *entidade == dono[0])
+        .filter_map(|((_, recurso), estado)| {
+            estado.overrides.first().map(|&(_, offset)| (*recurso, offset))
+        })
+        .collect()
+}
+
 /// Tamanho da tabela sem travar: com 0 os hooks só repassam (o `m_customAppOverrides.empty()`).
 pub(crate) static APP_OVERRIDES_N: AtomicU64 = AtomicU64::new(0);
 
@@ -4917,18 +5158,25 @@ pub(crate) fn app_overrides() -> &'static std::sync::RwLock<std::collections::Ha
 
 /// `RegisterAppOverride`: `(recurso, aparência)` passa a carregar `substituto`.
 pub(crate) fn registrar_app_override(recurso: u64, substituto: u64, aparencia: u64) {
-    if let Ok(mut t) = app_overrides().write() {
-        t.insert((recurso, aparencia), substituto);
-        APP_OVERRIDES_N.store(t.len() as u64, Ordering::Relaxed);
-    }
+    trocar_app_override(recurso, aparencia, Some(substituto));
 }
 
 /// Tira o override de `(recurso, aparência)`; `true` se havia.
+#[cfg(any(test, feature = "devtools"))]
 pub(crate) fn remover_app_override(recurso: u64, aparencia: u64) -> bool {
-    let Ok(mut t) = app_overrides().write() else { return false };
-    let havia = t.remove(&(recurso, aparencia)).is_some();
+    trocar_app_override(recurso, aparencia, None).is_some()
+}
+
+/// Atualiza o par sob a trava e devolve o que havia antes, para a mescla poder desfazer a troca.
+pub(crate) fn trocar_app_override(recurso: u64, aparencia: u64, substituto: Option<u64>) -> Option<u64> {
+    let mut t = app_overrides().write().ok()?;
+    let chave = (recurso, aparencia);
+    let anterior = match substituto {
+        Some(novo) => t.insert(chave, novo),
+        None => t.remove(&chave),
+    };
     APP_OVERRIDES_N.store(t.len() as u64, Ordering::Relaxed);
-    havia
+    anterior
 }
 
 /// `ApplyAppOverride` num descritor `[recurso, aparência]`: só com os 2 campos e com override. `true` se trocou.
@@ -5219,7 +5467,7 @@ pub(crate) unsafe fn mesclar_componentes(resultado: *mut u8, patch: *mut u8, par
     let (_, _, capacidade) = crate::jogo::listas::dynarray_no_campo(resultado, 0);
     if novo_r.len() > capacidade {
         // Com elementos, o reserve do motor tem de mover handles pelo mover do próprio tipo; vazio, não há o que mover.
-        let mover = if r.is_empty() { std::ptr::null() } else { crate::rebase(MOVER_HANDLES_VM) as *const c_void };
+        let mover = crate::jogo::listas::mover_handles(r.len())?;
         crate::jogo::listas::reservar(resultado as *mut c_void, novo_r.len() as u32, 0x10, 8, mover);
     }
     let (buffer_r, _, capacidade) = crate::jogo::listas::dynarray_no_campo(resultado, 0);
@@ -5313,6 +5561,11 @@ pub(crate) const POOL_JOBS2_ALLOCATE_VM: u64 = 0x1_052a_488c;
 
 pub(crate) const POOL_JOBS2_FREE_VM: u64 = 0x1_052a_6584;
 
+fn rotinas_da_mescla<const N: usize>(vms: [u64; N], resolver: impl Fn(u64) -> *mut c_void) -> Option<[*mut c_void; N]> {
+    let enderecos = vms.map(resolver);
+    enderecos.iter().all(|p| !p.is_null()).then_some(enderecos)
+}
+
 /// Recurso carregado do token (`+0x28`), sem espera; 0 se o token ainda não carregou.
 unsafe fn recurso_do_token(t: [u64; 2]) -> u64 {
     if t[0] == 0 || crate::register::status_do_token(t[0]) != 1 || !crate::memoria::is_readable((t[0] + 0x28) as *const c_void, 0x10) {
@@ -5321,30 +5574,36 @@ unsafe fn recurso_do_token(t: [u64; 2]) -> u64 {
     ((t[0] + 0x28) as *const u64).read_unaligned()
 }
 
-/// Um bloco novo de params (0x30 B, do pool dos params de job) por patch de `components` da parte: cópia dos params com o template do patch em
-/// `+0x00`. O job solta uma referência fraca do template e do contexto no fim, então cada bloco soma uma em cada. Falha num passo devolve o
-/// bloco ao pool e pula o patch.
+/// Um bloco novo do pool de jobs por patch de `components`, com o template
+/// do patch e o contexto original. O job consome as duas referências fortes.
 pub(crate) unsafe fn params_do_job_por_patch(params: *mut [u64; 2]) -> Vec<*mut [u64; 2]> {
-    let tpl = (*params)[0];
+    let params = params.cast::<[[u64; 2]; 3]>().read_unaligned();
+    if params[1].contains(&0) {
+        return Vec::new();
+    }
+    let tpl = params[0][0];
     let caminho = crate::jogo::recursos::hash_do_caminho_do_recurso(tpl);
-    let tokens: Vec<[u64; 2]> = match PATCHES_DE_RECURSO.try_read() {
+    // Este job roda uma vez para a parte. A publicação não chama o motor sob a trava.
+    let tokens: Vec<[u64; 2]> = match PATCHES_DE_RECURSO.read() {
         Ok(g) => g.do_alvo_ou_da_instancia(Some(caminho), tpl, |p| p.props & A17_PROP_COMPONENTS != 0, |t| recurso_do_token(t)).map(|p| p.token).collect(),
         Err(_) => return Vec::new(),
     };
     if tokens.is_empty() {
         return Vec::new();
     }
-    let alocar: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(crate::rebase(POOL_JOBS2_ALLOCATE_VM));
-    let liberar: unsafe extern "C" fn(*mut u8, u32) = std::mem::transmute(crate::rebase(POOL_JOBS2_FREE_VM));
+    let Some([alocar, liberar]) = rotinas_da_mescla([POOL_JOBS2_ALLOCATE_VM, POOL_JOBS2_FREE_VM], crate::rebase) else {
+        return Vec::new();
+    };
+    let alocar: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(alocar);
+    let liberar: unsafe extern "C" fn(*mut u8, u32) = std::mem::transmute(liberar);
     let classe = CLASSE_ENTENTITYTEMPLATE.load(Ordering::Relaxed);
-    let contexto_rc = (*params.add(1))[1];
     let mut blocos = Vec::with_capacity(tokens.len());
     for t in tokens {
         if t[0] == 0 || recurso_do_patch_da_classe(t, 0x248, classe).is_null() {
             continue;
         }
         let handle = [((t[0] + 0x28) as *const u64).read_unaligned(), ((t[0] + 0x30) as *const u64).read_unaligned()];
-        if handle[0] == 0 || handle[1] == 0 || contexto_rc == 0 {
+        if handle.contains(&0) {
             continue;
         }
         let bloco = alocar(0x30);
@@ -5355,18 +5614,23 @@ pub(crate) unsafe fn params_do_job_por_patch(params: *mut [u64; 2]) -> Vec<*mut 
             liberar(bloco, 1);
             continue;
         }
-        std::ptr::copy_nonoverlapping(params as *const u8, bloco, 0x30);
-        let b = bloco as *mut [u64; 2];
-        *b = handle;
-        for rc in [handle[1], contexto_rc] {
-            (*((rc + 4) as *const std::sync::atomic::AtomicU32)).fetch_add(1, Ordering::SeqCst);
-        }
+        let copia = parametros_retidos_para_patch(params, handle);
+        bloco.cast::<[[u64; 2]; 3]>().write_unaligned(copia);
+        let b = bloco.cast::<[u64; 2]>();
         blocos.push(b);
     }
     blocos
 }
 
+unsafe fn parametros_retidos_para_patch(mut params: [[u64; 2]; 3], template: [u64; 2]) -> [[u64; 2]; 3] {
+    params[0] = template;
+    handle_strong_soma(&params[0], 1);
+    handle_strong_soma(&params[1], 1);
+    params
+}
+
 pub(crate) const JOB_DO_BUILDER_VM: u64 = 0x1_019b_74b0;
+const JOB_DO_BUILDER_PROLOGO: u32 = 0xd105_83ff;
 
 pub(crate) const EXTRATOR_CRIAR_VM: u64 = 0x1_0107_63f0;
 
@@ -5486,7 +5750,7 @@ pub(crate) unsafe fn mesclar_no_builder_travado(builder: u64) -> usize {
         crate::veredito_dev!("[a51f] controle da extração própria no template {tpl:#x}: {tam} objeto(s); extracao-ok={ok}");
     }
     let caminho = crate::jogo::recursos::hash_do_caminho_do_recurso(tpl);
-    let patches: Vec<([u64; 2], u32)> = match PATCHES_DE_RECURSO.try_read() {
+    let patches: Vec<([u64; 2], u32)> = match PATCHES_DE_RECURSO.read() {
         Ok(g) => g
             .do_alvo_ou_da_instancia(Some(caminho), tpl, |p| p.props & (A17_PROP_COMPONENTS | A17_PROP_ENTITY) != 0, |t| recurso_do_token(t))
             .map(|p| (p.token, p.props))
@@ -5543,11 +5807,64 @@ pub(crate) const LEITOR_DO_PACOTE_LER_VM: u64 = 0x1_019b_e360;
 
 pub(crate) const LEITOR_DO_PACOTE_SOLTAR_VM: u64 = 0x1_019b_e348;
 
-pub(crate) static MESCLA_DE_APARENCIA_ATIVA: AtomicBool = AtomicBool::new(false);
+const ROTINAS_DO_LEITOR: [u64; 4] = [
+    LEITOR_DO_PACOTE_CRIAR_VM, crate::jogo::recursos::LEITOR_BUFFER_VM,
+    LEITOR_DO_PACOTE_LER_VM, LEITOR_DO_PACOTE_SOLTAR_VM,
+];
 
-/// 1ª definição do patch, na ordem do patch, com o nome do alvo ou sem nome (sem nome vale para qualquer alvo).
-pub(crate) fn definicao_do_patch(nomes: &[u64], alvo: u64) -> Option<usize> {
-    nomes.iter().position(|&n| n == 0 || n == alvo)
+/// 1ª definição que modifica o alvo. Se o próprio patch anexou o alvo no PostLoad, o builder
+/// já extraiu os seus componentes. Só uma definição sem nome posterior pode modificá-lo.
+/// O nome exato tem prioridade sobre a definição sem nome. O sufixo numérico
+/// do motor também pode ser removido para encontrar o nome exato do patch.
+pub(crate) fn definicao_do_patch(
+    definicoes: &[(u64, u64)], nome_alvo: u64, alvo: u64, ler_nome: impl Fn(u64) -> String,
+) -> Option<u64> {
+    if let Some(i) = definicoes.iter().position(|&(def, _)| def == alvo) {
+        return definicoes[i + 1..].iter().find(|&&(_, nome)| nome == 0).map(|&(def, _)| def);
+    }
+    let por_nome = |hash| definicoes.iter().find(|&&(_, nome)| nome == hash).map(|&(def, _)| def);
+    if let Some(def) = por_nome(nome_alvo) {
+        return Some(def);
+    }
+    let padrao = por_nome(0);
+    let texto = ler_nome(nome_alvo);
+    let Some((base, _)) = texto.split_once(['!', '&']) else { return padrao };
+    if base.is_empty() || base.contains('%') {
+        return padrao;
+    }
+    let hash_base = crate::cname::cname(base);
+    let sem_contexto = match texto.split_once('%') {
+        Some((nome, contexto)) if contexto.bytes().all(|c| c.is_ascii_digit()) && contexto.parse::<u64>().is_ok() => nome,
+        Some(_) => return padrao.or_else(|| por_nome(hash_base)),
+        None => &texto,
+    };
+    let direta = por_nome(crate::cname::cname(sem_contexto)).or(padrao);
+    if direta.is_some() {
+        return direta;
+    }
+
+    let pedido = DynamicAppearanceName::parse(sem_contexto);
+    let condicoes = condicoes_explicitas_do_pedido(sem_contexto);
+    let mut melhor = por_nome(hash_base).map(|def| (0, def));
+    for &(def, hash) in definicoes {
+        if hash == hash_base {
+            continue;
+        }
+        let nome = ler_nome(hash);
+        if nome.contains('%') || !nome.starts_with(base) {
+            continue;
+        }
+        let criterio = DynamicAppearanceRef::parse(&nome);
+        if criterio.value != hash || criterio.name != hash_base || !criterio.is_conditional
+            || !appearance_matches_reference_com(&criterio, &pedido, Some(&condicoes))
+        {
+            continue;
+        }
+        if melhor.is_none_or(|(peso, _)| criterio.weight > peso) {
+            melhor = Some((criterio.weight, def));
+        }
+    }
+    melhor.map(|(_, def)| def)
 }
 
 pub(crate) static MESCLAS_DE_APARENCIA_APLICADAS: AtomicU64 = AtomicU64::new(0);
@@ -5588,6 +5905,12 @@ pub(crate) unsafe fn compileddata_da_definicao(def: u64) -> Option<(u64, u32)> {
     (dados != 0 && tamanho != 0).then_some((dados, tamanho))
 }
 
+/// O job de carga do DeferredDataBuffer consulta a fonte em +0x30 no Steam e no GOG 2.5.
+unsafe fn definicao_tem_fonte_de_pacote(def: u64) -> bool {
+    let fonte = def.wrapping_add(APPDEF_COMPILEDDATA_OFF + 0x30) as *const u64;
+    def != 0 && crate::memoria::is_readable(fonte.cast(), 8) && fonte.read_unaligned() != 0
+}
+
 /// Garante o cabeçalho do pacote da definição: se ainda não tem objetos, lê o do `compiledData` carregado pelo leitor do motor e grava em
 /// `+0x148`. Uma leitura por vez (a definição é do recurso compartilhado), conferindo de novo depois de travar.
 pub(crate) unsafe fn abrir_definicao(def: u64) -> bool {
@@ -5605,17 +5928,18 @@ pub(crate) unsafe fn abrir_definicao(def: u64) -> bool {
         MESCLAS_DE_APARENCIA_SEM_DADOS.fetch_add(1, Ordering::Relaxed);
         return false;
     };
+    let Some([criar, buffer, ler, soltar]) = rotinas_da_mescla(ROTINAS_DO_LEITOR, crate::rebase) else { return false };
     // Leitor local do motor (0x88 B; folga até 0x100).
     let mut leitor = [0u8; 0x100];
     let mut cabecalho = [0u8; 0x70];
-    let criar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(LEITOR_DO_PACOTE_CRIAR_VM));
-    let buffer: unsafe extern "C" fn(*mut u8, u64, u64) = std::mem::transmute(crate::rebase(crate::jogo::recursos::LEITOR_BUFFER_VM));
-    let soltar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(crate::rebase(LEITOR_DO_PACOTE_SOLTAR_VM));
+    let criar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(criar);
+    let buffer: unsafe extern "C" fn(*mut u8, u64, u64) = std::mem::transmute(buffer);
+    let soltar: unsafe extern "C" fn(*mut u8) = std::mem::transmute(soltar);
     criar(leitor.as_mut_ptr());
     buffer(leitor.as_mut_ptr(), dados, u64::from(tamanho));
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(LEITOR_DO_PACOTE_LER_VM) as u64,
+        f = in(reg) ler as u64,
         in("x0") leitor.as_mut_ptr() as u64,
         in("x8") cabecalho.as_mut_ptr() as u64,
         clobber_abi("C"),
@@ -5629,6 +5953,18 @@ pub(crate) unsafe fn abrir_definicao(def: u64) -> bool {
     true
 }
 
+fn patches_de_componentes_do_app(
+    tabela: &std::sync::RwLock<TabelaDePatches>,
+    caminho: u64,
+) -> Vec<PatchDeRecurso> {
+    // A extração não é repetida. Espera a revisão completa e libera a trava antes de tocar no recurso.
+    let Ok(tabela) = tabela.read() else { return Vec::new() };
+    tabela.do_alvo(caminho)
+        .filter(|patch| patch.caminhos_app.is_some() && patch.props & A17_PROP_COMPONENTS != 0)
+        .cloned()
+        .collect()
+}
+
 /// `components` dos patches `.app` numa aparência do builder (definição `def`, recurso `.app` `res`, extrator `ext`): a definição do patch com o
 /// nome da do alvo (ou sem nome) tem o pacote extraído com as flags do extrator da aparência e mesclado nos resultados dele. Com `identidade`
 /// (teste) o próprio recurso entra como patch.
@@ -5637,38 +5973,45 @@ pub(crate) unsafe fn mesclar_patch_na_aparencia(builder: u64, tpl: u64, def: u64
         return;
     }
     let caminho = crate::jogo::recursos::hash_do_caminho_do_recurso(res);
-    let mut recursos: Vec<u64> = match PATCHES_DE_RECURSO.try_read() {
-        Ok(g) => g.apps().filter(|p| p.alvo == caminho && p.props & A17_PROP_COMPONENTS != 0).map(|p| recurso_do_token(p.token)).filter(|r| *r != 0).collect(),
-        Err(_) => return,
-    };
-    if identidade {
-        recursos.push(res);
-    }
+    let patches = patches_de_componentes_do_app(&PATCHES_DE_RECURSO, caminho);
     let nome_do_alvo = ((def + APPDEF_NAME_OFF as u64) as *const u64).read_unaligned();
     let sem_nome = crate::diagnostico::A51F2_TESTE_NONE.load(Ordering::Relaxed);
     let flags = flags_do_extrator(ext);
     let resultados = ext + EXTRATOR_RESULTADOS_OFF;
-    for recurso in recursos {
-        let Some(definicoes) = definicoes_do_app(recurso as *const u8) else { continue };
-        let nomes: Vec<u64> = definicoes
+    for patch_do_mod in patches.into_iter().map(Some).chain(identidade.then_some(None)) {
+        let recurso = patch_do_mod.as_ref().map_or(res, |patch| recurso_do_token(patch.token));
+        let definicoes = definicoes_do_app(recurso as *const u8);
+        if let Some(patch) = &patch_do_mod {
+            guardar_aviso_de_patch_app(patch, MotivoDeAvisoPatchApp::ComponentesIndisponiveis, definicoes.is_none());
+        }
+        let Some(definicoes) = definicoes else { continue };
+        let candidatas: Vec<(u64, u64)> = definicoes
             .iter()
-            .map(|h| if sem_nome || h[0] == 0 || !crate::memoria::is_readable((h[0] + APPDEF_NAME_OFF as u64) as *const c_void, 8) { 0 } else { ((h[0] + APPDEF_NAME_OFF as u64) as *const u64).read_unaligned() })
+            .map(|h| (h[0], if sem_nome { 0 } else { ((h[0] + APPDEF_NAME_OFF as u64) as *const u64).read_unaligned() }))
             .collect();
-        let Some(i) = definicao_do_patch(&nomes, nome_do_alvo) else {
+        let alvo = if patch_do_mod.is_some() { def } else { 0 };
+        let Some(pdef) = definicao_do_patch(&candidatas, nome_do_alvo, alvo, crate::cname::resolve_cname) else {
             MESCLAS_DE_APARENCIA_SEM_DEFINICAO.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        let pdef = definicoes[i][0];
-        if !abrir_definicao(pdef) {
-            continue;
-        }
+        let abriu = abrir_definicao(pdef);
         let mut saida = [0u64; 2];
-        if extrair_pacote_do_cabecalho(pdef + APPDEF_CABECALHO_DO_PACOTE_OFF, flags, None, &mut saida).is_none() {
+        let extraiu = abriu && extrair_pacote_do_cabecalho(pdef + APPDEF_CABECALHO_DO_PACOTE_OFF, flags, None, &mut saida).is_some();
+        if let Some(patch) = &patch_do_mod {
+            let motivo = MotivoDeAvisoPatchApp::DefinicaoSemPacote(nome_do_alvo);
+            let falhou = !extraiu && (abriu || definicao_tem_fonte_de_pacote(pdef) || compileddata_da_definicao(pdef).is_some());
+            guardar_aviso_de_patch_app(patch, motivo, falhou);
+        }
+        if !extraiu {
             continue;
         }
         let patch = saida.as_mut_ptr() as *mut u8;
         let antes = ((resultados + 0x0c) as *const u32).read_unaligned() as usize;
-        if let Some(plano) = mesclar_componentes(resultados as *mut u8, patch, false) {
+        let plano = mesclar_componentes(resultados as *mut u8, patch, false);
+        if let Some(patch_do_mod) = &patch_do_mod {
+            guardar_aviso_de_patch_app(patch_do_mod, MotivoDeAvisoPatchApp::ComponentesNaoMesclados(nome_do_alvo), plano.is_none());
+        }
+        if let Some(plano) = plano {
             MESCLAS_DE_APARENCIA_APLICADAS.fetch_add(1, Ordering::Relaxed);
             amostrar_mescla(&crate::diagnostico::A51F2_AMOSTRAS, builder, tpl, resultados, patch as u64, antes, &plano);
         }
@@ -5708,7 +6051,7 @@ unsafe fn aparencias_do_builder(builder: u64) -> (Option<[u64; 3]>, Vec<[u64; 3]
 }
 
 pub(crate) unsafe fn mesclar_patches_nas_aparencias(builder: u64) {
-    if !MESCLA_DE_APARENCIA_ATIVA.load(Ordering::Relaxed) || builder == 0 || !crate::memoria::is_readable(builder as *const c_void, 0x118) {
+    if builder == 0 || !crate::memoria::is_readable(builder as *const c_void, 0x118) {
         return;
     }
     let tpl = ((builder + BUILDER_TEMPLATE_OFF) as *const u64).read_unaligned();
@@ -5722,15 +6065,43 @@ pub(crate) unsafe fn mesclar_patches_nas_aparencias(builder: u64) {
 
 pub(crate) static INCLUSAO_DE_PARTES_ATIVA: AtomicBool = AtomicBool::new(false);
 
+static TAGS_HERDADAS_DA_DEFINICAO_OK: AtomicBool = AtomicBool::new(false);
+
+/// Prepara o suporte à tag AppearanceParts no .app, com ou sem resource.patch.
+pub(crate) unsafe fn preparar_inclusao_de_partes(reg: &crate::rtti::Registry) {
+    let classe = reg.class_by_name("appearanceAppearanceDefinition");
+    let diretas = crate::rtti::resolve_prop_in_class(classe, "visualTags");
+    let partes = crate::rtti::resolve_prop_in_class(classe, "partsValues");
+    if CLASSE_ENTENTITYTEMPLATE.load(Ordering::Relaxed).is_null()
+        || !matches!(diretas, Some((off, tipo, false)) if off as usize == APPDEF_VISUALTAGS_OFF && !tipo.is_null())
+        || !matches!(partes, Some((off, tipo, false)) if off as usize == APPDEF_PARTSVALUES_OFF && !tipo.is_null())
+    {
+        crate::veredito_dev!("[a51f3] layout da definição de aparência indisponível");
+        return;
+    }
+
+    // O SDK coloca as duas TagList lado a lado; a segunda é opcional.
+    let herdadas = crate::rtti::resolve_prop_in_class(classe, "m_inheritedVisualTags");
+    let herdadas_ok = matches!((diretas, herdadas), (Some((_, tipo, _)), Some((off, tipo_herdado, false)))
+        if off as usize == APPDEF_INHERITED_VISUALTAGS_OFF && tipo == tipo_herdado);
+    TAGS_HERDADAS_DA_DEFINICAO_OK.store(herdadas_ok, Ordering::Relaxed);
+
+    install_job_do_builder_hook();
+    if ORIG_JOB_DO_BUILDER.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let teste = marcador_individual("a51f3-teste");
+    if teste {
+        let _ = token_da_parte(bwms_primitives::resource_path_hash(crate::diagnostico::A51B_TESTE_ALVO));
+    }
+    crate::diagnostico::A51F3_TESTE.store(teste, Ordering::Relaxed);
+    INCLUSAO_DE_PARTES_ATIVA.store(true, Ordering::Release);
+}
+
 /// Hash do `CName` `AppearanceParts` (FNV-1a 64 do texto, como o construtor de `CName`).
 pub(crate) fn tag_appearance_parts() -> u64 {
     static H: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *H.get_or_init(|| bwms_primitives::fnv1a64(b"AppearanceParts"))
-}
-
-/// A definição inclui as partes dela se tem parte e a tag (na definição, ou forçada pelo schema de tags do template).
-pub(crate) fn definicao_inclui_partes(partes: usize, tags_definicao: &[u64], forcar: bool, tag: u64) -> bool {
-    partes > 0 && (forcar || tags_definicao.contains(&tag))
 }
 
 /// Instâncias dos objetos anexados, lidas do patch ANTES da mescla (depois dela a vaga do anexado fica nula).
@@ -5740,32 +6111,92 @@ pub(crate) fn instancias_anexadas(plano: &[PassoDaMescla], patch: &[[u64; 2]]) -
 
 /// Valores de 8 B de um `DynArray` (`CName` de `TagList`, caminho de `partsValues`); vazio se ilegível ou com mais de 256.
 pub(crate) unsafe fn valores_u64_do_dynarray(arr: *const u8) -> Vec<u64> {
-    if arr.is_null() || !crate::memoria::is_readable(arr as *const c_void, 0x10) {
+    use bwms_primitives::dynarray::{DynArray, TAMANHO};
+    let mut cabecalho = [0; TAMANHO];
+    if !crate::memoria::read_chunk(arr as usize, &mut cabecalho) {
         return Vec::new();
     }
-    let dados = (arr as *const u64).read_unaligned() as *const u64;
-    let n = (arr.add(0x0c) as *const u32).read_unaligned() as usize;
-    if dados.is_null() || n == 0 || n > 256 || !crate::memoria::is_readable(dados as *const c_void, n * 8) {
+    let Some(lista) = DynArray::decodificar(&cabecalho, 0) else { return Vec::new() };
+    if !lista.estrutura_valida() || !(1..=256).contains(&lista.size) {
         return Vec::new();
     }
-    (0..n).map(|i| dados.add(i).read_unaligned()).collect()
+    let mut valores = vec![0u64; lista.size as usize];
+    let bytes = std::slice::from_raw_parts_mut(valores.as_mut_ptr().cast::<u8>(), valores.len() * size_of::<u64>());
+    if !crate::memoria::read_chunk(lista.entries as usize, bytes) {
+        return Vec::new();
+    }
+    valores
+}
+
+unsafe fn definicao_tem_tag(def: *const u8, tag: u64, ler_herdadas: bool) -> bool {
+    valores_u64_do_dynarray(def.wrapping_add(APPDEF_VISUALTAGS_OFF)).contains(&tag)
+        || (ler_herdadas && valores_u64_do_dynarray(def.wrapping_add(APPDEF_INHERITED_VISUALTAGS_OFF)).contains(&tag))
+}
+
+fn partes_da_definicao(marcada: bool, forcar: bool, ler: impl FnOnce() -> Vec<u64>) -> Vec<u64> {
+    if marcada || forcar { ler() } else { Vec::new() }
 }
 
 /// Teto de tokens de parte retidos: cada um segura o template carregado.
 const TOKENS_DE_PARTE_MAX: usize = 4096;
 
-/// Token de carga da parte pelo caminho, pedido UMA vez e retido (o template fica carregado para as próximas montagens). Pedido que falha
-/// não é guardado: a próxima chamada pede de novo.
-pub(crate) unsafe fn token_da_parte(caminho: u64) -> [u64; 2] {
-    let Ok(mut g) = TOKENS_DE_PARTE.lock() else { return [0, 0] };
-    if let Some((_, t)) = g.iter().find(|(c, _)| *c == caminho) {
-        return *t;
+struct TokenDeParte {
+    dados: [u64; 2],
+    soltar: crate::jogo::recursos::SoltarToken,
+}
+
+impl Drop for TokenDeParte {
+    fn drop(&mut self) {
+        // `dados` é a referência forte devolvida pelo loader.
+        unsafe { self.soltar.soltar(self.dados) };
     }
-    let Some(t) = crate::jogo::recursos::token_do_path(caminho).filter(|t| t[0] != 0) else { return [0, 0] };
-    if g.len() < TOKENS_DE_PARTE_MAX {
-        g.push((caminho, t));
+}
+
+static TOKENS_DE_PARTE: Mutex<BTreeMap<u64, Arc<TokenDeParte>>> = Mutex::new(BTreeMap::new());
+
+unsafe fn token_da_parte(caminho: u64) -> Option<Arc<TokenDeParte>> {
+    buscar_token_da_parte(&TOKENS_DE_PARTE, caminho, TOKENS_DE_PARTE_MAX, || {
+        let soltar = crate::jogo::recursos::SoltarToken::resolver()?;
+        let dados = crate::jogo::recursos::token_do_path(caminho)?;
+        Some(TokenDeParte { dados, soltar })
+    })
+}
+
+/// Uma montagem mantém o recurso vivo mesmo quando outra remove do cache um token que falhou.
+unsafe fn buscar_token_da_parte(
+    cache: &Mutex<BTreeMap<u64, Arc<TokenDeParte>>>,
+    caminho: u64,
+    limite: usize,
+    carregar: impl FnOnce() -> Option<TokenDeParte>,
+) -> Option<Arc<TokenDeParte>> {
+    let falhou = |token: &TokenDeParte| token.dados[0] == 0 || crate::register::status_do_token(token.dados[0]) == 2;
+    let descartado = {
+        let mut cache = cache.lock().ok()?;
+        if let Some(token) = cache.get(&caminho) {
+            if !falhou(token) {
+                return Some(Arc::clone(token));
+            }
+        }
+        cache.remove(&caminho)
+    };
+    drop(descartado);
+
+    // O loader e a soltura podem reentrar; nenhum dos dois roda sob a trava.
+    let token = Arc::new(carregar()?);
+    if falhou(&token) {
+        return None;
     }
-    t
+    let mut cache = cache.lock().ok()?;
+    if let Some(retido) = cache.get(&caminho).filter(|t| !falhou(t)) {
+        return Some(Arc::clone(retido));
+    }
+    let descartado = cache.remove(&caminho);
+    if cache.len() < limite {
+        cache.insert(caminho, Arc::clone(&token));
+    }
+    drop(cache);
+    drop(descartado);
+    Some(token)
 }
 
 /// Tamanho legível do `EntityTemplate` que a inclusão de partes lê.
@@ -5778,18 +6209,19 @@ pub(crate) unsafe fn incluir_partes_na_aparencia(builder: u64, tpl: u64, def: u6
     if def == 0 || ext == 0 || !crate::memoria::is_readable(ext as *const c_void, 0x120) || !crate::memoria::is_readable(def as *const c_void, 0x98) {
         return;
     }
-    let (partes, forcar) = if teste {
-        (vec![bwms_primitives::resource_path_hash(crate::diagnostico::A51B_TESTE_ALVO)], true)
-    } else {
-        (valores_u64_do_dynarray((def + APPDEF_PARTSVALUES_OFF as u64) as *const u8), forcar)
-    };
-    let tags = valores_u64_do_dynarray((def + APPDEF_VISUALTAGS_OFF as u64) as *const u8);
-    let tag = tag_appearance_parts();
+    let marcada = definicao_tem_tag(def as *const u8, tag_appearance_parts(), TAGS_HERDADAS_DA_DEFINICAO_OK.load(Ordering::Relaxed));
     crate::diagnostico::A51F3_DEFINICOES.fetch_add(1, Ordering::Relaxed);
-    if tags.contains(&tag) {
+    if marcada {
         crate::diagnostico::A51F3_COM_TAG.fetch_add(1, Ordering::Relaxed);
     }
-    if !definicao_inclui_partes(partes.len(), &tags, forcar, tag) {
+    let partes = partes_da_definicao(marcada, forcar || teste, || {
+        if teste {
+            vec![bwms_primitives::resource_path_hash(crate::diagnostico::A51B_TESTE_ALVO)]
+        } else {
+            valores_u64_do_dynarray((def + APPDEF_PARTSVALUES_OFF as u64) as *const u8)
+        }
+    });
+    if partes.is_empty() {
         return;
     }
     crate::diagnostico::A51F3_INCLUSOES.fetch_add(1, Ordering::Relaxed);
@@ -5798,7 +6230,11 @@ pub(crate) unsafe fn incluir_partes_na_aparencia(builder: u64, tpl: u64, def: u6
     let classe = CLASSE_ENTENTITYTEMPLATE.load(Ordering::Relaxed);
     for parte in partes {
         crate::diagnostico::A51F3_PARTES.fetch_add(1, Ordering::Relaxed);
-        let modelo = recurso_do_patch_da_classe(token_da_parte(parte), TEMPLATE_TAMANHO_LIDO, classe) as u64;
+        let Some(token) = token_da_parte(parte) else {
+            crate::diagnostico::A51F3_NAO_PRONTAS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let modelo = recurso_do_patch_da_classe(token.dados, TEMPLATE_TAMANHO_LIDO, classe) as u64;
         if modelo == 0 {
             crate::diagnostico::A51F3_NAO_PRONTAS.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -5820,7 +6256,7 @@ pub(crate) unsafe fn incluir_partes_na_aparencia(builder: u64, tpl: u64, def: u6
 /// Inclusão de partes nas aparências que o builder extrai. O schema de tags do template com `AppearanceParts` força a inclusão em toda
 /// definição com parte.
 pub(crate) unsafe fn incluir_partes_no_builder(builder: u64) {
-    if !INCLUSAO_DE_PARTES_ATIVA.load(Ordering::Relaxed) || builder == 0 || !crate::memoria::is_readable(builder as *const c_void, 0x118) {
+    if !INCLUSAO_DE_PARTES_ATIVA.load(Ordering::Acquire) || builder == 0 || !crate::memoria::is_readable(builder as *const c_void, 0x118) {
         return;
     }
     let tpl = ((builder + BUILDER_TEMPLATE_OFF) as *const u64).read_unaligned();
@@ -5828,8 +6264,10 @@ pub(crate) unsafe fn incluir_partes_no_builder(builder: u64) {
         return;
     }
     let tag = tag_appearance_parts();
-    let schema = ((tpl + TEMPLATE_VISUALTAGSSCHEMA_OFF as u64) as *const u64).read_unaligned();
-    let forcar = schema != 0 && valores_u64_do_dynarray((schema + SCHEMA_VISUALTAGS_OFF as u64) as *const u8).contains(&tag);
+    let forcar = SCHEMA_OFFSETS_OK.load(Ordering::Relaxed) && {
+        let schema = ((tpl + TEMPLATE_VISUALTAGSSCHEMA_OFF as u64) as *const u64).read_unaligned();
+        schema != 0 && valores_u64_do_dynarray((schema + SCHEMA_VISUALTAGS_OFF as u64) as *const u8).contains(&tag)
+    };
     if forcar {
         crate::diagnostico::A51F3_SCHEMAS_COM_TAG.fetch_add(1, Ordering::Relaxed);
     }
@@ -5957,6 +6395,10 @@ pub(crate) unsafe fn injetar_contexto_do_mesh(mesh: *mut c_void) {
     let caminho = (mesh.cast::<u8>().add(CMESH_CAMINHO_OFF) as *const u64).read_unaligned();
     let Ok(g) = CONTEXTOS_DO_MESH.try_read() else { return };
     let Some(pares) = g.as_ref().and_then(|m| m.get(&caminho)) else { return };
+    let preparar = crate::rebase(PREPARE_MESH_STATE_VM);
+    if preparar.is_null() {
+        return;
+    }
     let textos: Vec<std::ffi::CString> = pares.iter().map(|(_, v)| std::ffi::CString::new(v.as_str()).unwrap_or_default()).collect();
     let chaves: Vec<u64> = pares.iter().map(|(k, _)| *k).collect();
     let valores: Vec<[u8; 24]> = textos.iter().map(string_da_libcxx).collect();
@@ -5968,7 +6410,7 @@ pub(crate) unsafe fn injetar_contexto_do_mesh(mesh: *mut c_void) {
     contexto[0x10..0x18].copy_from_slice(&(valores.as_ptr() as u64).to_le_bytes());
     contexto[0x18..0x1c].copy_from_slice(&n.to_le_bytes());
     contexto[0x1c..0x20].copy_from_slice(&n.to_le_bytes());
-    let f: unsafe extern "C" fn(*mut c_void, *const u8) = std::mem::transmute(crate::rebase(PREPARE_MESH_STATE_VM));
+    let f: unsafe extern "C" fn(*mut c_void, *const u8) = std::mem::transmute(preparar);
     f(mesh, contexto.as_ptr());
     #[cfg(feature = "devlog")]
     {
@@ -5990,14 +6432,29 @@ pub(crate) unsafe fn conferir_contexto_do_mesh(caminhos: &str, atributo: &str, e
 }
 
 #[cfg(feature = "devtools")]
-unsafe fn conferir_contexto_de_um_mesh(caminho: &str, atributo: &str, esperado: &str, fonte: &str) -> String {
+fn enderecos_do_contexto_do_mesh(
+    resolver: impl Fn(u64) -> *mut c_void,
+) -> Option<(*const u8, *mut u8)> {
     const S_STATES_VM: u64 = 0x1_07da_a650;
     const S_STATELOCK_VM: u64 = 0x1_07da_a6e8;
+    let mapa = resolver(S_STATES_VM);
+    if mapa.is_null() {
+        return None;
+    }
+    Some((mapa.cast_const().cast(), resolver(S_STATELOCK_VM).cast()))
+}
+
+#[cfg(feature = "devtools")]
+unsafe fn conferir_contexto_de_um_mesh(caminho: &str, atributo: &str, esperado: &str, fonte: &str) -> String {
+    let Some((mapa, trava)) = enderecos_do_contexto_do_mesh(crate::rebase) else {
+        return format!("[recconf] VEREDITO meshctx {caminho}: mapa nativo indisponível; record-ok=false");
+    };
     let alvo = bwms_primitives::resource_path_hash(caminho);
-    let trava = crate::rebase(S_STATELOCK_VM) as *mut u8;
-    crate::jogo::travas::travar_leitura(trava);
+    if !crate::jogo::travas::travar_leitura(trava) {
+        return format!("[recconf] VEREDITO meshctx {caminho}: trava indisponível; record-ok=false");
+    }
     let leitura = (|| {
-        let no = crate::jogo::mapas::nos(crate::rebase(S_STATES_VM) as *const u8)?
+        let no = crate::jogo::mapas::nos(mapa)?
             .into_iter()
             .find(|n| (n.add(0x08) as *const u64).read_unaligned() == alvo)?;
         let estado = (no.add(0x10) as *const u64).read_unaligned() as *const u8;
@@ -6044,6 +6501,16 @@ unsafe fn conferir_contexto_de_um_mesh(caminho: &str, atributo: &str, esperado: 
             )
         }
     }
+}
+
+#[cfg(feature = "devtools")]
+#[test]
+fn meshctx_com_mapa_ausente_nao_resolve_a_trava() {
+    let resultado = enderecos_do_contexto_do_mesh(|vm| {
+        assert_eq!(vm, 0x1_07da_a650);
+        std::ptr::null_mut()
+    });
+    assert!(resultado.is_none());
 }
 
 pub(crate) static CLASSE_MESHMESHAPPEARANCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -6319,8 +6786,12 @@ pub(crate) unsafe fn criar_entradas_locais(mesh: *mut u8, estado: &mut EstadoDoM
     if nomes.is_empty() || mesh.is_null() {
         return false;
     }
+    let tentar = crate::rebase(crate::jogo::travas::TRAVA_TENTAR_ESCRITA_VM);
+    if tentar.is_null() {
+        return false;
+    }
     let trava = mesh.add(CMESH_MATERIALLOCK_OFF);
-    let tentar: unsafe extern "C" fn(*mut u8) -> bool = std::mem::transmute(crate::rebase(crate::jogo::travas::TRAVA_TENTAR_ESCRITA_VM));
+    let tentar: unsafe extern "C" fn(*mut u8) -> bool = std::mem::transmute(tentar);
     if !(0..TENTATIVAS_DA_TRAVA_DE_MATERIAL).any(|_| tentar(trava)) {
         ENTRADAS_LOCAIS_SEM_TRAVA.fetch_add(1, Ordering::Relaxed);
         return false;
@@ -6439,28 +6910,30 @@ pub(crate) unsafe fn install_extract_part_components_hook() {
     );
 }
 
-/// O hook do `GarmentAssembler::ExtractComponentsJob` (17e), pela tabela de `resource.patch`. Fica depois da `install_hook_probe!`.
+/// O agendador da Steam 2.51 registra um wrapper de dois argumentos, que
+/// mantém o layout do job de 2.5.0 e chama o extrator interno com quatro.
 pub(crate) unsafe fn install_garment_extract_job_hook() {
-    if ORIG_GARMENT_EXTRACT_JOB.load(Ordering::Relaxed) != 0 {
+    if ORIG_GARMENT_EXTRACT_JOB.load(Ordering::Acquire) != 0 {
         return;
     }
-    install_hook_probe!(
-        GARMENT_EXTRACT_JOB_VM, garment_extract_job_hook, ORIG_GARMENT_EXTRACT_JOB,
-        &format!("[a17] GarmentAssembler::ExtractComponentsJob hook @ {GARMENT_EXTRACT_JOB_VM:#012x}"),
-        "[a17] FALHA ao hookar o ExtractComponentsJob"
-    );
+    let prologo = if crate::game_build() == crate::GameBuild::Steam251 { 0xd101_43ff } else { 0xa9ba_6ffc };
+    match instalar_conferindo_prologo(GARMENT_EXTRACT_JOB_VM, prologo, garment_extract_job_hook as *mut c_void, &ORIG_GARMENT_EXTRACT_JOB) {
+        Some(true) => crate::veredito_dev!("[a17] hook do ExtractComponentsJob instalado"),
+        Some(false) => crate::log("[a17] hook do ExtractComponentsJob indisponível"),
+        None => {}
+    }
 }
 
-/// O hook do corpo do job de extração de componentes do `EntityBuilder` pela tabela de `resource.patch` (51f).
+/// Job compartilhado pela inclusão de partes, pelos patches e pelo evento Entity/Extract.
 pub(crate) unsafe fn install_job_do_builder_hook() {
-    if ORIG_JOB_DO_BUILDER.load(Ordering::Relaxed) != 0 {
+    if ORIG_JOB_DO_BUILDER.load(Ordering::Acquire) != 0 {
         return;
     }
-    install_hook_probe!(
-        JOB_DO_BUILDER_VM, job_do_builder_hook, ORIG_JOB_DO_BUILDER,
-        &format!("[a51f] job de componentes do EntityBuilder hook @ {JOB_DO_BUILDER_VM:#012x}"),
-        "[a51f] FALHA ao hookar o job de componentes do EntityBuilder"
-    );
+    match instalar_conferindo_prologo(JOB_DO_BUILDER_VM, JOB_DO_BUILDER_PROLOGO, job_do_builder_hook as *mut c_void, &ORIG_JOB_DO_BUILDER) {
+        Some(true) => crate::log("[a51f] hook do job de componentes do EntityBuilder instalado"),
+        Some(false) => crate::log("[a51f] hook do job de componentes do EntityBuilder indisponível"),
+        None => {}
+    }
 }
 
 pub(crate) const SUFIXO_CLASSE_PUPPET_VM: u64 = 0x1_0208_8fdc;
@@ -6481,10 +6954,14 @@ pub(crate) const SUFIXO_ITEMID_VALIDO_VM: u64 = 0x1_0171_2af4;
 
 /// Função do motor que devolve `Handle` pelo `x8`.
 pub(crate) unsafe fn chamar_sret_handle(vm: u64, x0: u64, x1: u64) -> [u64; 2] {
+    let endereco = crate::rebase(vm);
+    if endereco.is_null() {
+        return [0; 2];
+    }
     let mut h = [0u64; 2];
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(vm) as u64,
+        f = in(reg) endereco,
         in("x0") x0,
         in("x1") x1,
         in("x8") h.as_mut_ptr() as u64,
@@ -6494,7 +6971,11 @@ pub(crate) unsafe fn chamar_sret_handle(vm: u64, x0: u64, x1: u64) -> [u64; 2] {
 }
 
 pub(crate) unsafe fn classe_pelo_getter(vm: u64) -> *mut c_void {
-    let f: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(crate::rebase(vm));
+    let endereco = crate::rebase(vm);
+    if endereco.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(endereco);
     f()
 }
 
@@ -6519,28 +7000,35 @@ pub(crate) unsafe fn flat_escalar_u64(t: *const u8, id: u64) -> Option<u64> {
 }
 
 pub(crate) unsafe fn sufixo_gender(dono: u64) -> String {
-    if !e_da_classe_pelo_getter(dono, SUFIXO_CLASSE_PUPPET_VM) {
+    if !crate::memoria::is_readable(dono as *const c_void, 8) {
         return String::new();
     }
-    let g: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(crate::rebase(SUFIXO_GENDER_VM));
+    let endereco = crate::rebase(SUFIXO_GENDER_VM);
+    if endereco.is_null() || !e_da_classe_pelo_getter(dono, SUFIXO_CLASSE_PUPPET_VM) {
+        return String::new();
+    }
+    let g: unsafe extern "C" fn(u64) -> u64 = std::mem::transmute(endereco);
     crate::cname::resolve_cname(g(dono))
 }
 
 pub(crate) unsafe fn sufixo_camera(dono: u64) -> String {
-    if dono == 0 {
+    if !crate::memoria::is_readable(dono as *const c_void, 8) {
         return "TPP".to_string();
     }
-    let mut h = chamar_sret_handle(SUFIXO_CAMERA_COMP_VM, dono, 0);
+    let seletor = crate::rebase(crate::jogo::anexos::ANEXO_SLOT_AFETADO_VM);
+    let mut h = if seletor.is_null() { [0; 2] } else { chamar_sret_handle(SUFIXO_CAMERA_COMP_VM, dono, 0) };
     let v = if h[0] != 0 {
-        let tpp: unsafe extern "C" fn(u64) -> u8 = std::mem::transmute(crate::rebase(crate::jogo::anexos::ANEXO_SLOT_AFETADO_VM));
+        let tpp: unsafe extern "C" fn(u64) -> u8 = std::mem::transmute(seletor);
         if tpp(h[0]) & 1 != 0 { "TPP" } else { "FPP" }
     } else {
         let mut h2 = chamar_sret_handle(SUFIXO_CAMERA_ALT_VM, dono, 0);
         let v2 = if h2[0] != 0 || !e_da_classe_pelo_getter(dono, SUFIXO_CLASSE_PUPPET_VM) {
             "TPP"
         } else {
-            let comp = ((dono + 0x168) as *const u64).read_unaligned();
-            if e_da_classe_pelo_getter(comp, SUFIXO_CLASSE_CAMERA_VM) && ((comp + 0x72) as *const u8).read() == 0 { "FPP" } else { "TPP" }
+            let comp = crate::register::read_u64_field(dono as *mut c_void, 0x168).unwrap_or(0);
+            let modo = comp.wrapping_add(0x72) as *const u8;
+            if e_da_classe_pelo_getter(comp, SUFIXO_CLASSE_CAMERA_VM)
+                && crate::memoria::is_readable(modo.cast(), 1) && modo.read() == 0 { "FPP" } else { "TPP" }
         };
         if h2[0] != 0 {
             crate::jogo::objetos::soltar_handle(&mut h2);
@@ -6555,30 +7043,39 @@ pub(crate) unsafe fn sufixo_camera(dono: u64) -> String {
 
 pub(crate) unsafe fn sufixo_partial(dono_h: &[u64; 2], item: &[u8; 16]) -> String {
     let dono = dono_h[0];
-    let gi_ptr = if dono != 0 { ((dono + 0xc0) as *const u64).read_unaligned() } else { 0 };
-    let gi = if gi_ptr != 0 && crate::memoria::is_readable(gi_ptr as *const c_void, 8) { (gi_ptr as *const u64).read_unaligned() } else { 0 };
+    let gi_ptr = crate::register::read_u64_field(dono as *mut c_void, 0xc0).unwrap_or(0);
+    let gi = crate::memoria::read_u64(gi_ptr as usize).unwrap_or(0);
     if gi == 0 {
         return "Full".to_string();
     }
-    // `GetSystem` do game instance pela classe: `vt+0x10`.
-    let vt_gi = (gi as *const u64).read_unaligned();
-    let get: unsafe extern "C" fn(u64, *mut c_void) -> u64 = std::mem::transmute(((vt_gi + 0x10) as *const u64).read_unaligned());
-    let sistema = get(gi, classe_pelo_getter(SUFIXO_CLASSE_TRANSACAO_VM));
-    if sistema == 0 {
+    let predicado_vt = crate::rebase(SUFIXO_PREDICADO_TORSO_VT);
+    let item_valido = crate::rebase(SUFIXO_ITEMID_VALIDO_VM);
+    if predicado_vt.is_null() || item_valido.is_null() {
         return "Full".to_string();
     }
-    let vt = (sistema as *const u64).read_unaligned();
+    let classe = classe_pelo_getter(SUFIXO_CLASSE_TRANSACAO_VM);
+    if classe.is_null() {
+        return "Full".to_string();
+    }
+    // `GetSystem` do game instance pela classe: `vt+0x10`.
+    let Some(get) = slot_de_sufixo(gi, 0x10) else { return "Full".to_string() };
+    let get: unsafe extern "C" fn(u64, *mut c_void) -> u64 = std::mem::transmute(get);
+    let sistema = get(gi, classe);
+    let (Some(achar), Some(casa)) = (slot_de_sufixo(sistema, 0x458), slot_de_sufixo(sistema, 0x4e8)) else {
+        return "Full".to_string();
+    };
     // Predicado do motor: `+0x00` vtable, `+0x18` ponteiro pra ele mesmo (sem captura; o slot 6 compara o `slotID` com `AttachmentSlots.Torso`).
     let mut predicado = [0u64; 4];
-    predicado[0] = crate::rebase(SUFIXO_PREDICADO_TORSO_VT) as u64;
+    predicado[0] = predicado_vt as u64;
     predicado[3] = predicado.as_mut_ptr() as u64;
-    let achar: unsafe extern "C" fn(u64, u64, *mut u64) -> u64 = std::mem::transmute(((vt + 0x458) as *const u64).read_unaligned());
+    let achar: unsafe extern "C" fn(u64, u64, *mut u64) -> u64 = std::mem::transmute(achar);
     let slot = achar(sistema, dono, predicado.as_mut_ptr());
     if slot == 0 {
         return "Full".to_string();
     }
-    let valido: unsafe extern "C" fn(*const u8) -> u8 = std::mem::transmute(crate::rebase(SUFIXO_ITEMID_VALIDO_VM));
-    let Some(p) = [0x28u64, 0x18, 0x58].into_iter().map(|o| (slot + o) as *const u8).find(|p| valido(*p) & 1 != 0) else {
+    let valido: unsafe extern "C" fn(*const u8) -> u8 = std::mem::transmute(item_valido);
+    let Some(p) = [0x28u64, 0x18, 0x58].into_iter().map(|o| slot.wrapping_add(o) as *const u8)
+        .find(|p| crate::memoria::is_readable(p.cast(), 16) && valido(*p) & 1 != 0) else {
         return "Full".to_string();
     };
     let mut id = [0u8; 16];
@@ -6586,8 +7083,26 @@ pub(crate) unsafe fn sufixo_partial(dono_h: &[u64; 2], item: &[u8; 16]) -> Strin
     if id[15] != item[15] {
         return "Full".to_string();
     }
-    let casa: unsafe extern "C" fn(u64, *const u8, *const u64, u64) -> u8 = std::mem::transmute(((vt + 0x4e8) as *const u64).read_unaligned());
+    let casa: unsafe extern "C" fn(u64, *const u8, *const u64, u64) -> u8 = std::mem::transmute(casa);
     if casa(sistema, id.as_ptr(), dono_h.as_ptr(), bwms_primitives::fnv1a64(b"hide_T1part")) & 1 != 0 { "Part" } else { "Full" }.to_string()
+}
+
+unsafe fn slot_de_sufixo(obj: u64, offset: usize) -> Option<u64> {
+    let vt = crate::memoria::read_u64(obj as usize)?;
+    let endereco = crate::register::read_u64_field(vt as *mut c_void, offset)?;
+    crate::rtti::sane(endereco as *mut c_void).then_some(endereco)
+}
+
+#[test]
+fn sufixos_aceitam_dono_indisponivel() {
+    for dono in [0, 1] {
+        unsafe {
+            assert!(sufixo_gender(dono).is_empty());
+            assert_eq!(sufixo_camera(dono), "TPP");
+            assert_eq!(sufixo_partial(&[dono, 0], &[0; 16]), "Full");
+            assert!(slot_de_sufixo(dono, 0x10).is_none());
+        }
+    }
 }
 
 pub(crate) unsafe fn sufixo_generico(reg: &crate::rtti::Registry, dono_h: &[u64; 2], item: &[u8; 16], sufixo: u64) -> String {
@@ -6671,6 +7186,47 @@ pub(crate) fn resolver_nome_dinamico(valores: &std::collections::HashMap<u64, St
     }
 }
 
+/// Se a primeira expansão aponta para um recurso ausente, tenta os padrões de
+/// pés e corpo, na ordem do ArchiveXL. Atributos locais explícitos têm prioridade.
+pub(crate) fn resolver_caminho_dinamico(
+    valores: &std::collections::HashMap<u64, String>,
+    locais: &std::collections::HashMap<u64, String>,
+    caminho: &str,
+    mut existe: impl FnMut(&str) -> Option<bool>,
+) -> String {
+    if !is_dynamic_value(caminho) {
+        return caminho.into();
+    }
+    let expansao = processar_texto_dinamico(valores, locais, caminho);
+    if !expansao.valid {
+        return caminho.into();
+    }
+    if expansao.optional && expansao.missed {
+        return String::new();
+    }
+    if existe(&expansao.value) != Some(false) {
+        return expansao.value;
+    }
+
+    let alternativas: Vec<_> = [(crate::cname::cname("feet"), "flat"), (crate::cname::cname("body"), "base_body")]
+        .into_iter()
+        .filter(|(atributo, padrao)| {
+            expansao.atributos.contains(atributo) && !locais.contains_key(atributo) && valores.get(atributo).is_none_or(|valor| valor != padrao)
+        })
+        .collect();
+    for combinacao in 1..(1 << alternativas.len()) {
+        let resultado = process_dynamic_string_com(caminho, |atributo| {
+            alternativas.iter().enumerate().find_map(|(indice, &(chave, padrao))| {
+                (atributo == chave && combinacao & (1 << indice) != 0).then_some(padrao)
+            }).or_else(|| locais.get(&atributo).or_else(|| valores.get(&atributo)).map(String::as_str))
+        });
+        if resultado.valid && !(resultado.optional && resultado.missed) && existe(&resultado.value) == Some(true) {
+            return resultado.value;
+        }
+    }
+    expansao.value
+}
+
 /// Estado dinâmico de uma entidade: valor e sufixo por atributo (hash do nome), e as condições.
 #[derive(Debug, Default)]
 pub(crate) struct EstadoDinamico {
@@ -6684,6 +7240,21 @@ impl EstadoDinamico {
     }
     pub fn globais(&self) -> std::collections::HashMap<u64, String> {
         self.valores.iter().map(|(k, (v, _))| (*k, v.clone())).collect()
+    }
+
+    fn definir(&mut self, atributo: &str, dado: (String, String)) {
+        self.valores.insert(crate::cname::cname(atributo), dado);
+    }
+
+    unsafe fn coletar_sufixos(&mut self, classe: *mut c_void, mut ler: impl FnMut(&str) -> (String, String)) -> bool {
+        // Os getters de sufixo recebem ref<GameObject>. Um entEntity ainda
+        // pode ter componentes com cores próprias, mas não é um GameObject.
+        let tem_sufixos = classe_deriva_de_nome(classe, crate::cname::cname("gameObject"));
+        for (atributo, registro) in ATRIBUTOS_DE_SUFIXO {
+            let dado = if tem_sufixos { ler(registro) } else { (String::new(), String::new()) };
+            self.definir(atributo, dado);
+        }
+        tem_sufixos
     }
 }
 
@@ -6800,7 +7371,7 @@ pub(crate) unsafe fn cor_do_cabelo(reg: &crate::rtti::Registry, player: *mut c_v
 /// Estado dinâmico do V (thread do jogo): os 7 sufixos do item `equipado` (0 = nenhum) e as cores de pele, olhos, unhas e cabelo. As cores
 /// guardam o cru vazio. Condição = `atributo=valor` de todo atributo com valor.
 pub(crate) unsafe fn estado_dinamico_do_player(reg: &crate::rtti::Registry, player: *mut c_void, equipado: u64) -> Option<EstadoDinamico> {
-    if player.is_null() {
+    if !rtti::sane(player) {
         return None;
     }
     let mut dono = [0u64; 2];
@@ -6808,26 +7379,25 @@ pub(crate) unsafe fn estado_dinamico_do_player(reg: &crate::rtti::Registry, play
     if dono[0] == 0 {
         return None;
     }
+    let entidade = dono[0] as *mut c_void;
     let mut estado = EstadoDinamico::default();
-    let mut gravar = |atributo: &str, valor: String, cru: String| {
-        estado.valores.insert(bwms_primitives::fnv1a64(atributo.as_bytes()), (valor, cru));
-    };
-    for (atributo, registro) in ATRIBUTOS_DE_SUFIXO {
-        let (valor, cru) = dado_do_sufixo(reg, &dono, bwms_primitives::tweak_db_id(registro), equipado);
-        gravar(atributo, valor, cru);
-    }
-    crate::jogo::objetos::soltar_handle(&mut dono);
-    let (masc, pele, olhos, unhas) = dados_de_customizacao(player);
-    let unhas = if unhas.is_empty() {
-        let sistema = crate::jogo::sessao::sistema_pelo_getter_do_jogador(reg, player, "GetCharacterCustomizationSystem");
+    let tem_contexto = estado.coletar_sufixos(rtti::class_of(entidade), |registro| {
+        dado_do_sufixo(reg, &dono, bwms_primitives::tweak_db_id(registro), equipado)
+    });
+    let (masc, pele, olhos, unhas) = dados_de_customizacao(entidade);
+    // O fallback de customização passa por GameObject.GetGame.
+    let unhas = if unhas.is_empty() && tem_contexto {
+        let sistema = crate::jogo::sessao::sistema_pelo_getter_do_jogador(reg, entidade, "GetCharacterCustomizationSystem");
         cor_da_unha_pela_customizacao(sistema as u64, masc)
     } else {
         unhas
     };
-    gravar("skin_color", pele, String::new());
-    gravar("eyes_color", olhos, String::new());
-    gravar("nails_color", unhas, String::new());
-    gravar("hair_color", cor_do_cabelo(reg, player, masc), String::new());
+    estado.definir("skin_color", (pele, String::new()));
+    estado.definir("eyes_color", (olhos, String::new()));
+    estado.definir("nails_color", (unhas, String::new()));
+    let cabelo = if tem_contexto { cor_do_cabelo(reg, entidade, masc) } else { String::new() };
+    estado.definir("hair_color", (cabelo, String::new()));
+    crate::jogo::objetos::soltar_handle(&mut dono);
     let condicoes = ATRIBUTOS_DE_SUFIXO
         .iter()
         .map(|(a, _)| *a)
@@ -6836,6 +7406,39 @@ pub(crate) unsafe fn estado_dinamico_do_player(reg: &crate::rtti::Registry, play
         .collect();
     estado.condicoes = condicoes;
     Some(estado)
+}
+
+#[test]
+fn sufixos_dinamicos_exigem_gameobject_e_aceitam_subclasse() {
+    use crate::cname::cname;
+
+    let entidade = [0u64, 0, 0, cname("entEntity")];
+    let game_object = [0u64, 0, entidade.as_ptr() as u64, cname("gameObject")];
+    let player = [0u64, 0, game_object.as_ptr() as u64, cname("PlayerPuppet")];
+    let mut estado = EstadoDinamico::default();
+    assert!(!unsafe {
+        estado.coletar_sufixos(entidade.as_ptr().cast_mut().cast(), |_| {
+            panic!("entEntity não pode ser passado a um getter de GameObject")
+        })
+    });
+    assert_eq!(estado.valores.len(), ATRIBUTOS_DE_SUFIXO.len());
+    assert!(estado.valores.values().all(|(valor, cru)| valor.is_empty() && cru.is_empty()));
+    estado.definir("skin_color", ("exemplo".into(), String::new()));
+
+    let mut pedidos = Vec::new();
+    assert!(unsafe {
+        estado.coletar_sufixos(player.as_ptr().cast_mut().cast(), |registro| {
+            pedidos.push(registro.to_owned());
+            if registro == "itemsFactoryAppearanceSuffix.Gender" {
+                ("m".into(), "Male".into())
+            } else {
+                (String::new(), String::new())
+            }
+        })
+    });
+    assert_eq!(pedidos, ATRIBUTOS_DE_SUFIXO.map(|(_, registro)| registro));
+    assert_eq!(estado.valor("gender"), "m");
+    assert_eq!(estado.valor("skin_color"), "exemplo");
 }
 
 // `{nails_color}` no estado dinâmico NATIVO da 2.5: o `CollectStateData` do motor (`0x101cc3660`, x0 mapa de estados por entidade, x1
@@ -7196,14 +7799,22 @@ mod testes_do_material_composto {
     }
 }
 
-/// `ResolveName`/`ResolvePath` de produção (`BwmsAparencia.ResolveName`/`ResolvePath` e o `ApplyAppearanceOverride` do `#22`): nome sem `*` volta igual sem
-/// calcular estado; com `*`, o estado da entidade na hora, sem item equipado: a native não sabe qual item está sendo montado.
+/// O nome simples usa os atributos da entidade. Um override também passa os atributos da parte ativa.
 pub(crate) unsafe fn resolver_nome_da_entidade(reg: &crate::rtti::Registry, entidade: *mut c_void, nome: &str) -> String {
+    resolver_nome_da_entidade_com_partes(reg, entidade, nome, &std::collections::HashMap::new())
+}
+
+unsafe fn resolver_nome_da_entidade_com_partes(
+    reg: &crate::rtti::Registry,
+    entidade: *mut c_void,
+    nome: &str,
+    partes: &std::collections::HashMap<u64, String>,
+) -> String {
     if !nome.starts_with('*') {
         return nome.to_string();
     }
     match estado_dinamico_do_player(reg, entidade, 0) {
-        Some(estado) => resolver_nome_dinamico(&estado.globais(), &std::collections::HashMap::new(), nome),
+        Some(estado) => resolver_nome_dinamico(&estado.globais(), partes, nome),
         None => nome.to_string(),
     }
 }
@@ -7316,9 +7927,15 @@ pub(crate) fn params_do_extrator(cabecalho: &[u8; 0x70], loader: u64, flags: [u8
     p
 }
 
+const ROTINAS_DO_EXTRATOR: [u64; 7] = [
+    EXTRATOR_CRIAR_VM, EXTRATOR_EXTRAIR_VM, EXTRATOR_TOMAR_RESULTADOS_VM,
+    EXTRATOR_DESTRUIR_VM, crate::jogo::objetos::POOL_LIBERAR_VM,
+    crate::jogo::objetos::CONTAGEM_ALOCAR_VM, crate::jogo::objetos::FRACO_SOLTAR_BLOCO_VM,
+];
+
 /// Extrai o pacote a partir do cabeçalho de 0x70 B (o `+0x1d8` do template ou o `+0x148` da definição de aparência), com o mesmo contrato do `extrair_pacote_do_template`.
 pub(crate) unsafe fn extrair_pacote_do_cabecalho(cabecalho: u64, flags: [u8; 5], bitset: Option<Vec<u32>>, saida: *mut [u64; 2]) -> Option<usize> {
-    if cabecalho == 0 || !crate::memoria::is_readable(cabecalho as *const c_void, 0x70) {
+    if saida.is_null() || cabecalho == 0 || !crate::memoria::is_readable(cabecalho as *const c_void, 0x70) {
         return None;
     }
     let mut cab = [0u8; 0x70];
@@ -7333,12 +7950,17 @@ pub(crate) unsafe fn extrair_pacote_do_cabecalho(cabecalho: u64, flags: [u8; 5],
     if bits.len() != n.div_ceil(32) {
         return None;
     }
-    let loader = (crate::rebase(crate::jogo::recursos::CARREGADOR_VM) as *const u64).read_unaligned();
+    let [criar, extrair, tomar_resultados, destruir, liberar, alocar, soltar] =
+        rotinas_da_mescla(ROTINAS_DO_EXTRATOR, crate::rebase)?;
+    let loader = crate::jogo::recursos::resloader_this();
+    if loader == 0 {
+        return None;
+    }
     let params = params_do_extrator(&cab, loader, flags, bits.as_ptr() as u64, bits.len() as u32, n as u32);
     let mut ext: u64 = 0;
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(EXTRATOR_CRIAR_VM) as u64,
+        f = in(reg) criar as u64,
         in("x0") params.as_ptr() as u64,
         in("x8") &mut ext as *mut u64 as u64,
         clobber_abi("C"),
@@ -7347,9 +7969,9 @@ pub(crate) unsafe fn extrair_pacote_do_cabecalho(cabecalho: u64, flags: [u8; 5],
     if ext == 0 {
         return None;
     }
-    let destruir: unsafe extern "C" fn(u64) = std::mem::transmute(crate::rebase(EXTRATOR_DESTRUIR_VM));
-    let liberar: unsafe extern "C" fn(u64, u32) = std::mem::transmute(crate::rebase(crate::jogo::objetos::POOL_LIBERAR_VM));
-    let alocar: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(crate::rebase(crate::jogo::objetos::CONTAGEM_ALOCAR_VM));
+    let destruir: unsafe extern "C" fn(u64) = std::mem::transmute(destruir);
+    let liberar: unsafe extern "C" fn(u64, u32) = std::mem::transmute(liberar);
+    let alocar: unsafe extern "C" fn(u64) -> *mut u8 = std::mem::transmute(alocar);
     let rc = alocar(8);
     if rc.is_null() {
         destruir(ext);
@@ -7362,11 +7984,11 @@ pub(crate) unsafe fn extrair_pacote_do_cabecalho(cabecalho: u64, flags: [u8; 5],
     (*(rc.add(4) as *const std::sync::atomic::AtomicU32)).fetch_add(1, Ordering::SeqCst);
     (ext as *mut u64).write_unaligned(ext);
     ((ext + 8) as *mut u64).write_unaligned(rc as u64);
-    let extrair: unsafe extern "C" fn(u64) = std::mem::transmute(crate::rebase(EXTRATOR_EXTRAIR_VM));
+    let extrair: unsafe extern "C" fn(u64) = std::mem::transmute(extrair);
     extrair(ext);
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(EXTRATOR_TOMAR_RESULTADOS_VM) as u64,
+        f = in(reg) tomar_resultados as u64,
         in("x0") ext,
         in("x8") saida as u64,
         clobber_abi("C"),
@@ -7374,7 +7996,7 @@ pub(crate) unsafe fn extrair_pacote_do_cabecalho(cabecalho: u64, flags: [u8; 5],
     // Soltura do `SharedPtr` como a do motor: strong 1 → 0, weak do ponteiro, destrutor (solta o weak próprio e o bloco) e a memória do extrator.
     if (*(rc as *const std::sync::atomic::AtomicU32)).fetch_sub(1, Ordering::SeqCst) == 1 {
         let mut sp = [ext, rc as u64];
-        let soltar: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(crate::rebase(crate::jogo::objetos::FRACO_SOLTAR_BLOCO_VM));
+        let soltar: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(soltar);
         soltar(&mut sp);
         destruir(ext);
         liberar(ext, 1);
@@ -7456,70 +8078,173 @@ pub(crate) fn registros_de_sufixo_tick() {
     }
 }
 
-// ===== 51f-2: carga do `compiledData` das definições dos `.app` de patch (pedida no tick, retida pelo handle). =====
-const PEDIR_CARGA_DO_BUFFER_VM: u64 = 0x1_0121_5524;
+// ===== 51f-2: carga do `compiledData` das definições dos `.app` de patch. =====
+pub(crate) const PEDIR_CARGA_DO_BUFFER_VM: u64 = 0x1_0121_5524;
+pub(crate) static CARGAS_DE_DEFINICAO_PENDENTES: AtomicBool = AtomicBool::new(false);
 
-/// Recursos de patch com a carga já pedida e os handles das cargas (retidos: a contagem de carga do buffer segura os dados).
-static CARGAS_DE_DEFINICAO_PEDIDAS: std::sync::Mutex<(Vec<u64>, Vec<Box<[u8; 0x40]>>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+/// Os tokens do resource.patch mantêm cada instância viva entre o PostLoad e o tick.
+static CARGAS_DE_DEFINICAO_PEDIDAS: Mutex<std::collections::BTreeSet<u64>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// A contagem de carga mantida pelos handles segura os dados dos buffers.
+static HANDLES_DE_CARGA_DA_DEFINICAO: Mutex<Vec<Box<[u8; 0x40]>>> = Mutex::new(Vec::new());
 
 /// Pede a carga do `compiledData` da definição (`DeferredDataBuffer/CreateLoadingJobs`) e retém o handle.
-pub(crate) unsafe fn pedir_carga_da_definicao(def: u64) {
+pub(crate) unsafe fn pedir_carga_da_definicao(def: u64, pedir: *mut c_void) {
     let mut saida = Box::new([0u8; 0x40]);
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(PEDIR_CARGA_DO_BUFFER_VM) as u64,
+        f = in(reg) pedir,
         in("x0") def + APPDEF_COMPILEDDATA_OFF,
         in("x1") 0u64,
         in("x8") saida.as_mut_ptr() as u64,
         clobber_abi("C"),
     );
-    if let Ok(mut g) = CARGAS_DE_DEFINICAO_PEDIDAS.lock() {
-        g.1.push(saida);
+    if let Ok(mut g) = HANDLES_DE_CARGA_DA_DEFINICAO.lock() {
+        g.push(saida);
     }
 }
 
-/// Carga pedida nas definições de um `.app` de patch que ainda não têm cabeçalho nem dados. Devolve quantas.
-unsafe fn pedir_cargas_do_app(recurso: u64) -> usize {
-    let Some(defs) = definicoes_do_app(recurso as *const u8) else { return 0 };
-    let fechadas: Vec<u64> = defs.iter().map(|h| h[0]).filter(|d| objetos_do_cabecalho(&cabecalho_da_definicao(*d)) == 0 && compileddata_da_definicao(*d).is_none()).collect();
+/// Pede carga das definições sem cabeçalho nem dados. None preserva a tentativa seguinte se
+/// a lista de definições ainda não pôde ser lida.
+unsafe fn pedir_cargas_do_app(recurso: u64, pedir: *mut c_void) -> Option<usize> {
+    let defs = definicoes_do_app(recurso as *const u8)?;
+    let fechadas: Vec<u64> = defs.iter().map(|h| h[0]).filter(|d|
+        definicao_tem_fonte_de_pacote(*d) && objetos_do_cabecalho(&cabecalho_da_definicao(*d)) == 0 && compileddata_da_definicao(*d).is_none(),
+    ).collect();
     for d in &fechadas {
-        pedir_carga_da_definicao(*d);
+        pedir_carga_da_definicao(*d, pedir);
     }
-    fechadas.len()
+    Some(fechadas.len())
 }
 
-/// 51f-2 no tick (thread do jogo): pede a carga do `compiledData` das definições de cada `.app` de patch assim que o token fica pronto.
+fn pedir_cargas_uma_vez(
+    pedidos: &Mutex<std::collections::BTreeSet<u64>>,
+    recurso: u64,
+    pedir: impl FnOnce() -> Option<usize>,
+) -> Option<usize> {
+    if !pedidos.lock().ok()?.insert(recurso) {
+        return None;
+    }
+    // O loader pode reentrar no gancho. Reserve a instância antes da chamada
+    // e libere a reserva se a lista de definições ainda não puder ser lida.
+    let resultado = pedir();
+    if resultado.is_none() {
+        pedidos.lock().ok()?.remove(&recurso);
+    }
+    resultado
+}
+
+/// Antecipa o pedido no PostLoad do alvo. O tick usa a mesma fila para alvos já carregados.
+pub(crate) unsafe fn preparar_pacotes_do_patch_app(patch: u64, recurso: u64) {
+    let pedir = crate::rebase(PEDIR_CARGA_DO_BUFFER_VM);
+    if pedir.is_null() {
+        return;
+    }
+    if let Some(n) = pedir_cargas_uma_vez(&CARGAS_DE_DEFINICAO_PEDIDAS, recurso, || pedir_cargas_do_app(recurso, pedir)) {
+        crate::veredito_dev!("[a51f2] carga do compiledData pedida em {n} definição(ões) do .app de patch {patch:#018x} ({recurso:#x})");
+    }
+}
+
+/// Pede as cargas que o PostLoad ainda não iniciou.
 pub(crate) fn cargas_de_definicao_tick() {
-    static VOLTAS: AtomicU64 = AtomicU64::new(0);
-    if !MESCLA_DE_APARENCIA_ATIVA.load(Ordering::Relaxed) || !crate::tempo::a_cada(VOLTAS.fetch_add(1, Ordering::Relaxed), 60) {
+    if !CARGAS_DE_DEFINICAO_PENDENTES.swap(false, Ordering::AcqRel) {
         return;
     }
     unsafe {
-        let recursos: Vec<(u64, u64)> = match PATCHES_DE_RECURSO.try_read() {
-            Ok(g) => g
-                .apps()
-                .filter(|p| p.token[0] != 0 && crate::register::status_do_token(p.token[0]) == 1 && crate::memoria::is_readable((p.token[0] + 0x28) as *const c_void, 8))
-                .map(|p| (p.patch, ((p.token[0] + 0x28) as *const u64).read_unaligned()))
-                .filter(|(_, r)| *r != 0)
-                .collect(),
-            Err(_) => return,
-        };
-        let pedidos = CARGAS_DE_DEFINICAO_PEDIDAS.lock().map(|g| g.0.clone()).unwrap_or_default();
-        for (patch, r) in recursos.into_iter().filter(|(_, r)| !pedidos.contains(r)) {
-            let n = pedir_cargas_do_app(r);
-            if let Ok(mut g) = CARGAS_DE_DEFINICAO_PEDIDAS.lock() {
-                g.0.push(r);
+        let mut recursos = Vec::new();
+        {
+            let Ok(tabela) = PATCHES_DE_RECURSO.try_read() else {
+                CARGAS_DE_DEFINICAO_PENDENTES.store(true, Ordering::Release);
+                return;
+            };
+            if !tabela.mescla_de_aparencia {
+                return;
             }
-            crate::veredito_dev!("[a51f2] carga do compiledData pedida em {n} definição(ões) do .app de patch {patch:#018x} ({r:#x})");
+            let mut carregando = false;
+            for patch in tabela.apps() {
+                let token = patch.token[0];
+                if token == 0 || !crate::memoria::is_readable(token as *const c_void, 0x60) {
+                    continue;
+                }
+                match crate::register::status_do_token(token) {
+                    0 => carregando = true,
+                    1 => {
+                        let recurso = ((token + 0x28) as *const u64).read_unaligned();
+                        if recurso != 0 {
+                            recursos.push((patch.patch, recurso));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if carregando {
+                CARGAS_DE_DEFINICAO_PENDENTES.store(true, Ordering::Release);
+            }
+        }
+        for (patch, r) in recursos {
+            preparar_pacotes_do_patch_app(patch, r);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn postload_e_tick_pedem_os_pacotes_da_mesma_instancia_uma_vez() {
+    let pedidos = Mutex::new(std::collections::BTreeSet::new());
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || {
+        assert!(pedidos.try_lock().unwrap().contains(&100));
+        Some(2)
+    }), Some(2));
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || unreachable!()), None);
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 101, || Some(1)), Some(1));
+}
+
+#[cfg(test)]
+#[test]
+fn carga_de_patch_repete_leitura_incompleta_e_le_zero_como_concluido() {
+    let pedidos = Mutex::new(std::collections::BTreeSet::new());
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || {
+        assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || unreachable!()), None);
+        None
+    }), None);
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || Some(0)), Some(0));
+    assert_eq!(pedir_cargas_uma_vez(&pedidos, 100, || unreachable!()), None);
 }
 
 /// Nome e texto dinâmico de aparência.
 #[cfg(test)]
 mod testes_do_nome_dinamico {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::collections::{BTreeSet, HashMap};
+
+    #[test]
+    fn troca_apenas_o_atributo_exato_e_preserva_contexto_e_utf8() {
+        let app = "óculos!azul+camera_aux=0+camera=fpp+camera=fpp%12+camera=tpp";
+        let novo = ajustar_variante(app, "camera", "tpp");
+        assert_eq!(novo, "óculos!azul+camera_aux=0+camera=tpp+camera=fpp%12+camera=tpp");
+        assert_eq!(ajustar_variante(&novo, "camera", "tpp"), novo);
+        assert_eq!(ajustar_variante(&novo, "camera", "fpp"), app);
+    }
+
+    #[test]
+    fn inclui_condicao_antes_do_contexto_sem_perder_a_variante() {
+        assert_eq!(ajustar_variante("t!a+cor=maçã%123", "sleeves", "part"), "t!a+cor=maçã+sleeves=part%123");
+        assert_eq!(ajustar_variante("t!%123", "camera", "tpp"), "t!camera=tpp%123");
+        assert_eq!(ajustar_variante("t!cor=azul", "cor", "aço"), "t!cor=aço");
+        assert_eq!(ajustar_variante("t!cor=", "cor", "azul"), "t!cor=azul");
+    }
+
+    #[test]
+    fn formato_legado_alterna_camera_e_mangas_sem_introduzir_variante() {
+        let antigo = "casaco&FPP&Full";
+        let camera = ajustar_variante(antigo, "camera", "tpp");
+        assert_eq!(camera, "casaco&TPP&Full");
+        let curto = ajustar_variante(&camera, "sleeves", "part");
+        assert_eq!(curto, "casaco&TPP&Part");
+        assert_eq!(ajustar_variante(&ajustar_variante(&curto, "sleeves", "full"), "camera", "fpp"), antigo);
+        assert_eq!(ajustar_variante(antigo, "fabric", "wool"), antigo);
+    }
 
     fn h(s: &str) -> u64 {
         bwms_primitives::fnv1a64(s.as_bytes())
@@ -7590,8 +8315,8 @@ mod testes_do_nome_dinamico {
         assert!(DynamicAppearanceRef::parse("torso!v1").matches_conditions_with_overrides(&conjunto(&[]), &conjunto(&[])));
     }
 
-    fn partes(pares: &[(&str, &str)]) -> BTreeMap<u64, u64> {
-        pares.iter().map(|(k, v)| (h(k), if v.is_empty() { 0 } else { h(v) })).collect()
+    fn partes(pares: &[(&str, &str)]) -> HashMap<u64, String> {
+        pares.iter().map(|(k, v)| (h(k), (*v).to_owned())).collect()
     }
 
     #[test]
@@ -7608,12 +8333,12 @@ mod testes_do_nome_dinamico {
         assert_eq!(n.parts, partes(&[("variant", "azul++x="), ("variant.1", "azul"), ("x", "")]));
         assert_eq!(n.overrides, conjunto(&["x"]));
         let n = DynamicAppearanceName::parse("a!=v");
-        assert_eq!((n.parts.get(&0).copied(), n.overrides.clone()), (Some(h("v")), conjunto(&["=v"])));
+        assert_eq!((n.parts.get(&0).map(String::as_str), n.overrides.clone()), (Some("v"), conjunto(&["=v"])));
         assert_eq!(DynamicAppearanceName::parse("a!k=v=w").overrides, conjunto(&["k=v="]));
         assert_eq!(DynamicAppearanceName::parse("a!+k=v").overrides, conjunto(&["k="]));
         assert_eq!(DynamicAppearanceName::parse("ç!ã+é=ü").overrides, conjunto(&["é="]));
         let doze = DynamicAppearanceName::parse("a!p0+p1+p2+p3+p4+p5+p6+p7+p8+p9+p10+p11");
-        assert_eq!((doze.parts.get(&h("variant.:")).copied(), doze.parts.get(&h("variant.<")).copied()), (Some(h("p9")), Some(h("p11"))));
+        assert_eq!((doze.parts.get(&h("variant.:")).map(String::as_str), doze.parts.get(&h("variant.<")).map(String::as_str)), (Some("p9"), Some("p11")));
     }
 
     #[test]
@@ -7808,6 +8533,39 @@ mod testes_da_loja_de_override {
             }
             None => false,
         }
+    }
+
+    #[test]
+    fn regras_de_roupa_usam_so_tags_e_componentes_validos() {
+        use bwms_primitives::instalacao::xl::{ChunkMask, GarmentOverrideTag};
+        let oculto = ChunkMask { mask: !(1u64 << 5), show: false };
+        let visivel = ChunkMask { mask: 1u64 << 63, show: true };
+        let regra = |tag: &str| GarmentOverrideTag {
+            tag: tag.into(),
+            components: vec![(TORSO_PMA.into(), oculto), ("t0_".into(), visivel), ("None".into(), oculto)],
+        };
+        let vazia = GarmentOverrideTag { tag: "vazia".into(), components: vec![("".into(), oculto)] };
+        let regras = regras_de_roupa(&[regra("Coat"), regra("None"), regra(""), regra("a\0b"), vazia]);
+        assert_eq!(regras.len(), 1);
+        let h = crate::cname::cname;
+        assert_eq!(regras[&h("Coat")], [(CName::cname(TORSO_PMA), false, !(1u64 << 5)), (CName::cname("t0_"), true, 1u64 << 63)]);
+        assert!(!regras.contains_key(&h("coat")));
+        assert!(!regras.contains_key(&h("hide_Calves")));
+    }
+
+    #[test]
+    fn refresh_exige_par_da_mesma_classe_com_os_dois_enderecos_traduzidos() {
+        let mudar = |vm| vm + 0x1234;
+        for (vtable, alvo) in ES20_REFRESH_MEDIDOS {
+            assert!(es20_par_de_refresh(mudar(vtable), mudar(alvo), mudar));
+            assert!(es20_par_de_refresh(vtable, alvo, |v| v));
+            assert!(!es20_par_de_refresh(mudar(vtable), alvo, mudar));
+            assert!(!es20_par_de_refresh(vtable, mudar(alvo), mudar));
+            assert!(!es20_par_de_refresh(0, 0, |_| 0));
+        }
+        let (v, _) = ES20_REFRESH_MEDIDOS[0];
+        let (_, outro) = ES20_REFRESH_MEDIDOS[3];
+        assert!(!es20_par_de_refresh(mudar(v), mudar(outro), mudar));
     }
 
     #[test]
@@ -8031,6 +8789,24 @@ mod testes_da_loja_de_override {
     }
 
     #[test]
+    fn aparencia_da_parte_resolve_variante_do_owner_com_prioridade_local() {
+        const V: u64 = 0xB4A2_1131;
+        const PREVIA: u64 = 0xB4A2_1132;
+        const PARTE: u64 = 0xB4A2_1133;
+        let globais = std::collections::HashMap::from([(h("gender"), "w".to_owned()), (h("variant.1"), "silver".to_owned())]);
+        es22_ligar_parte(V, PARTE, "yv_chainlink_necklace_01_!black");
+        es22_ligar_parte(PREVIA, PARTE, "yv_chainlink_necklace_01_!gold+accent=");
+        let nome = "*chainlink_{gender}_{variant.1}";
+        let do_v = es22_aparencia_da_parte(V, PARTE).expect("parte do V");
+        let da_previa = es22_aparencia_da_parte(PREVIA, PARTE).expect("parte da prévia");
+        assert_eq!(resolver_nome_dinamico(&globais, &do_v.parts, nome), "chainlink_w_black");
+        assert_eq!(resolver_nome_dinamico(&globais, &da_previa.parts, nome), "chainlink_w_gold");
+        assert_eq!(resolver_nome_dinamico(&globais, &da_previa.parts, "*chainlink_{variant.1}_{accent}?"), "chainlink_gold_");
+        assert!(es22_aparencia_da_parte(PREVIA, PARTE + 1).is_none());
+        ES22_RESOURCE_STATE.lock().unwrap().retain(|(chave, _)| chave.0 != V && chave.0 != PREVIA);
+    }
+
+    #[test]
     fn identidade_e_original_do_componente() {
         let c: &'static mut [u64; 32] = Box::leak(Box::new([0u64; 32]));
         (c[0x40 / 8], c[0x48 / 8], c[0x68 / 8]) = (0x1111, 0x2222, 0x3333);
@@ -8074,6 +8850,66 @@ mod testes_da_loja_de_override {
     }
 
     #[test]
+    fn componente_de_outra_entidade_nao_participa_do_desempate() {
+        let local = componente("bwms_dono_cap!azul", 0);
+        let alheio = componente("bwms_dono_cap!azul&male", 0);
+        let sem_dono = componente("bwms_dono_cap!azul&male", 0);
+        let entidade_atual = entidade(&[local, alheio, sem_dono]);
+        let outra = entidade(&[alheio]);
+        let parte = 0xA22;
+        es22_ligar_componente(entidade_atual as u64, h("bwms_dono_cap"), parte);
+        es22_ligar_parte(entidade_atual as u64, parte, "item!azul");
+        let condicoes = std::collections::BTreeSet::from([h("male")]);
+        unsafe {
+            local.add(0x50).cast::<usize>().write_unaligned(entidade_atual as usize);
+            alheio.add(0x50).cast::<usize>().write_unaligned(outra as usize);
+
+            let (_, total) = run_toggle_conditional_components_com(entidade_atual, Some(&condicoes));
+            assert_eq!(
+                [total, local.add(0x8b).read() as i32, alheio.add(0x8b).read() as i32, sem_dono.add(0x8b).read() as i32],
+                [1, 1, 7, 7],
+            );
+        }
+    }
+
+    #[test]
+    fn componentes_homonimos_seguem_a_variante_da_propria_parte() {
+        use std::sync::atomic::AtomicU32;
+
+        let componentes = [
+            componente("bwms_cap_compartilhado!azul", 0),
+            componente("bwms_cap_compartilhado!verde", 0),
+            componente("bwms_cap_compartilhado!azul", 0),
+            componente("bwms_cap_compartilhado!verde", 0),
+        ];
+        let blocos = componentes.map(|_| Box::leak(Box::new([AtomicU32::new(1), AtomicU32::new(1)])));
+        let dono = entidade(&componentes);
+        for (indice, componente) in componentes.into_iter().enumerate() {
+            let parte = if indice < 2 { 0xA33 } else { 0xA34 };
+            unsafe {
+                componente.add(0x50).cast::<usize>().write_unaligned(dono as usize);
+                let handle = [componente as u64, blocos[indice].as_ptr() as u64];
+                assert!(es22_ligar_componente_vivo(dono, handle, parte));
+            }
+        }
+        es22_ligar_parte(dono as u64, 0xA33, "colar!azul");
+        es22_ligar_parte(dono as u64, 0xA34, "pulseira!verde");
+        let ativos = || unsafe {
+            assert_eq!(run_toggle_conditional_components_com(dono, None).1, 4);
+            componentes.map(|componente| componente.add(0x8b).read())
+        };
+        assert_eq!(ativos(), [1, 0, 0, 1]);
+
+        es22_ligar_parte(dono as u64, 0xA34, "pulseira!azul");
+        assert_eq!(ativos(), [1, 0, 1, 0]);
+        let base = h("bwms_cap_compartilhado");
+        let componente = componentes[0] as u64;
+        blocos[0][0].store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(parte_do_componente_vivo(dono as u64, base, componente), None);
+        limpar_estado_da_entidade(dono as u64);
+    }
+
+    #[test]
     fn condicionais_seguem_a_aparencia_da_parte_e_as_condicoes() {
         let nomes = ["cap!azul", "cap!verde", "cap!azul&male", "cap", "luva&male", "semparte!azul"];
         let comps: Vec<*mut u8> = nomes.iter().map(|n| componente(n, 0)).collect();
@@ -8083,12 +8919,14 @@ mod testes_da_loja_de_override {
             es22_ligar_componente(ent, crate::cname::intern(base), 0x500);
         }
         es22_ligar_parte(ent, 0x500, "itemx!azul");
-        let reg = std::mem::MaybeUninit::<crate::rtti::Registry>::uninit();
+        for c in &comps {
+            unsafe { c.add(0x50).cast::<usize>().write_unaligned(e as usize) };
+        }
         let rodar = |condicoes: Option<&std::collections::BTreeSet<u64>>| {
             for c in &comps {
                 unsafe { c.add(0x8b).write(7) };
             }
-            let (_, total) = unsafe { run_toggle_conditional_components_com(&*reg.as_ptr(), e, condicoes) };
+            let (_, total) = unsafe { run_toggle_conditional_components_com(e, condicoes) };
             (total, comps.iter().map(|c| unsafe { c.add(0x8b).read() }).collect::<Vec<_>>())
         };
         let vazio = std::collections::BTreeSet::new();
@@ -8098,8 +8936,8 @@ mod testes_da_loja_de_override {
         assert_eq!(rodar(None), (5, vec![1, 0, 0, 0, 0, 7]));
         es22_ligar_parte(ent, 0x500, "itemx!verde+male");
         assert_eq!(rodar(Some(&vazio)), (5, vec![0, 0, 0, 7, 0, 7]));
-        assert_eq!(unsafe { run_toggle_conditional_components_com(&*reg.as_ptr(), std::ptr::null_mut(), None) }.1, -1);
-        assert_eq!(unsafe { run_toggle_conditional_components_com(&*reg.as_ptr(), entidade(&[]), None) }.1, -1);
+        assert_eq!(unsafe { run_toggle_conditional_components_com(std::ptr::null_mut(), None) }.1, -1);
+        assert_eq!(unsafe { run_toggle_conditional_components_com(entidade(&[]), None) }.1, -1);
     }
 
     #[test]
@@ -8164,7 +9002,7 @@ mod testes_da_loja_de_override {
         assert!(!crate::diagnostico::es20_restaurar_tags(), "sem guarda");
 
         const PARTE: u64 = 0xB4A2_1230;
-        assert!(crate::diagnostico::es22_guardar_estado(E, base, PARTE));
+        assert!(crate::diagnostico::es22_guardar_estado(E, base, [0; 2], PARTE));
         es20_adicionar_aparencia(E, 0x4, CName::lido_do_motor(base), CName::lido_do_motor(0x444));
         es22_ligar_componente(E, base, PARTE);
         es22_ligar_parte(E, PARTE, "bwms_b4a2!teste");
@@ -8173,6 +9011,51 @@ mod testes_da_loja_de_override {
         assert_eq!(es22_parte_do_componente(E, base), None);
         assert!(ES22_RESOURCE_STATE.lock().map(|g| !g.iter().any(|(k, _)| *k == (E, PARTE))).unwrap_or(false));
         let _: Option<ComponentState> = es20_estado(E, base);
+    }
+
+    #[test]
+    fn offset_de_roupa_zero_na_remontagem_preserva_so_o_ajuste_da_mesma_fonte() {
+        let mut s = Es67ResourceOffset::default();
+        s.add_offset_override(1, -7);
+        s.add_offset_override(2, 21);
+        s.add_offset_override(1, 0);
+        assert_eq!(s.get_overridden_offset(), -7);
+        assert!(s.remove_offset_override(1));
+        assert_eq!(s.get_overridden_offset(), 21);
+        s.add_offset_override(1, 0);
+        assert_eq!(s.get_overridden_offset(), 21);
+        assert!(s.remove_offset_override(2));
+        assert_eq!(s.get_overridden_offset(), -7);
+        for valor in 1..8 {
+            s.add_offset_override(1, valor);
+            assert!(s.remove_offset_override(1));
+            assert!(s.overrides.is_empty());
+            assert_eq!(s.retirados.len(), 2);
+            s.add_offset_override(1, 0);
+            assert_eq!(s.get_overridden_offset(), valor);
+        }
+    }
+
+    #[test]
+    fn offset_de_roupa_nao_vaza_entre_recursos_donos_ou_ciclos_da_entidade() {
+        const E: u64 = 0xB4A2_16A1;
+        unsafe {
+            add_offset_override(E, 4, 7, 45);
+            assert_eq!(remove_offset_overrides(E, 4), 1);
+            assert_eq!(get_offset_override(E, 7), 0);
+            add_offset_override(E, 4, 8, 0);
+            add_offset_override(E + 1, 4, 7, 0);
+            add_offset_override(E, 4, 7, 0);
+            assert_eq!(get_offset_override(E, 7), 45);
+            assert_eq!(get_offset_override(E, 8), 0);
+            assert_eq!(get_offset_override(E + 1, 7), 0);
+            assert_eq!(remove_offset_overrides(E, 4), 2);
+            limpar_estado_da_entidade(E);
+            add_offset_override(E, 4, 7, 0);
+            assert_eq!(get_offset_override(E, 7), 0);
+            limpar_estado_da_entidade(E);
+            limpar_estado_da_entidade(E + 1);
+        }
     }
 
     #[test]
@@ -8263,10 +9146,81 @@ mod testes_do_patch_de_recurso {
 
     #[test]
     fn definicao_do_patch_casos_de_borda() {
-        assert_eq!(definicao_do_patch(&[], 7), None);
-        assert_eq!(definicao_do_patch(&[7, 7], 7), Some(0));
-        assert_eq!(definicao_do_patch(&[5, 6], 0), None);
-        assert_eq!(definicao_do_patch(&[0, 0], 0), Some(0));
+        assert_eq!(definicao_do_patch(&[], 7, 0, |_| String::new()), None);
+        assert_eq!(definicao_do_patch(&[(1, 7), (2, 7)], 7, 0, |_| String::new()), Some(1));
+        assert_eq!(definicao_do_patch(&[(1, 5), (2, 6)], 0, 0, |_| String::new()), None);
+        assert_eq!(definicao_do_patch(&[(1, 0), (2, 0)], 0, 0, |_| String::new()), Some(1));
+    }
+
+    #[test]
+    fn definicao_do_patch_prioriza_o_nome_pedido_antes_do_padrao_sem_nome() {
+        use crate::cname::cname;
+
+        let variante = "yv_chainlink_necklace_01_f!black&FPP";
+        let com_contexto = "yv_chainlink_necklace_01_f!black&FPP%123";
+        let definicoes = [(1, 0), (2, cname(variante))];
+        let ler = |hash| [variante, com_contexto]
+            .into_iter()
+            .find(|nome| cname(nome) == hash)
+            .unwrap_or("")
+            .into();
+
+        assert_eq!(definicao_do_patch(&definicoes, cname(variante), 0, ler), Some(2));
+        assert_eq!(definicao_do_patch(&definicoes, cname(com_contexto), 0, ler), Some(2));
+        assert_eq!(definicao_do_patch(&definicoes, cname("outra_variante"), 0, ler), Some(1));
+        assert_eq!(definicao_do_patch(&definicoes, cname(variante), 2, ler), None);
+        assert_eq!(definicao_do_patch(&[(2, cname(variante)), (1, 0)], cname(variante), 2, ler), Some(1));
+    }
+
+    #[test]
+    fn definicao_do_patch_casa_perspectiva_e_genero_do_pedido() {
+        let base = "traje_f";
+        let fpp = "traje_f!black&camera=fpp&gender=w";
+        let tpp = "traje_f!black&camera=tpp&gender=w";
+        let outro_corpo = "traje_f!black&camera=fpp&gender=m";
+        let pedido = "traje_f!black&FPP&Female%123";
+        let nomes = [base, fpp, tpp, outro_corpo, pedido];
+        let ler = |hash| nomes.into_iter().find(|nome| crate::cname::cname(nome) == hash).unwrap_or("").into();
+        let definicoes = [(1, base), (2, fpp), (3, tpp), (4, outro_corpo)].map(|(id, nome)| (id, crate::cname::cname(nome)));
+        assert_eq!(definicao_do_patch(&definicoes, crate::cname::cname(pedido), 0, ler), Some(2));
+    }
+
+    #[test]
+    fn condicoes_explicitas_preservam_ausentes_e_conflitantes() {
+        use crate::cname::cname;
+        assert_eq!(condicoes_explicitas_do_pedido("traje!black").len(), 0);
+        assert_eq!(
+            condicoes_explicitas_do_pedido("traje!black&camera=tpp&gender=m&body=base_body"),
+            ["camera=tpp", "TPP", "gender=m", "Male", "body=base_body"].map(cname).into(),
+        );
+        assert_eq!(
+            condicoes_explicitas_do_pedido("traje!black&FPP&camera=tpp"),
+            ["FPP", "camera=tpp"].map(cname).into(),
+        );
+    }
+
+    #[test]
+    fn caminhos_dinamicos_tentam_os_recursos_existentes_sem_trocar_escolhas_explicitas() {
+        use crate::cname::cname;
+        let valores = [("feet", "high_heels"), ("body", "novo_corpo")].map(|(k, v)| (cname(k), v.to_string())).into();
+        let mut locais = std::collections::HashMap::new();
+        let caminho = "*mod/peca_{body}_{feet}.mesh";
+        let pedido = "mod/peca_novo_corpo_high_heels.mesh";
+        let pe_base = "mod/peca_novo_corpo_flat.mesh";
+        let corpo_base = "mod/peca_base_body_high_heels.mesh";
+        let ambos = "mod/peca_base_body_flat.mesh";
+        let mut consultados = Vec::new();
+        let escolhido = resolver_caminho_dinamico(&valores, &locais, caminho, |c| {
+            consultados.push(c.to_owned());
+            Some(c == ambos)
+        });
+        assert_eq!(escolhido, ambos);
+        assert_eq!(consultados, [pedido, pe_base, corpo_base, ambos]);
+        assert_eq!(resolver_caminho_dinamico(&valores, &locais, caminho, |c| Some(c == pe_base || c == corpo_base)), pe_base);
+        assert_eq!(resolver_caminho_dinamico(&valores, &locais, caminho, |_| None), pedido);
+        assert_eq!(resolver_caminho_dinamico(&valores, &locais, "*mod/{inexistente}.mesh?", |_| panic!("caminho opcional ausente")), "");
+        locais.insert(cname("body"), "novo_corpo".into());
+        assert_eq!(resolver_caminho_dinamico(&valores, &locais, caminho, |c| Some(c == ambos)), pedido);
     }
 
     #[test]
@@ -8312,7 +9266,24 @@ mod testes_do_patch_de_recurso {
         assert_eq!(tag_appearance_parts(), 0xff98_df43_873a_42b3);
         assert_eq!(tag_resource_patch(), 0xad1f_0871_ff62_0e19);
         assert_eq!(instancias_anexadas(&[PassoDaMescla::Anexa, PassoDaMescla::Anexa], &[[10, 1]]), vec![10]);
-        assert!(definicao_inclui_partes(3, &[tag_appearance_parts()], true, tag_appearance_parts()));
-        assert!(!definicao_inclui_partes(1, &[18417716157256188596], false, tag_appearance_parts()));
+    }
+
+    #[test]
+    fn appearance_parts_vem_tambem_das_tags_herdadas() {
+        let tag = tag_appearance_parts();
+        let tags = [tag];
+        let mut definicao = [0u8; APPDEF_INHERITED_VISUALTAGS_OFF + 0x10];
+        let arr = &mut definicao[APPDEF_INHERITED_VISUALTAGS_OFF..];
+        arr[..8].copy_from_slice(&(tags.as_ptr() as u64).to_le_bytes());
+        arr[8..12].copy_from_slice(&1u32.to_le_bytes());
+        arr[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let sem_rtti = unsafe { definicao_tem_tag(definicao.as_ptr(), tag, false) };
+        let com_rtti = unsafe { definicao_tem_tag(definicao.as_ptr(), tag, true) };
+        assert!(!sem_rtti);
+        assert!(com_rtti);
+        assert!(!unsafe { definicao_tem_tag(definicao.as_ptr(), tag ^ 1, true) });
+        let cabecalho = definicao[APPDEF_INHERITED_VISUALTAGS_OFF..].to_vec();
+        definicao[APPDEF_VISUALTAGS_OFF..APPDEF_INHERITED_VISUALTAGS_OFF].copy_from_slice(&cabecalho);
+        assert!(unsafe { definicao_tem_tag(definicao.as_ptr(), tag, false) });
     }
 }

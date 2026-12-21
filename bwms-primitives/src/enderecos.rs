@@ -152,22 +152,37 @@ fn nome16(b: &[u8], o: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(16)]).into_owned())
 }
 
-/// A fatia arm64 de um binário universal (ou o próprio binário, se já for um Mach-O de 64 bits).
+/// A fatia arm64 de um binário universal ou Mach-O simples.
 pub fn fatia_arm64(b: &[u8]) -> Option<&[u8]> {
-    match u32::from_be_bytes(b.get(0..4)?.try_into().ok()?) {
-        0xCAFE_BABE => {
+    fatia_para_cpu(b, 0x0100_000C)
+}
+
+pub(crate) fn fatia_para_cpu(b: &[u8], arquitetura: u32) -> Option<&[u8]> {
+    let magic = u32::from_be_bytes(b.get(0..4)?.try_into().ok()?);
+    let fatia = match magic {
+        0xCAFE_BABE | 0xCAFE_BABF => {
+            let registro = if magic == 0xCAFE_BABE { 20 } else { 32 };
             let n = u32::from_be_bytes(b.get(4..8)?.try_into().ok()?) as usize;
-            (0..n).find_map(|i| {
-                let a = 8 + i * 20;
-                let cpu = u32::from_be_bytes(b.get(a..a + 4)?.try_into().ok()?);
-                let ini = u32::from_be_bytes(b.get(a + 8..a + 12)?.try_into().ok()?) as usize;
-                let tam = u32::from_be_bytes(b.get(a + 12..a + 16)?.try_into().ok()?) as usize;
-                (cpu == 0x0100_000C).then(|| b.get(ini..ini + tam)).flatten()
-            })
+            let tabela = b.get(8..8usize.checked_add(n.checked_mul(registro)?)?)?;
+            tabela.chunks_exact(registro).find_map(|entrada| {
+                let cpu = u32::from_be_bytes(entrada[..4].try_into().ok()?);
+                if cpu != arquitetura {
+                    return None;
+                }
+                let (ini, tam) = if registro == 20 {
+                    (u32::from_be_bytes(entrada[8..12].try_into().ok()?) as usize,
+                     u32::from_be_bytes(entrada[12..16].try_into().ok()?) as usize)
+                } else {
+                    (usize::try_from(u64::from_be_bytes(entrada[8..16].try_into().ok()?)).ok()?,
+                     usize::try_from(u64::from_be_bytes(entrada[16..24].try_into().ok()?)).ok()?)
+                };
+                b.get(ini..ini.checked_add(tam)?)
+            })?
         }
-        _ if u32le(b, 0)? == MH_MAGIC_64 => Some(b),
-        _ => None,
-    }
+        _ => b,
+    };
+    (fatia.len() >= crate::macho::TAMANHO_DO_CABECALHO
+        && u32le(fatia, 0)? == MH_MAGIC_64 && u32le(fatia, 4)? == arquitetura).then_some(fatia)
 }
 
 /// As seções de um Mach-O de 64 bits (cabeçalho e comandos de carga; serve pro arquivo e pra imagem na memória).
@@ -787,6 +802,36 @@ pub fn cfg_ativo(predicado: &str, features: &[&str]) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fatia_arm64_recusa_tabela_truncada() {
+        let mut universal = vec![0; 60];
+        universal[..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        universal[4..8].copy_from_slice(&1u32.to_be_bytes());
+        universal[8..12].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+        universal[16..20].copy_from_slice(&28u32.to_be_bytes());
+        universal[20..24].copy_from_slice(&32u32.to_be_bytes());
+        universal[28..32].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        universal[32..36].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        assert_eq!(fatia_arm64(&universal), Some(&universal[28..]));
+        universal[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(fatia_arm64(&universal).is_none());
+    }
+
+    #[test]
+    fn fatia_arm64_aceita_offsets_de_64_bits() {
+        let mut universal = vec![0; 72];
+        universal[..4].copy_from_slice(&0xCAFE_BABFu32.to_be_bytes());
+        universal[4..8].copy_from_slice(&1u32.to_be_bytes());
+        universal[8..12].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+        universal[16..24].copy_from_slice(&40u64.to_be_bytes());
+        universal[24..32].copy_from_slice(&32u64.to_be_bytes());
+        universal[40..44].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+        universal[44..48].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        assert_eq!(fatia_arm64(&universal), Some(&universal[40..]));
+        universal[16..24].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(fatia_arm64(&universal).is_none());
+    }
 
     #[test]
     fn mascara_tira_o_que_depende_do_layout() {

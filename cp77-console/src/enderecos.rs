@@ -1,30 +1,27 @@
-//! Os endereços do jogo em qualquer build (sobreviver a patch do jogo). Os endereços do código são do Steam 2.5.0; a
-//! tabela `dados/enderecos-steam-2.5.0*.bin` (gerada pelo example `gerar_enderecos` do bwms-primitives a partir do binário Steam e dos endereços citados no fonte)
-//! guarda, pra cada um, o símbolo ou a assinatura das instruções em volta. Num build que não é o Steam (o GOG, ou um patch), o `rebase`
-//! traduz pelo resultado de uma passada no `__text` da própria imagem na memória: símbolo pelo `LC_SYMTAB`, código pela assinatura, dado
-//! por um lugar do código que o referencia. Endereço sem tradução volta `None` e quem pediu não instala (nunca o endereço Steam cru).
-//! O gate do `on_load` (`build_supported`) só liga ganchos no Steam 2.5.0: a tradução é exercida pelo teste `enderecos-teste` do dev.
+//! Mapas de endereços por build do jogo. O código usa a Steam 2.5.0 como
+//! referência. A Steam 2.51 e o GOG 2.5.0 usam os mapas verificados offline.
+//! O DEV também exercita a busca por símbolos e assinaturas da Steam 2.5.0
+//! na imagem em memória quando o marcador `enderecos-teste` está ativo.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-// O dev embute a tabela de todo o `src/`; o público, a dos arquivos que o build sem feature compila (o gerador segue o `#[cfg]` de cada
-// `mod`). Endereço que só código de dev cita não vai ao dylib do usuário.
 #[cfg(feature = "devtools")]
 static TABELA: &[u8] = include_bytes!("../dados/enderecos-steam-2.5.0.bin");
-#[cfg(not(feature = "devtools"))]
-static TABELA: &[u8] = include_bytes!("../dados/enderecos-steam-2.5.0-publico.bin");
 /// O mapa resolvido. **Não é `OnceLock`**: a primeira leitura pode pegar a imagem do jogo ainda
 /// incompleta. Medido em 2026-09-20, no mesmo binário e na mesma sessão: cedo no boot a passada dá
 /// `1 de 806 (1 símbolo, 208 stubs)`; mais tarde dá `806 de 806 (67928 símbolos, 1826 stubs)`. Com
 /// um `OnceLock` o primeiro resultado congelava e o mod ficava com UM endereço traduzido pelo resto
 /// da sessão — e num build que não é o de origem isso é a diferença entre funcionar e não instalar
 /// gancho nenhum. Agora uma passada ruim não é guardada: tenta de novo na próxima chamada.
+#[cfg(feature = "devtools")]
 static MAPA: std::sync::Mutex<Option<HashMap<u64, u64>>> = std::sync::Mutex::new(None);
 /// Abaixo disto a passada é considerada incompleta (imagem ainda não mapeada), e não vira cache.
+#[cfg(feature = "devtools")]
 const MINIMO_ACEITAVEL: usize = 90;
 
 /// A imagem do jogo na memória no formato do `bwms_primitives::enderecos`: cabeçalho, `__text` e símbolos lidos de onde o dyld os pôs.
+#[cfg(feature = "devtools")]
 unsafe fn imagem_na_memoria() -> Option<bwms_primitives::enderecos::Imagem<'static>> {
     let base = crate::game_base() as *const u8;
     if base.is_null() || !crate::memoria::is_readable(base as *const core::ffi::c_void, 0x20) {
@@ -60,6 +57,7 @@ unsafe fn imagem_na_memoria() -> Option<bwms_primitives::enderecos::Imagem<'stat
 }
 
 /// Resolve a tabela inteira contra a imagem na memória (uma vez).
+#[cfg(feature = "devtools")]
 fn mapa() -> HashMap<u64, u64> {
     let mut guarda = match MAPA.lock() {
         Ok(g) => g,
@@ -185,7 +183,23 @@ pub(crate) fn traduzir_gog_25(vm: u64) -> Option<u64> {
     tabela_gog_25().get(&vm).copied()
 }
 
-/// O endereço Steam `vm` neste build, pela tabela. A base da imagem (o cabeçalho Mach-O) é a base em qualquer build.
+#[cfg(feature = "devtools")]
+static STEAM_251: &str = include_str!("../dados/enderecos-steam-2.5.1.txt");
+#[cfg(not(feature = "devtools"))]
+static STEAM_251: &str = include_str!("../dados/enderecos-steam-2.5.1-publico.txt");
+
+pub(crate) const IMPRESSAO_STEAM_251: &str = include_str!("../dados/bwms-build-conhecida-steam251.txt");
+
+pub(crate) fn traduzir_steam_251(vm: u64) -> Option<u64> {
+    if vm == bwms_primitives::enderecos::LINK_BASE {
+        return Some(vm);
+    }
+    static MAPA: OnceLock<HashMap<u64, u64>> = OnceLock::new();
+    MAPA.get_or_init(|| pares_de_texto(STEAM_251)).get(&vm).copied()
+}
+
+/// O endereço Steam vm neste build, pela tabela. A base da imagem (o cabeçalho Mach-O) é a base em qualquer build.
+#[cfg(feature = "devtools")]
 pub(crate) fn traduzir(vm: u64) -> Option<u64> {
     if vm == bwms_primitives::enderecos::LINK_BASE {
         return Some(vm);
@@ -247,6 +261,7 @@ mod tests {
             assert!(m.contains_key(&crate::jogo::scripts::EXECUTOR_VM));
             assert_eq!(m.get(&0x1_0156_e184), Some(&0x1_016d_67f4));
             assert_eq!(m.get(&0x1_01c6_e2e4), Some(&0x1_016c_9df0));
+            assert_eq!(m.get(&0x1_07c5_f588), Some(&0x1_07bb_9c80));
         }
     }
 }

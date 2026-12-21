@@ -5,6 +5,87 @@ use super::{arrays_com_o_plano, PassoDaMescla};
 use crate::aparencia::plano_da_mescla;
 
 #[test]
+fn extracao_steam_251_usa_o_job_agendado_com_dois_argumentos() {
+    assert_eq!(crate::enderecos::traduzir_steam_251(super::GARMENT_EXTRACT_JOB_VM), Some(0x1_049f_f0fc));
+}
+
+#[test]
+fn bloco_da_extracao_retem_as_referencias_que_o_job_solta() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let bloco = || [AtomicU32::new(2), AtomicU32::new(1)];
+    let (original, patch, contexto) = (bloco(), bloco(), bloco());
+    let parametros = [[0x1000, original.as_ptr() as u64], [0x2000, contexto.as_ptr() as u64], [0x3456, 0x7890]];
+    let template = [0x4000, patch.as_ptr() as u64];
+    let mut copia = unsafe { super::parametros_retidos_para_patch(parametros, template) };
+    let contagens = |rc: &[AtomicU32; 2]| rc.each_ref().map(|v| v.load(Ordering::SeqCst));
+    assert_eq!(copia, [template, parametros[1], parametros[2]]);
+    assert_eq!(contagens(&original), [2, 1]);
+    assert_eq!(contagens(&patch), [3, 1]);
+    assert_eq!(contagens(&contexto), [3, 1]);
+    unsafe {
+        crate::jogo::objetos::soltar_handle(&mut copia[0]);
+        crate::jogo::objetos::soltar_handle(&mut copia[1]);
+    }
+    assert_eq!(contagens(&patch), [2, 1]);
+    assert_eq!(contagens(&contexto), [2, 1]);
+}
+
+#[test]
+fn recusa_mescla_quando_falta_uma_rotina_de_carga_ou_limpeza() {
+    use super::{rotinas_da_mescla, POOL_JOBS2_ALLOCATE_VM, POOL_JOBS2_FREE_VM, ROTINAS_DO_EXTRATOR, ROTINAS_DO_LEITOR};
+    use std::ffi::c_void;
+
+    fn conferir<const N: usize>(vms: [u64; N]) {
+        let apontar = |vm: u64| vm as usize as *mut c_void;
+        assert_eq!(rotinas_da_mescla(vms, apontar), Some(vms.map(apontar)));
+        for ausente in vms {
+            assert!(rotinas_da_mescla(vms, |vm| {
+                if vm == ausente { std::ptr::null_mut() } else { apontar(vm) }
+            }).is_none(), "rotina faltando: {ausente:#x}");
+        }
+    }
+
+    conferir([POOL_JOBS2_ALLOCATE_VM, POOL_JOBS2_FREE_VM]);
+    conferir(ROTINAS_DO_LEITOR);
+    conferir(ROTINAS_DO_EXTRATOR);
+}
+
+#[test]
+fn a_extracao_le_o_patch_mesmo_quando_uma_revisao_esta_sendo_publicada() {
+    use crate::arquivos_do_jogo::{PatchDeRecurso, TabelaDePatches, A17_PROP_COMPONENTS};
+    use std::sync::{mpsc, Arc, RwLock};
+    use std::time::Duration;
+
+    let tabela = RwLock::new(TabelaDePatches::VAZIA);
+    std::thread::scope(|escopo| {
+        let mut publicacao = tabela.write().expect("trava de publicação");
+        let (iniciou, iniciado) = mpsc::channel();
+        let (enviar, receber) = mpsc::channel();
+        let tabela_viva = &tabela;
+        escopo.spawn(move || {
+            iniciou.send(()).expect("avisar início");
+            enviar.send(super::patches_de_componentes_do_app(tabela_viva, 42)).expect("enviar patches");
+        });
+        iniciado.recv().expect("extração iniciada");
+        let antes = receber.recv_timeout(Duration::from_millis(50));
+        *publicacao = TabelaDePatches::nova(vec![PatchDeRecurso {
+            mod_id: "Mods/Jewellery/necklaces".into(),
+            patch: 13,
+            alvo: 42,
+            props: A17_PROP_COMPONENTS,
+            token: [0; 2],
+            alvo_token: [0; 2],
+            caminhos_app: Some(Arc::new(("necklaces_fpp.app".into(), "necklaces.app".into()))),
+        }]);
+        drop(publicacao);
+        assert!(matches!(antes, Err(mpsc::RecvTimeoutError::Timeout)));
+        let patches = receber.recv().expect("revisão publicada");
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].patch, 13);
+    });
+}
+
+#[test]
 fn substitui_por_nome_e_id_e_anexa_o_novo() {
     let r = [None, Some((1, 10)), Some((2, 20))];
     let p = [Some((2, 20, false)), Some((3, 30, false)), None, Some((1, 11, false))];
@@ -215,13 +296,14 @@ fn plano_de_morph_target_muda_prop_escrita_ou_o_que_o_patch_tem() {
 
 #[test]
 fn plano_de_definicoes_modifica_por_nome_todas_com_none_e_anexa_a_nova() {
-    use crate::arquivos_do_jogo::PassoDaDefinicao::{Modifica, Nova};
-    let mut anexados = Vec::new();
-    let p = crate::arquivos_do_jogo::plano_das_definicoes(&[10, 20], &[20, 30, 0, 30], &mut anexados);
-    assert_eq!(p, vec![Modifica(vec![1]), Nova, Modifica(vec![0, 1, 2]), Modifica(vec![])]);
-    assert_eq!(anexados, vec![30]);
-    // 2º patch no mesmo recurso: o nome que o 1º anexou não é modificado de novo.
-    assert_eq!(crate::arquivos_do_jogo::plano_das_definicoes(&[10, 20, 30], &[30, 10], &mut anexados), vec![Modifica(vec![]), Modifica(vec![0])]);
+    use crate::arquivos_do_jogo::{passo_da_definicao, PassoDaDefinicao::{Modifica, Nova}};
+    assert_eq!(passo_da_definicao(&[10, 20], 20, &[]), Modifica(vec![1]));
+    // Se o motor recusou a inserção, o curinga só alcança as definições reais
+    // e uma próxima definição com o mesmo nome ainda pode ser anexada.
+    assert_eq!(passo_da_definicao(&[10, 20], 0, &[]), Modifica(vec![0, 1]));
+    assert_eq!(passo_da_definicao(&[10, 20], 30, &[]), Nova);
+    assert_eq!(passo_da_definicao(&[10, 20, 30], 0, &[30]), Modifica(vec![0, 1, 2]));
+    assert_eq!(passo_da_definicao(&[10, 20, 30], 30, &[30]), Modifica(vec![]));
     let t = "m | mod\\p.app | base\\a.app | 0xe4\n";
     let props: Vec<u32> = crate::arquivos_do_jogo::linhas_da_tabela_de_patches(t).into_iter().map(|l| l.props).collect();
     assert_eq!(
@@ -309,12 +391,49 @@ fn liberar_curva_so_chama_o_alocador_conferido() {
 
 #[test]
 fn inclusao_de_partes_pede_parte_e_tag_na_definicao_ou_schema_forcando() {
-    let tag = crate::aparencia::tag_appearance_parts();
-    assert_ne!(tag, 0);
-    assert!(!crate::aparencia::definicao_inclui_partes(0, &[tag], true, tag));
-    assert!(!crate::aparencia::definicao_inclui_partes(2, &[1, 2], false, tag));
-    assert!(crate::aparencia::definicao_inclui_partes(2, &[1, tag], false, tag));
-    assert!(crate::aparencia::definicao_inclui_partes(1, &[], true, tag));
+    use super::partes_da_definicao;
+    assert!(partes_da_definicao(true, true, Vec::new).is_empty());
+    assert!(partes_da_definicao(false, false, || panic!("definição sem tag não precisa ler as partes")).is_empty());
+    assert_eq!(partes_da_definicao(true, false, || vec![1, 2]), [1, 2]);
+    assert_eq!(partes_da_definicao(false, true, || vec![1]), [1]);
+}
+
+#[test]
+fn token_de_parte_que_falha_pode_ser_substituido_e_o_cache_cheio_nao_vaza_referencia() {
+    use super::{buscar_token_da_parte, TokenDeParte};
+    use crate::jogo::recursos::SoltarToken;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    let antigo = [0u64; 12];
+    let novo = [0u64; 12];
+    let temporario = [0u64; 12];
+    let ref_antigo = AtomicU32::new(1);
+    let ref_novo = AtomicU32::new(1);
+    let ref_temporario = AtomicU32::new(1);
+    let cache = Mutex::new(BTreeMap::new());
+    let fabricar = |estado: *const u64, contador: &AtomicU32| {
+        Some(TokenDeParte { dados: [estado as u64, contador as *const AtomicU32 as u64], soltar: SoltarToken::sem_alocador_do_jogo() })
+    };
+    let antigo = std::cell::UnsafeCell::new(antigo);
+    unsafe {
+        let montando = buscar_token_da_parte(&cache, 1, 1, || fabricar(antigo.get().cast(), &ref_antigo)).expect("token pendente");
+        antigo.get().cast::<u8>().add(0x5c).write(1);
+        let recuperado = buscar_token_da_parte(&cache, 1, 1, || fabricar(novo.as_ptr(), &ref_novo)).expect("nova tentativa");
+        assert_eq!(recuperado.dados[0], novo.as_ptr() as u64);
+        assert_eq!(ref_antigo.load(Ordering::Relaxed), 1);
+        drop(montando);
+        assert_eq!(ref_antigo.load(Ordering::Relaxed), 0);
+
+        let sem_cache = buscar_token_da_parte(&cache, 2, 1, || fabricar(temporario.as_ptr(), &ref_temporario)).expect("carga com cache cheio");
+        drop(sem_cache);
+        assert_eq!(ref_temporario.load(Ordering::Relaxed), 0);
+        drop(recuperado);
+        assert_eq!(ref_novo.load(Ordering::Relaxed), 1);
+        drop(cache);
+        assert_eq!(ref_novo.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]
@@ -391,11 +510,84 @@ fn fix_de_nomes_le_so_names_e_o_ultimo_config_vence() {
 }
 
 #[test]
-fn definicao_do_patch_e_a_primeira_homonima_ou_sem_nome() {
-    assert_eq!(crate::aparencia::definicao_do_patch(&[5, 0, 7], 7), Some(1));
-    assert_eq!(crate::aparencia::definicao_do_patch(&[5, 7, 0], 7), Some(1));
-    assert_eq!(crate::aparencia::definicao_do_patch(&[5, 6], 7), None);
-    assert_eq!(crate::aparencia::definicao_do_patch(&[0], 9), Some(0));
+fn definicao_do_patch_prefere_a_homonima_e_usa_a_sem_nome_como_reserva() {
+    use crate::aparencia::definicao_do_patch;
+    let ler = |_| String::new();
+    assert_eq!(definicao_do_patch(&[(1, 5), (2, 0), (3, 7)], 7, 4, ler), Some(3));
+    assert_eq!(definicao_do_patch(&[(1, 5), (2, 7), (3, 0)], 7, 4, ler), Some(2));
+    assert_eq!(definicao_do_patch(&[(1, 5), (2, 6)], 7, 4, ler), None);
+    assert_eq!(definicao_do_patch(&[(1, 0)], 9, 4, ler), Some(1));
+}
+
+#[test]
+fn patch_app_preserva_os_componentes_da_definicao_que_ja_anexou() {
+    use crate::aparencia::definicao_do_patch;
+    let nome = bwms_primitives::fnv1a64(b"yv_chainlink_necklace_01_f");
+    let ler = |_| String::new();
+    assert_eq!(definicao_do_patch(&[(1, nome)], nome, 1, ler), None);
+    assert_eq!(definicao_do_patch(&[(2, 0), (1, nome), (3, nome)], nome, 1, ler), None);
+    assert_eq!(definicao_do_patch(&[(2, 0), (1, nome), (3, nome), (4, 0)], nome, 1, ler), Some(4));
+    assert_eq!(definicao_do_patch(&[(2, 0), (1, nome), (4, 0)], nome, 5, ler), Some(1));
+}
+
+#[test]
+fn patch_app_reaproveita_a_definicao_base_da_variante() {
+    use crate::aparencia::definicao_do_patch;
+    let base = crate::cname::cname("yv_chainlink_necklace_01_f");
+    let outro = crate::cname::cname("yv_chainlink_necklace_02_f");
+    let texto = "yv_chainlink_necklace_01_f!black&FPP%123";
+    let pedido = crate::cname::cname(texto);
+    let ler = |hash| if hash == pedido { texto.into() } else { String::new() };
+    assert_eq!(definicao_do_patch(&[(1, outro), (2, base)], pedido, 3, ler), Some(2));
+    assert_eq!(definicao_do_patch(&[(1, outro)], pedido, 3, ler), None);
+    assert_eq!(definicao_do_patch(&[(1, base), (2, pedido)], pedido, 3, |_| panic!("correspondência exata")), Some(2));
+    assert_eq!(definicao_do_patch(&[(1, base), (2, 0)], pedido, 3, ler), Some(2));
+    assert_eq!(definicao_do_patch(&[(1, pedido), (2, base)], pedido, 1, |_| panic!("definição já anexada")), None);
+}
+
+#[test]
+fn patch_app_preserva_a_variante_e_a_perspectiva_sem_o_contexto_do_motor() {
+    use crate::aparencia::definicao_do_patch;
+    let hash = crate::cname::cname;
+    let texto = "yv_chainlink_necklace_01_f!black&FPP%123";
+    let candidatas = [
+        (1, hash("yv_chainlink_necklace_01_f")),
+        (2, hash("yv_chainlink_necklace_01_f!black&TPP")),
+        (3, hash("yv_chainlink_necklace_01_f!gold&FPP")),
+        (4, hash("yv_chainlink_necklace_01_f!black&FPP")),
+    ];
+    let ler = |id| if id == hash(texto) { texto.into() } else { crate::cname::resolve_cname(id) };
+    assert_eq!(definicao_do_patch(&candidatas, hash(texto), 5, ler), Some(4));
+    assert_eq!(definicao_do_patch(&candidatas[..3], hash(texto), 5, ler), Some(1));
+    for invalido in [
+        "yv_chainlink_necklace_01_f!black&FPP%abc",
+        "yv_chainlink_necklace_01_f!black&FPP%+123",
+        "yv_chainlink_necklace_01_f!black&FPP%18446744073709551616",
+    ] {
+        assert_eq!(definicao_do_patch(&candidatas, hash(invalido), 5, |_| invalido.into()), Some(1));
+    }
+}
+
+#[test]
+fn patch_app_prefere_a_variante_em_seletor_com_perspectiva() {
+    use crate::aparencia::definicao_do_patch;
+    let nomes = [
+        "yv_chainlink_necklace_01_f",
+        "yv_chainlink_necklace_01_f&FPP",
+        "yv_chainlink_necklace_01_f!black&TPP",
+        "yv_chainlink_necklace_01_f!gold!silver&FPP",
+        "yv_chainlink_necklace_01_f!black",
+        "yv_chainlink_necklace_01_f!black!silver&FPP",
+        "yv_chainlink_necklace_02_f!black&FPP",
+    ];
+    let pedido = "yv_chainlink_necklace_01_f!black&FPP%123";
+    let hash = crate::cname::cname;
+    let candidatas: Vec<_> = nomes.iter().enumerate().map(|(i, nome)| (i as u64 + 1, hash(nome))).collect();
+    let nome_do_hash = |id| nomes.iter().copied().chain([pedido]).find(|nome| hash(nome) == id).unwrap_or_default().into();
+    assert_eq!(definicao_do_patch(&candidatas, hash(pedido), 8, nome_do_hash), Some(6));
+    assert_eq!(definicao_do_patch(&candidatas[..5], hash(pedido), 8, nome_do_hash), Some(5));
+    assert_eq!(definicao_do_patch(&candidatas[..4], hash(pedido), 8, nome_do_hash), Some(2));
+    assert_eq!(definicao_do_patch(&candidatas[2..4], hash(pedido), 8, nome_do_hash), None);
 }
 
 #[test]

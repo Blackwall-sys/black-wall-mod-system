@@ -4,18 +4,42 @@
 
 **Native Cyberpunk 2077 modding runtime for macOS / Apple Silicon.**
 
-100% Rust + redscript. No virtual machine, no compatibility layer, no Windows streaming — the
-mods run directly inside the native macOS build of the game.
+**BWMS 0.1.5c BETA** improves mod compatibility with Cyberpunk 2077 patch 2.51 on Mac and addresses some issues reported on 2.50. Further fixes are in development for 0.1.6.
 
-> **Status: BETA 0.1.5** — early but real. This README is honest about what
-> works today versus what is on the roadmap. Single-player only.
+**[Download BWMS 0.1.5c BETA for Apple Silicon](https://github.com/Blackwall-sys/black-wall-mod-system/releases/download/v0.1.5c/bwms-0.1.5c-macOS-AppleSilicon.zip)** · [Changelog](docs/CHANGELOG-0.1.5c-PUBLICO.md)
 
----
+> Single-player only. Back up your saves before updating.
+
+The installer checks the executable and script cache before changing your installation. In-game tests for this revision cover Steam 2.51 and GOG 2.5.0.
+
+Compatibility depends on which features a mod uses. Keep mod `.xl` files in the game's `Mods/` folder structure. Mods that require Windows `.dll` files remain unsupported.
+
+- The wardrobe preview now shows trousers and boots that could disappear after reloading a save. The save outfit dialog handles the name field and confirmation.
+- The virtual store refreshes the balance when it opens and after a purchase, including large balances.
+- BWMS restores the loading screen after you confirm the modded save prompt. The installer detects GOG metadata inside the app bundle.
+
+Tests used in-game clothing and a test store. Third-party clothing packs and catalogs may behave differently.
+
+## Installation and updates
+
+1. Back up your saves and close the game.
+2. Download the Apple Silicon ZIP from the [release page](https://github.com/Blackwall-sys/black-wall-mod-system/releases/tag/v0.1.5c). The automatic source archives lack the compiled installer files.
+3. Extract the entire package and open `INSTALAR.command` in the extracted folder. Select the game folder if prompted. Keep the core and scripts on the same version.
+4. For Steam, launch from your library. For GOG, open `Cyberpunk2077.app` directly. Galaxy may restore the original executable.
+5. Start without extra mods and enable one at a time. Check `Mods/BWMS-RELATORIO.txt` if a mod fails. Third-party mods are installed separately.
+
+For manual installation, place each mod once in `Mods/<mod name>/` and keep its subfolders intact. BWMS stages `.archive` files under `archive/Mac/mod/BWMS-Mods/` automatically. Avoid duplicate copies. Keep Windows plugin packages out of `red4ext/plugins/`.
+
+Open **Mod Settings** from the main menu or pause menu to see supported options. After loading a save, open **Settings > BWMS Cheats** for the full panel. The pause menu also has a **BWMS Cheats** entry with shortcuts for God Mode, healing, and money.
+
+### Uninstalling
+
+Turn off God Mode and invisibility in game and save before uninstalling. The game can store these effects in a save. Close the game, run `extras/DESINSTALAR.command` and select the same installation. The installer verifies the backup and restores the executable, its saved signature when available and the original script cache. Follow the installer message if the store has already replaced the executable.
 
 ## What it does
 
 BWMS is a native runtime and a set of data tools for the Apple Silicon build of
-the game. As of 0.1.5:
+the game. As of 0.1.5c:
 
 - **In-game console** — a developer console drawn over the game by BWMS's own
   Metal renderer (no third-party UI library). It is a **native command console**,
@@ -23,12 +47,15 @@ the game. As of 0.1.5:
   `remove`, `godmode`, `help`. BWMS's Rust also understands pasted Windows Lua console
   lines (`Game.AddMoney(N)`, `Game.AddToInventory(...)` and `callm Namespace.Method(args)`)
   and turns them into native calls.
+  Press **F1** or the grave accent to open it. If the console stays hidden,
+  include `red4ext/bwms-ultimo-boot.txt` with the report. Its `overlay:` lines
+  show whether BWMS received the shortcut, got a Metal texture and encoded a console frame.
 - **`.lua` mods** — a Windows mod made of `.lua` files runs from the `Mods/` folder: BWMS's own
   Rust reads and runs Windows `.lua` files, with no third-party code. Its window draws in
   the BWMS terminal. A mod that needs a `.dll` does not run. Tested in game with a third-person camera mod.
 - **Cheats** — god mode, carry capacity, damage and resource toggles, eddies,
   attributes, perks, vehicles, and similar single-player conveniences (~15),
-  exposed as native redscript actions in a built-in **Settings > Mods** panel
+  exposed as native redscript actions in a built-in **Settings > BWMS Cheats** panel
   (BWMS's own redscript UI).
 - **3-level skip-boot** — a selector (Off / to the menu / straight to gameplay,
   zero input) with a boot loading screen and real progress bar; applies on the
@@ -44,28 +71,10 @@ the game. As of 0.1.5:
   corner and the console's Mods tab show the mods from both, each with a green,
   yellow or red light.
 
-Store: **Steam, game version 2.5, is tested and working.** Version 2.3.1 is no
-longer supported. The installer refuses GOG and Epic: bwms hooks addresses of
-the Steam build, and on another build the game closes at boot
-(`BWMS_IGNORE_BUILD_CHECK=1` forces the install, at your own risk). Windows
-mods: mods with `.reds` that call functions the game does not have, with `.xl`
-and with `.yaml`/`.tweak` work within what bwms covers — two Windows mods with
-their own screens compile and load, and on 2.5 their screens opened in game
-with the mod's items and controller (development build). `.xl` files in the game's `Mods/` folder go
-into the runtime tables at boot; outside `Mods/`, `.archive.xl` sections are not
-applied.
-
-It is beta software. Expect rough edges. Always back up your saves before using
-cheats (see the disclaimer at the bottom).
-
----
-
 ## What changed since 0.1.4
 
-Full list, in Portuguese: [`docs/CHANGELOG-0.1.5-PUBLICO.md`](docs/CHANGELOG-0.1.5-PUBLICO.md).
-
-- **Cyberpunk 2.5.** 0.1.5 is for game version 2.5 (Steam); 2.3.1 is no longer
-  supported, and the installer checks 22 points of the binary. 2.5 brought
+- **Cyberpunk 2.5.** The installer checks the fingerprint of each supported
+  build. 2.5 brought
   native `CallbackSystem` (only `Session/*` and `Resource/*` events),
   `ScriptableService`, `GameInstance.GetCallbackSystem()` and UI methods
   (`GetParentWidget`, focus, text wrapping, `SetPath`): BWMS uses the game's
@@ -206,55 +215,17 @@ not measured.
 
 ---
 
-## Requirements
+## Building on Mac
 
-- macOS on **Apple Silicon** (M1 / M2 / M3 / M4). Tested on macOS 27; macOS 26
-  was not tested by us (there is one crash report with 0.1.4 on macOS 26.6.2).
-- **Rust** (stable) installed via [rustup](https://rustup.rs), with the
-  `aarch64-apple-darwin` target.
-- `codesign` (ships with macOS). Nothing else: the Mach-O alignment step the
-  build needs is a small Rust binary that builds along with everything else, so
-  **no `python3` is required** — it used to be, and no longer is.
-- A legitimate, installed copy of Cyberpunk 2077 (macOS build from Steam,
-  version 2.5).
-
-You do **not** need the full Xcode app or Homebrew to build the runtime.
-
-Add the build target once:
+Players only need the release ZIP. To build the source, install the Apple Command Line Tools and [Rust](https://rustup.rs) with the `aarch64-apple-darwin` target.
 
 ```sh
 rustup target add aarch64-apple-darwin
-```
-
----
-
-## Build from source
-
-These are the exact, reproducible commands. The runtime and all tools build
-only from the local crates included in this repository, with no crates.io
-dependencies — nothing else is required.
-
-### 1. Runtime (the product dylib)
-
-```sh
 cd cp77-console
 ./build-core.sh
 ```
 
-`build-core.sh` compiles with `cargo` (profile `publico`), remaps build paths (for
-privacy), applies the symbol-table alignment fix (`fix-symtab-align`, built from
-`src/bin/`), sets a clean install-name, signs the result ad-hoc and prints the
-alignment check (`stroff mod8=0` = loadable). With a nightly toolchain and `rust-src`
-installed it also rebuilds `std` with `panic=immediate-abort` and the dylib comes out
-smaller; on stable the only difference is size. If the game binary is on disk
-(`CP77_DIR`), it first regenerates the address table in `dados/`; otherwise the table
-already in this repository is used.
-
-**Output:** `target/libcp77_console-publico.dylib`
-
-The `cp77-console` crate has no crates.io dependencies: besides the standard library
-it uses only `bwms-primitives` from this repository, so it builds offline with no
-extra setup.
+The script aligns the symbol table, sets the library name and signs the result locally. It uses the tables shipped in `dados/`. The default build uses `bwms-primitives` and `bwms-lua` from this repository. The output is `cp77-console/target/libcp77_console-publico.dylib`.
 
 ### 2. Data tools (optional)
 
@@ -284,43 +255,13 @@ opens.
 
 ---
 
-## Install (end users)
-
-For players who just want to run the mods (no development needed):
-
-1. Download the release zip and unzip it.
-2. Run **`INSTALAR.command`** (or `bwms-install.sh "<game dir>"` from a
-   terminal).
-3. Launch the game from **Steam (Play)** — not from Finder.
-
-The installer adds an `LC_LOAD_DYLIB` entry to the game binary and re-signs the
-`.app` ad-hoc with only the `com.apple.security.cs.*` relaxations the dylib
-needs. CDPR's identity entitlements are dropped: they are bound to CDPR's
-certificate, and on an ad-hoc signature macOS refuses to launch the game with
-them. It uses only base macOS tools (`codesign`, `xattr`): no password, no
-changes to SIP or Gatekeeper.
-
-Before uninstalling, turn God Mode and invisibility off in the game and save:
-the game itself writes God Mode into the save, and invisibility is an effect the
-game marks to be saved.
-
-To uninstall, run `extras/DESINSTALAR.command` (from a terminal:
-`bwms-install.sh --restore "<game dir>"`). It puts the original binary back and
-re-signs the game ad-hoc; CDPR's signature only comes back with Steam's "Verify
-integrity of game files". If Steam already put its own binary back (a game update
-or "Verify integrity"), it copies nothing over it and only removes the bwms
-scripts. Optional full cleanup: delete `red4ext/`,
-`Mods/BWMS-RELATORIO.txt` and, in `r6/cache/`, `final.redscripts.bwms-bak`,
-`final.redscripts.bk` and `final.redscripts.ts`.
-
----
-
 ## Repository layout
 
 ```
 cp77-console/            The runtime dylib (in-game console, native bridges)
 bwms/                    Unified command-line tool (`bwms mods checar`: check the game's scripts; `bwms tweak`: read / edit tweakdb.bin; `bwms archive`: read / extract .archive containers; `bwms input`: merge keybind / input definitions) + `bwms-helper`, the small privilege-free helper used by the installer (`src/bin/`)
 bwms-primitives/         Single source of what the runtime and the tools compute the same way (leaf crate): hashes, game addresses, `.yaml`/`.tweak` parser, `Mods/` runtime tables, library migration, pure cores
+bwms-lua/                Rust runtime for Lua mods
 example-plugin/          Example native plugin (C ABI), for mod authors
                          (the release package ships this same source in `engine/example-plugin/`)
 r6/scripts/blackwall-mods/
@@ -329,7 +270,7 @@ r6/scripts/blackwall-mods/
                          or diagnostic files). The path mirrors where they land
                          inside the game.
 docs/                    Modder API, public changelog
-INSTALAR.command         End-user installer (double-click entry point)
+INSTALAR.command         Release installer sources
 bwms-install.sh          Same installer, for terminal / scripting
 ```
 
@@ -367,5 +308,7 @@ copy of the game to use it.
 - BWMS is **free**. Donations are appreciated but never required.
 
 Authored by **Blackwall**.
+
+Thanks to [@ybeyazid](https://github.com/ybeyazid) for the additional installer paths in [PR #4](https://github.com/Blackwall-sys/black-wall-mod-system/pull/4), the restore and unmapped address reports in [issue #5](https://github.com/Blackwall-sys/black-wall-mod-system/issues/5), and the Metal frame presentation and cursor tests in [PR #6](https://github.com/Blackwall-sys/black-wall-mod-system/pull/6).
 
 Project home: `https://github.com/Blackwall-sys/black-wall-mod-system`

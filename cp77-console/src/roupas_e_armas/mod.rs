@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 pub(crate) mod terceira_pessoa;
+pub(crate) mod calcados;
+pub(crate) mod slots_de_anexo;
 
 use crate::rtti::refcnt;
 use crate::jogo::sessao::auth_or;
@@ -247,13 +249,18 @@ pub(crate) unsafe extern "C" fn tramp_queue_request_raw(_c: *mut c_void, frame: 
     let args = rtti::read_params_consuming(func, frame);
     let sys = args.first().map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
     let req = args.get(1).map(|(v, _)| *v as *mut c_void).unwrap_or(std::ptr::null_mut());
+    let endereco = crate::rebase(ADDR_QUEUE_REQUEST_RAW);
+    if endereco.is_null() {
+        write_bool_ret(out, false);
+        return;
+    }
     let mut ok = false;
     if !sys.is_null() && !req.is_null() && rtti::sane(sys) && rtti::sane(req) {
         crate::log_dev!(
             "[queuerequestraw] chamando 0x{:x} direto (sys={sys:p} req={req:p}) — bypass RTTI/GetInvokable",
             ADDR_QUEUE_REQUEST_RAW
         );
-        let f: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(ADDR_QUEUE_REQUEST_RAW));
+        let f: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
         f(sys, req);
         ok = true;
         crate::log_dev!("[queuerequestraw] retornou, zero crash até aqui");
@@ -323,54 +330,123 @@ pub(crate) unsafe extern "C" fn tramp_inv_state(_c: *mut c_void, _f: *mut c_void
 
 
 
-/// Refaz a lista de deslocamentos de roupa (`DynArray<i32>` do motor, um por recurso do contexto): ligados, o deslocamento registrado da
-/// entidade para cada recurso (0 sem registro); desligados ou sem recurso, lista vazia. `false` quando a lista não tem vaga para os recursos.
-pub(crate) unsafe fn es20_aplicar_deslocamentos(entidade: u64, deslocamentos: *mut u8, recursos: &[u64], ligados: bool) -> bool {
-    if deslocamentos.is_null() {
-        return false;
+unsafe fn ler_lista_da_roupa(endereco: usize) -> Option<bwms_primitives::dynarray::DynArray> {
+    use bwms_primitives::dynarray::{DynArray, TAMANHO};
+
+    let mut bytes = [0; TAMANHO];
+    crate::memoria::read_chunk(endereco, &mut bytes).then_some(())?;
+    DynArray::decodificar(&bytes, 0)
+        .filter(|lista| lista.estrutura_valida() && lista.capacidade_plausivel())
+}
+
+unsafe fn montagem_confirmada(contexto: usize, tamanho: u32) -> bool {
+    use bwms_primitives::garment_ctx;
+    let mut dados = [0; garment_ctx::off::TAMANHO_MINIMO];
+    crate::memoria::read_chunk(contexto, &mut dados) && garment_ctx::decodificar(&dados).is_some_and(|c| {
+        c.resources.size == tamanho && c.layout_confirmado()
+            && c.arrays_com_estrutura_valida() && c.arrays_com_capacidade_plausivel()
+    })
+}
+
+unsafe fn aplicar_deslocamentos_registrados(
+    contexto: usize, entidade: *const u64, deslocamentos: *mut u8,
+) -> Option<()> {
+    use crate::macos::{mach_task_self_, mach_vm_write, KERN_SUCCESS};
+    use crate::memoria::read_chunk;
+
+    let mut handle = [[0u8; 8]; 2];
+    read_chunk(entidade as usize, handle.as_flattened_mut()).then_some(())?;
+    let dono = handle.map(u64::from_le_bytes);
+    let registrados = offsets_de_roupa_registrados(dono);
+    let mut lista = ler_lista_da_roupa(deslocamentos as usize)?;
+    if registrados.is_empty() && lista.size == 0 {
+        return Some(());
     }
-    let n = recursos.len();
-    let tamanho = deslocamentos.add(0x0C) as *mut u32;
-    if tamanho.read_unaligned() as usize != n {
-        crate::jogo::listas::reservar(deslocamentos as *mut c_void, n as u32, 4, 4, std::ptr::null());
+    let campo = contexto.checked_add(bwms_primitives::garment_ctx::off::RESOURCES)?;
+    let recursos = ler_lista_da_roupa(campo)?;
+    if recursos.size == 0 {
+        return Some(());
     }
-    tamanho.write_unaligned(0);
-    if !ligados || n == 0 {
-        return true;
+
+    // Na restauração, três ajustes de peças chegaram para 35 componentes da prévia.
+    // A posição na lista curta não identifica o recurso ao qual o ajuste pertence.
+    let recompor = lista.size < recursos.size && montagem_confirmada(contexto, recursos.size);
+    if registrados.is_empty() && !recompor {
+        return Some(());
     }
-    let entradas = (deslocamentos as *const u64).read_unaligned() as *mut i32;
-    let capacidade = (deslocamentos.add(0x08) as *const u32).read_unaligned() as usize;
-    if entradas.is_null() || capacidade < n {
-        return false;
+    let mut ajustes = Vec::new();
+    if !registrados.is_empty() {
+        let mut caminhos = vec![[0u8; 8]; recursos.size as usize];
+        read_chunk(recursos.entries as usize, caminhos.as_flattened_mut()).then_some(())?;
+        for (indice, caminho) in caminhos.into_iter().enumerate() {
+            if let Some(&valor) = registrados.get(&u64::from_le_bytes(caminho)) {
+                ajustes.push((indice, valor));
+            }
+        }
     }
-    for (k, recurso) in recursos.iter().enumerate() {
-        entradas.add(k).write_unaligned(get_offset_override(entidade, *recurso));
+    let Some(&(ultimo, _)) = ajustes.last() else {
+        if recompor && lista.size != 0 {
+            deslocamentos.add(0x0C).cast::<u32>().write_unaligned(0);
+        }
+        return Some(());
+    };
+
+    let tamanho = if recompor { recursos.size as usize } else { (ultimo + 1).max(lista.size as usize) };
+    let mut valores = vec![[0u8; 4]; tamanho];
+    if !recompor && lista.size != 0 {
+        let originais = valores[..lista.size as usize].as_flattened_mut();
+        read_chunk(lista.entries as usize, originais).then_some(())?;
     }
-    tamanho.write_unaligned(n as u32);
-    true
+    for (indice, offset) in ajustes {
+        valores[indice] = offset.to_le_bytes();
+    }
+
+    if tamanho > lista.capacity as usize {
+        crate::jogo::listas::reservar(deslocamentos.cast(), tamanho as u32, 4, 4, std::ptr::null());
+        lista = ler_lista_da_roupa(deslocamentos as usize)?;
+    }
+    let bytes = valores.as_flattened();
+    if lista.entries == 0 || lista.capacity < tamanho as u32
+        || mach_vm_write(mach_task_self_, lista.entries, bytes.as_ptr() as usize, bytes.len() as u32) != KERN_SUCCESS
+    {
+        return None;
+    }
+    // Entre a leitura e a chamada original, a lista permanece sob posse do montador.
+    deslocamentos.add(0x0C).cast::<u32>().write_unaligned(tamanho as u32);
+    Some(())
 }
 
 /// `AppearanceChanger::ComputePlayerGarment`, 8 parâmetros, com `aOffsets` em x2 e `SharedPtr<GarmentProcessingContext>&` em x3.
 const COMPUTAR_ROUPA_VM: u64 = 0x1_0202_0a80;
 const COMPUTAR_ROUPA_PROLOGO: u32 = 0xd104_83ff;
-/// `resources` do contexto: `DynArray<ResourcePath>`.
-const CONTEXTO_RECURSOS: u64 = 0x40;
 static ORIG_COMPUTAR_ROUPA: AtomicU64 = AtomicU64::new(0);
 
-/// Antes do `ComputePlayerGarment`: com os deslocamentos desligados (o padrão), a lista chega vazia ao montador. O mod de guarda-roupa
-/// grava `garmentOffset` em todo record de roupa, e com esses valores o V em terceira pessoa perde tronco e calça.
+pub(crate) fn montador_no_ar() -> bool {
+    ORIG_COMPUTAR_ROUPA.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+/// Com os deslocamentos desligados (o padrão), a lista chega vazia ao montador para evitar
+/// a perda do tronco e das calças em terceira pessoa com mods que gravam `garmentOffset`.
 #[allow(clippy::too_many_arguments)]
 unsafe extern "C" fn computar_roupa_hook(a1: u64, entidade: *const u64, deslocamentos: *mut u8, dados: *const u64, a5: u64, a6: u64, a7: u64, a8: u64) {
     let contexto = if dados.is_null() { 0 } else { dados.read_unaligned() };
-    if contexto != 0 && !deslocamentos.is_null() && !garment_offsets_enabled() {
-        (deslocamentos.add(0x0C) as *mut u32).write_unaligned(0);
+    if contexto != 0 && !deslocamentos.is_null() {
+        if garment_offsets_enabled() {
+            let _ = aplicar_deslocamentos_registrados(contexto as usize, entidade, deslocamentos);
+        } else {
+            deslocamentos.add(0x0C).cast::<u32>().write_unaligned(0);
+        }
     }
+    #[cfg(feature = "devtools")]
+    crate::selftest::aplicar_variante_de_roupa_no_montador(contexto, entidade);
     let original: unsafe extern "C" fn(u64, *const u64, *mut u8, *const u64, u64, u64, u64, u64) =
         std::mem::transmute(crate::ganchos::original_publicado(&ORIG_COMPUTAR_ROUPA));
-    original(a1, entidade, deslocamentos, dados, a5, a6, a7, a8)
+    original(a1, entidade, deslocamentos, dados, a5, a6, a7, a8);
+    #[cfg(feature = "devtools")]
+    crate::selftest::observar_computeplayergarment(a1 as *mut c_void, entidade as u64, deslocamentos as u64, dados as u64, a5, a6, a7, a8);
 }
 
-/// No `on_load`, sempre, depois dos hooks de teste do mesmo alvo, que fazem esta conta por conta própria.
+/// No `on_load`, inclusive no dev com a observação ligada.
 pub(crate) unsafe fn install_offsets_de_roupa() {
     let r = crate::ganchos::instalar_conferindo_prologo(COMPUTAR_ROUPA_VM, COMPUTAR_ROUPA_PROLOGO, computar_roupa_hook as *mut c_void, &ORIG_COMPUTAR_ROUPA);
     crate::veredito_dev!("[roupa] hook do ComputePlayerGarment: {r:?}");
@@ -429,9 +505,12 @@ pub(crate) unsafe fn wardrobe_forget_by_tdbid_locked(hm: *mut u8, target_tdbid: 
     const INVALID: u32 = 0xFFFF_FFFF;
     let index_table = (hm as *const u64).read_unaligned() as *mut u32;
     let size_cap = (hm.add(0x08) as *const u64).read_unaligned();
+    let mut size = size_cap as u32;
     let capacity = (size_cap >> 32) as u32;
     let nodes = (hm.add(0x10) as *const u64).read_unaligned() as *mut u8;
-    if capacity == 0 || capacity > 4096 || index_table.is_null() || nodes.is_null() {
+    if size == 0 || size > capacity || capacity > 4096 || index_table.is_null() || nodes.is_null()
+        || !crate::memoria::is_readable(index_table.cast(), capacity as usize * size_of::<u32>())
+    {
         crate::log_dev!("[wardrobe-forget-tdbid] capacity/ponteiros fora de faixa plausível, abortado");
         return 0;
     }
@@ -441,6 +520,9 @@ pub(crate) unsafe fn wardrobe_forget_by_tdbid_locked(hm: *mut u8, target_tdbid: 
         let mut idx = prev_next_field.read_unaligned();
         let mut guard = 0u32;
         while idx != INVALID && guard < capacity + 1 {
+            if idx >= capacity {
+                return removed;
+            }
             guard += 1;
             let node = nodes.add(idx as usize * STRIDE);
             if !crate::memoria::is_readable(node as *const c_void, STRIDE) {
@@ -448,19 +530,24 @@ pub(crate) unsafe fn wardrobe_forget_by_tdbid_locked(hm: *mut u8, target_tdbid: 
                 return removed;
             }
             let next = (node as *const u32).read_unaligned();
+            if next == idx || (next != INVALID && next >= capacity) {
+                return removed;
+            }
             let value_tdbid = (node.add(0x10) as *const u64).read_unaligned();
             if value_tdbid == target_tdbid {
-                // desengancha da cadeia (mesma técnica de `wardrobe_forget_item_locked`)
-                prev_next_field.write_unaligned(next);
                 let nextidx_ptr = hm.add(0x20) as *mut u32;
                 let old_freelist_head = nextidx_ptr.read_unaligned();
+                if size == 0 || old_freelist_head == idx || (old_freelist_head != INVALID && old_freelist_head >= capacity) {
+                    return removed;
+                }
+                // desengancha da cadeia (mesma técnica de `wardrobe_forget_item_locked`)
+                prev_next_field.write_unaligned(next);
                 (node as *mut u32).write_unaligned(old_freelist_head);
                 nextidx_ptr.write_unaligned(idx);
-                let size_ptr = hm.add(0x08) as *mut u32;
-                let cur_size = size_ptr.read_unaligned();
-                size_ptr.write_unaligned(cur_size.saturating_sub(1));
+                size -= 1;
+                (hm.add(0x08) as *mut u32).write_unaligned(size);
                 removed += 1;
-                crate::log_dev!("[wardrobe-forget-tdbid] removido: bucket={bucket} idx={idx} tdbid={target_tdbid:#018x} size {cur_size}->{}", cur_size.saturating_sub(1));
+                crate::log_dev!("[wardrobe-forget-tdbid] removido: bucket={bucket} idx={idx} tdbid={target_tdbid:#018x}, tamanho agora {size}");
                 // `prev_next_field` já foi atualizado pra pular `node` — segue a cadeia a
                 // partir do `next` capturado ANTES da escrita, sem tocar `prev_next_field`.
                 idx = next;
@@ -474,6 +561,32 @@ pub(crate) unsafe fn wardrobe_forget_by_tdbid_locked(hm: *mut u8, target_tdbid: 
         crate::log_dev!("[wardrobe-forget-tdbid] tdbid={target_tdbid:#018x} não encontrado em nenhum bucket");
     }
     removed
+}
+
+#[cfg(test)]
+#[test]
+fn wardrobe_forget_respeita_os_limites_do_mapa() {
+    const FIM: u32 = u32::MAX;
+    const ITEM: u64 = 0x1234;
+    let mut indices = [1u32, FIM];
+    let mut nos = [[FIM as u64, 0, ITEM, 0]; 3];
+    let mut mapa = [indices.as_mut_ptr() as u64, (2u64 << 32) | 1, nos.as_mut_ptr() as u64, 0, FIM as u64];
+    for (primeiro, seguinte, livre) in [(2, FIM, FIM), (1, 2, FIM), (1, 1, FIM), (1, FIM, 2)] {
+        indices[0] = primeiro;
+        nos[1][0] = seguinte as u64;
+        mapa[4] = livre as u64;
+        let antes = (indices, nos, mapa);
+        let apagados = unsafe { wardrobe_forget_by_tdbid_locked(mapa.as_mut_ptr().cast(), ITEM) };
+        assert_eq!(apagados, 0);
+        assert_eq!((indices, nos, mapa), antes);
+    }
+    indices[0] = 1;
+    nos[1][0] = FIM as u64;
+    mapa[4] = FIM as u64;
+    assert_eq!(unsafe { wardrobe_forget_by_tdbid_locked(mapa.as_mut_ptr().cast(), ITEM) }, 1);
+    assert_eq!(indices, [FIM; 2]);
+    assert_eq!(mapa[1], 2u64 << 32);
+    assert_eq!(mapa[4], 1);
 }
 
 // ===== Equipar e transmog por script (2026-08-03): FIX CIRÚRGICO de
@@ -548,7 +661,13 @@ pub(crate) unsafe fn a9_valor_do_sufixo(reg: &crate::rtti::Registry, dono_h: &[u
     if s == id("Gender") {
         sufixo_gender(dono_h[0])
     } else if s == id("Partial") {
-        sufixo_partial(dono_h, item)
+        let dono = dono_h[0] as *mut c_void;
+        // O listener já leu os slots: consultar o estado aqui não chama o TransactionSystem de novo.
+        let manga_extra = rtti::sane(dono)
+            && rtti::resolve_in_class(rtti::class_of(dono), "BwmsHasExtraSleevesOverride")
+                .and_then(|rf| rtti::call_func(&rf, dono, &[]))
+                .is_some_and(|b| b[0] & 1 != 0);
+        if manga_extra { "Part".to_string() } else { sufixo_partial(dono_h, item) }
     } else if s == id("Camera") {
         sufixo_camera(dono_h[0])
     } else {
@@ -623,50 +742,157 @@ pub unsafe fn remove(
 
 #[cfg(test)]
 mod deslocamentos_de_roupa_tests {
-    use super::es20_aplicar_deslocamentos;
+    use super::aplicar_deslocamentos_registrados;
+    use crate::aparencia::vida_util::DonoDaAparencia;
+    use bwms_primitives::garment_ctx::off::RESOURCES;
+    use std::sync::atomic::AtomicU32;
 
-    /// `DynArray<i32>` de teste com o tamanho igual ao nº de recursos (sem ir ao reserve do motor): devolve (retorno, tamanho, valores).
-    fn rodar(entidade: u64, valores: &mut [i32], tamanho: u32, recursos: &[u64], ligados: bool) -> (bool, u32, Vec<i32>) {
-        let mut lista = [valores.as_mut_ptr() as u64, valores.len() as u64 | u64::from(tamanho) << 32];
-        let ok = unsafe { es20_aplicar_deslocamentos(entidade, lista.as_mut_ptr() as *mut u8, recursos, ligados) };
-        let tam = (lista[1] >> 32) as u32;
-        (ok, tam, valores[..tam as usize].to_vec())
+    fn registrar_dono(bloco: &'static [AtomicU32; 2]) -> ([u64; 2], DonoDaAparencia) {
+        let objeto = Box::leak(Box::new(0u64));
+        let handle = [objeto as *const u64 as u64, bloco.as_ptr() as u64];
+        let dono = unsafe { DonoDaAparencia::promover(handle) }.expect("dono vivo");
+        (handle, dono)
     }
 
-    /// Vetores `[B14]` sem deslocamento registrado no caminho: desligados ou sem recurso, a lista sai vazia.
-    #[test]
-    fn desligados_ou_sem_recurso_esvaziam_a_lista() {
-        let recursos = [0xAA01, 0xAA02, 0xAA03];
-        assert_eq!(rodar(0xB14E_0001, &mut [1, 2, 3], 3, &recursos, false), (true, 0, vec![]));
-        assert_eq!(rodar(0xB14E_0001, &mut [5], 0, &[], true), (true, 0, vec![]));
-        assert_eq!(rodar(0xB14E_0002, &mut [9, 9, 9], 3, &recursos, false), (true, 0, vec![]));
+    fn contexto_de_roupa(recursos: &[u64]) -> [u64; bwms_primitives::garment_ctx::off::TAMANHO_MINIMO / 8] {
+        let mut contexto = [0; bwms_primitives::garment_ctx::off::TAMANHO_MINIMO / 8];
+        contexto[RESOURCES / 8] = recursos.as_ptr() as u64;
+        let tamanho = recursos.len() as u64;
+        contexto[RESOURCES / 8 + 1] = tamanho | tamanho << 32;
+        contexto
     }
 
-    /// Vetores `[B14]` ligados: cada posição recebe o deslocamento da entidade para o recurso dela (0 sem registro); a entidade 0, a que o
-    /// gancho de produção passaria, não tem registro.
-    #[test]
-    fn ligados_gravam_o_deslocamento_de_cada_recurso() {
-        let (entidade, fonte) = (0xB14E_0003u64, 9u64);
-        unsafe {
-            crate::aparencia::add_offset_override(entidade, fonte, 0xAA02, -4);
-            crate::aparencia::add_offset_override(entidade, fonte, 0xAA03, 7);
+    fn montagem_completa(recursos: &[u64]) -> [u64; bwms_primitives::garment_ctx::off::TAMANHO_MINIMO / 8] {
+        use bwms_primitives::garment_ctx::off::{COMPONENTS, MESHES, TEMPLATES};
+        let mut cabecalho = [0; bwms_primitives::garment_ctx::off::TAMANHO_MINIMO / 8];
+        for off in [COMPONENTS, MESHES, TEMPLATES, RESOURCES] {
+            cabecalho[off / 8] = recursos.as_ptr() as u64;
+            let n = recursos.len() as u64;
+            cabecalho[off / 8 + 1] = n | n << 32;
         }
-        let recursos = [0xAA01, 0xAA02, 0xAA03];
-        let com = rodar(entidade, &mut [1, 2, 3], 3, &recursos, true);
-        let sem = rodar(0, &mut [1, 2, 3], 3, &recursos, true);
-        let removidos = unsafe { crate::aparencia::remove_offset_overrides(entidade, fonte) };
-        assert_eq!(com, (true, 3, vec![0, -4, 7]));
-        assert_eq!(sem, (true, 3, vec![0, 0, 0]));
-        assert_eq!(removidos, 2);
+        cabecalho
     }
 
-    /// A lista sem buffer não recebe os deslocamentos.
     #[test]
-    fn lista_sem_buffer_recusa() {
-        let mut cheia = [0u64, 3u64 << 32];
-        // Tamanho 3 com 3 recursos (sem reserve), mas sem buffer: `false` e a lista fica vazia.
-        assert!(!unsafe { es20_aplicar_deslocamentos(0, cheia.as_mut_ptr() as *mut u8, &[1, 2, 3], true) });
-        assert_eq!(cheia[1] >> 32, 0);
+    fn lista_curta_na_previa_nao_aplica_ajustes_de_peca_aos_componentes_do_corpo() {
+        let mut recursos = [1; 35];
+        recursos[32..].copy_from_slice(&[2, 3, 4]);
+        let ctx = montagem_completa(&recursos);
+        let dono = [0u64; 2];
+        let mut valores = [180000i32, 160000, 0];
+        let mut lista = [valores.as_mut_ptr() as u64, 3 | 3 << 32];
+        let ok = unsafe {
+            aplicar_deslocamentos_registrados(ctx.as_ptr() as usize, dono.as_ptr(), lista.as_mut_ptr().cast())
+        };
+        assert_eq!(ok, Some(()));
+        assert_eq!(lista[1], 3);
+        assert_eq!(valores, [180000, 160000, 0]);
+    }
+
+    #[test]
+    fn montagem_com_ajustes_por_recurso_preserva_lista_completa_e_recompoe_curta() {
+        static BLOCO: [AtomicU32; 2] = [AtomicU32::new(1), AtomicU32::new(1)];
+        let (dono, _retido) = registrar_dono(&BLOCO);
+        let recursos = [0xAC01, 0xAC01, 0xAC02, 0xAC03, 0xAC02];
+        let ctx = montagem_completa(&recursos);
+        for (n, esperado) in [(5, [4, 5, -3, 7, -3]), (2, [0, 0, -3, 0, -3])] {
+            let mut valores = [4i32, 5, 6, 7, 8];
+            let mut lista = [valores.as_mut_ptr() as u64, 5 | n << 32];
+            let ok = unsafe {
+                crate::aparencia::add_offset_override(dono[0], 9, recursos[2], -3);
+                let ok = aplicar_deslocamentos_registrados(
+                    ctx.as_ptr() as usize, dono.as_ptr(), lista.as_mut_ptr().cast(),
+                );
+                crate::aparencia::remove_offset_overrides(dono[0], 9);
+                ok
+            };
+            assert_eq!(ok, Some(()));
+            assert_eq!(lista[1], 5 | 5 << 32);
+            assert_eq!(valores, esperado);
+        }
+    }
+
+    #[test]
+    fn gancho_entrega_ajustes_registrados_sem_apagar_os_offsets_do_motor() {
+        use super::{computar_roupa_hook, GARMENT_OFFSETS_ENABLED, ORIG_COMPUTAR_ROUPA};
+        use std::sync::atomic::Ordering;
+
+        unsafe extern "C" fn original(
+            _: u64, _: *const u64, _: *mut u8, _: *const u64, _: u64, _: u64, _: u64, _: u64,
+        ) {}
+
+        let recursos = [0xB72_A1u64, 0xB72_A2, 0xB72_A3];
+        let contexto = contexto_de_roupa(&recursos);
+        let dados = [contexto.as_ptr() as u64, 0];
+        static BLOCO: [AtomicU32; 2] = [AtomicU32::new(1), AtomicU32::new(1)];
+        let (dono, _retido) = registrar_dono(&BLOCO);
+        let mut valores = [4i32, 8, 10];
+        let mut lista = [valores.as_mut_ptr() as u64, 3 | 2 << 32];
+        let gancho_anterior = ORIG_COMPUTAR_ROUPA.swap(original as *const () as u64, Ordering::AcqRel);
+        let flag_anterior = GARMENT_OFFSETS_ENABLED.swap(true, Ordering::AcqRel);
+        let mut lista_desligada = lista;
+        unsafe {
+            crate::aparencia::add_offset_override(dono[0], 1, recursos[1], -3);
+            crate::aparencia::add_offset_override(dono[0], 2, recursos[1], 70);
+            crate::aparencia::add_offset_override(dono[0], 1, recursos[1], 0);
+            crate::aparencia::add_offset_override(dono[0], 1, recursos[2], 0);
+            computar_roupa_hook(0, dono.as_ptr(), lista.as_mut_ptr().cast(), dados.as_ptr(), 0, 0, 0, 0);
+            GARMENT_OFFSETS_ENABLED.store(false, Ordering::Release);
+            computar_roupa_hook(0, dono.as_ptr(), lista_desligada.as_mut_ptr().cast(), dados.as_ptr(), 0, 0, 0, 0);
+            crate::aparencia::remove_offset_overrides(dono[0], 1);
+            crate::aparencia::remove_offset_overrides(dono[0], 2);
+        }
+        GARMENT_OFFSETS_ENABLED.store(flag_anterior, Ordering::Release);
+        ORIG_COMPUTAR_ROUPA.store(gancho_anterior, Ordering::Release);
+        assert_eq!((lista[1] >> 32, valores), (3, [4, -3, 0]));
+        assert_eq!(lista_desligada[1] >> 32, 0);
+    }
+
+    #[test]
+    fn so_aplica_ao_recurso_registrado_no_dono_atual() {
+        static BLOCO: [AtomicU32; 2] = [AtomicU32::new(1), AtomicU32::new(1)];
+        static BLOCO_NOVO: [AtomicU32; 2] = [AtomicU32::new(1), AtomicU32::new(1)];
+        let (dono, _retido) = registrar_dono(&BLOCO);
+        let novo_dono = [dono[0], BLOCO_NOVO.as_ptr() as u64];
+        let mut valores = [7i32];
+        let mut lista = [valores.as_mut_ptr() as u64, 1 | 1 << 32];
+        let anterior = lista;
+        let alvo = lista.as_mut_ptr().cast();
+        let recursos = [0xAA01];
+        let contexto = contexto_de_roupa(&recursos);
+        let montagem = contexto.as_ptr() as usize;
+        let resultados = unsafe {
+            crate::aparencia::add_offset_override(dono[0], 9, 0xAA02, 31);
+            let com_outro_recurso = aplicar_deslocamentos_registrados(montagem, dono.as_ptr(), alvo);
+            crate::aparencia::add_offset_override(dono[0], 9, recursos[0], 0);
+            let com_outro_dono = aplicar_deslocamentos_registrados(montagem, novo_dono.as_ptr(), alvo);
+            crate::aparencia::remove_offset_overrides(dono[0], 9);
+            let depois_de_remover = aplicar_deslocamentos_registrados(montagem, dono.as_ptr(), alvo);
+            (com_outro_recurso, com_outro_dono, depois_de_remover)
+        };
+        assert_eq!(resultados, (Some(()), Some(()), Some(())));
+        assert_eq!((lista, valores), (anterior, [7]));
+    }
+
+    #[test]
+    fn preserva_a_lista_quando_a_reserva_esta_indisponivel() {
+        static BLOCO: [AtomicU32; 2] = [AtomicU32::new(1), AtomicU32::new(1)];
+        let (dono, _retido) = registrar_dono(&BLOCO);
+        let recursos = [0xAA01, 0xAA02];
+        let contexto = contexto_de_roupa(&recursos);
+        let mut valores = [11i32];
+        let mut lista = [valores.as_mut_ptr() as u64, 1 | 1 << 32];
+        let anterior = lista;
+        let resultado = unsafe {
+            crate::aparencia::add_offset_override(dono[0], 9, recursos[1], 31);
+            let resultado = aplicar_deslocamentos_registrados(
+                contexto.as_ptr() as usize, dono.as_ptr(), lista.as_mut_ptr().cast(),
+            );
+            crate::aparencia::remove_offset_overrides(dono[0], 9);
+            resultado
+        };
+        assert_eq!(resultado, None);
+        assert_eq!((lista, valores), (anterior, [11]));
     }
 }
 

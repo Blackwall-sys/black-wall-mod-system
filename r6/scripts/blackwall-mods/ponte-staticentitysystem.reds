@@ -1,12 +1,3 @@
-// -----------------------------------------------------------------------------
-// StaticEntitySystem
-// -----------------------------------------------------------------------------
-//
-// O `StaticEntitySystem`, irmão do `DynamicEntitySystem`
-// com registro de tags PRÓPRIO (Static e Dynamic são estados independentes, nunca compartilhados). As tags são
-// bookkeeping do Rust (`Map<EntityID, Set<CName>>` e o espelho inverso); o spawn é pelo `EntitySpawner` do
-// motor. A API não tem `IsRestored` nem `DeleteTagged`, e eles não são inventados aqui. Os getters indexados (`Count()`+`ByIndex(i)`) são do BWMS, além dos arrays.
-
 public native class StaticEntitySystem extends IGameSystem {
     public native func IsReady() -> Bool
 
@@ -17,15 +8,12 @@ public native class StaticEntitySystem extends IGameSystem {
     public native func AssignTag(id: EntityID, tag: CName) -> Void
     public native func UnassignTag(id: EntityID, tag: CName) -> Void
 
-    // Getters indexados do BWMS, além dos arrays abaixo.
     public native func GetTaggedID(tag: CName) -> EntityID
     public native func GetTaggedCount(tag: CName) -> Int32
     public native func GetTaggedIDByIndex(tag: CName, index: Int32) -> EntityID
     public native func GetTagCount(id: EntityID) -> Int32
     public native func GetTagByIndex(id: EntityID, index: Int32) -> CName
 
-    // Spawn por template pelo EntitySpawner do motor (RuntimeSystemEntity), attach/detach, despawn (Dispose), arrays e
-    // operações por tag. Id transiente: nada vai pro save.
     public native func SpawnEntity(spec: ref<StaticEntitySpec>) -> EntityID
     public native func DespawnEntity(id: EntityID) -> Bool
     public native func AttachEntity(id: EntityID) -> Bool

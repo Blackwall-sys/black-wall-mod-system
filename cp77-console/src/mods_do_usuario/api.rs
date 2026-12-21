@@ -1169,7 +1169,7 @@ unsafe extern "C" fn api_prop_set_string(obj: *mut c_void, field: *const c_char,
     }
     let mut temp = [0u64; 4];
     let cs = temp.as_mut_ptr() as *mut u8;
-    crate::jogo::cstring::nova(cs, &CStr::from_ptr(texto).to_string_lossy());
+    if !crate::jogo::cstring::nova(cs, &CStr::from_ptr(texto).to_string_lossy()) { return false; }
     let ok = crate::rtti::type_assign(tipo, campo, cs as *const c_void);
     crate::jogo::cstring::destroi(cs);
     ok

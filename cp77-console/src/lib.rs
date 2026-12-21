@@ -138,37 +138,48 @@ pub(crate) fn game_base() -> usize {
 
 /// VM addr do binário (base 0x1_0000_0000) → endereço real em runtime.
 ///
-/// Os offsets estáticos do projeto são da build STEAM 2.5.0: no Steam, identidade. Fora do Steam 2.5.0 o `on_load` não instala gancho
-/// (`build_supported`); se algo chama o `rebase` mesmo assim, o endereço é traduzido pela tabela de assinaturas resolvida na imagem da memória
-/// (`enderecos`) e, sem tradução, volta nulo, que todo call-site trata como "não instala". Nunca o endereço Steam cru num binário de
-/// outro layout: em 2026-07-31 um vmaddr Steam no binário GOG caiu em bytes que pareciam um prólogo e o gancho corrompeu código real.
+/// Os endereços de referência são da Steam 2.5.0. A Steam 2.51 e o GOG 2.5.0 usam mapas próprios.
+/// Uma tradução ausente devolve nulo. O chamador precisa validar o resultado antes de converter
+/// em função, ou validar o conjunto completo de dependências antes de iniciar a operação.
 pub(crate) fn rebase(vmaddr: u64) -> *mut c_void {
     // Endereço fora da imagem (literal com dígito a mais, constante que não é endereço) vira nulo em vez de um salto pra lixo.
-    if vmaddr < bwms_primitives::enderecos::LINK_BASE || vmaddr >= enderecos::fim_da_imagem() {
+    let base_arquivo = bwms_primitives::enderecos::LINK_BASE;
+    let fim = enderecos::fim_da_imagem();
+    if vmaddr < base_arquivo || vmaddr >= fim {
         #[cfg(feature = "devtools")]
         REBASE_SEM_MAPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::log_dev!("[rebase] vmaddr {vmaddr:#x} fora da imagem do jogo -> SKIP (null)");
         return core::ptr::null_mut();
     }
-    // O teste `~/.bwms-hook-enderecos-teste` manda o Steam também pela tabela.
-    #[cfg(feature = "devtools")]
-    let steam_direto = game_build() == GameBuild::Steam && !enderecos::forcar_resolvedor();
-    #[cfg(not(feature = "devtools"))]
-    let steam_direto = game_build() == GameBuild::Steam;
-    let traduzido = if steam_direto {
-        Some(vmaddr)
-    } else if game_build() == GameBuild::Gog {
-        enderecos::traduzir_gog_25(vmaddr)
-    } else {
-        enderecos::traduzir(vmaddr)
+    if vmaddr == base_arquivo {
+        return game_base() as *mut c_void;
+    }
+    let traduzido = match game_build() {
+        // O teste de tradução no Steam 2.5.0 continua disponível no DEV.
+        #[cfg(feature = "devtools")]
+        GameBuild::Steam if enderecos::forcar_resolvedor() => enderecos::traduzir(vmaddr),
+        GameBuild::Steam => Some(vmaddr),
+        GameBuild::Steam251 => enderecos::traduzir_steam_251(vmaddr),
+        GameBuild::Gog => enderecos::traduzir_gog_25(vmaddr),
+        GameBuild::Unknown => None,
     };
-    let Some(v) = traduzido else {
+    let Some(v) = traduzido.filter(|v| (base_arquivo..fim).contains(v)) else {
         #[cfg(feature = "devtools")]
         REBASE_SEM_MAPA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         crate::log_dev!("[rebase] vmaddr {vmaddr:#x} sem tradução neste build -> SKIP (null)");
         return core::ptr::null_mut();
     };
-    (game_base() + (v - bwms_primitives::enderecos::LINK_BASE) as usize) as *mut c_void
+    (game_base() + (v - base_arquivo) as usize) as *mut c_void
+}
+
+#[cfg(test)]
+#[test]
+fn executavel_desconhecido_so_resolve_o_cabecalho() {
+    let cabecalho = bwms_primitives::enderecos::LINK_BASE;
+    assert_eq!(game_build(), GameBuild::Unknown);
+    assert_eq!(rebase(cabecalho) as usize, game_base());
+    assert!(rebase(cabecalho + 4).is_null());
+    assert!(rebase(crate::jogo::scripts::EXECUTOR_VM).is_null());
 }
 
 /// Endereço dentro da imagem do jogo convertido pra VM (o que o disassembly mostra); fora dela, devolve o valor cru.
@@ -188,47 +199,105 @@ pub(crate) fn un_rebase(ptr: *const c_void) -> u64 {
     (p - b) as u64 + bwms_primitives::enderecos::LINK_BASE
 }
 
-/// Qual build do jogo: `Steam` = o prólogo do executor está no vmaddr do Steam 2.5.0, o layout de todos os offsets do código; `Gog` = o
-/// prólogo está no vmaddr GOG 2.5.0 do executor (a mesma versão compilada à parte: os mesmos layouts, as funções em outra ordem, traduzidas
-/// pela tabela fixa `enderecos::traduzir_gog_25`). Qualquer outro binário (Epic, outra versão) desloca vmaddr e layouts, e é `Unknown`.
+/// Build do jogo, confirmada pelo UUID do executável e pelo prólogo do executor da loja.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GameBuild {
     Steam,
+    Steam251,
     Gog,
     Unknown,
 }
 
-/// Build detectado (cacheado), lido 1x no prólogo do executor.
+fn identidade_do_jogo() -> Option<(u32, [u8; 16])> {
+    use bwms_primitives::macho::{identidade_do_executavel, TAMANHO_DO_CABECALHO};
+    let base = game_base();
+    let mut cabecalho = [0; TAMANHO_DO_CABECALHO];
+    if !unsafe { crate::memoria::read_chunk(base, &mut cabecalho) } {
+        return None;
+    }
+    let comandos = u32::from_le_bytes(cabecalho[20..24].try_into().ok()?) as usize;
+    if comandos > 1024 * 1024 {
+        return None;
+    }
+    let mut macho = vec![0; TAMANHO_DO_CABECALHO + comandos];
+    if !unsafe { crate::memoria::read_chunk(base, &mut macho) } {
+        return None;
+    }
+    identidade_do_executavel(&macho)
+}
+
+/// Build detectado e cacheado antes de instalar os ganchos.
 pub(crate) fn game_build() -> GameBuild {
+    use bwms_primitives::macho::{build_conhecida, BuildConhecida};
     use std::sync::OnceLock;
     static BUILD: OnceLock<GameBuild> = OnceLock::new();
-    *BUILD.get_or_init(|| unsafe {
+    *BUILD.get_or_init(|| {
         let base = game_base();
-        let probe = |vm: u64| -> bool {
-            let p = (base + (vm - bwms_primitives::enderecos::LINK_BASE) as usize) as *const c_void;
-            crate::memoria::is_readable(p, 8) && (p as *const u64).read_unaligned() == crate::jogo::scripts::EXECUTOR_PROLOGO
+        let probe = |vm: u64| {
+            let addr = base + (vm - bwms_primitives::enderecos::LINK_BASE) as usize;
+            (unsafe { crate::memoria::read_u64(addr) }) == Some(crate::jogo::scripts::EXECUTOR_PROLOGO)
         };
-        let b = if probe(crate::jogo::scripts::EXECUTOR_VM) {
-            GameBuild::Steam
-        } else if enderecos::traduzir_gog_25(crate::jogo::scripts::EXECUTOR_VM).is_some_and(probe) {
-            GameBuild::Gog
-        } else {
-            GameBuild::Unknown
+        let b = match identidade_do_jogo().and_then(build_conhecida) {
+            Some(BuildConhecida::Steam) if probe(crate::jogo::scripts::EXECUTOR_VM) => GameBuild::Steam,
+            Some(BuildConhecida::Steam251)
+                if enderecos::traduzir_steam_251(crate::jogo::scripts::EXECUTOR_VM).is_some_and(probe)
+                    && conferir_impressao_steam_251(base) => GameBuild::Steam251,
+            Some(BuildConhecida::Gog) if enderecos::traduzir_gog_25(crate::jogo::scripts::EXECUTOR_VM).is_some_and(probe) => GameBuild::Gog,
+            _ => GameBuild::Unknown,
         };
         crate::log_dev!("[build] detectado: {b:?} (game_base={base:#x})");
         b
     })
 }
 
-/// Flag: `build_supported()` deu falso no `on_load` (nenhum gancho de endereço instalado). Sem leitor no crate.
+fn conferir_impressao_steam_251(base: usize) -> bool {
+    pontos_conferem_steam_251(|vm| {
+        let offset = vm.checked_sub(bwms_primitives::enderecos::LINK_BASE)?;
+        let alvo = base.checked_add(offset as usize)?;
+        unsafe { crate::memoria::read_u64(alvo) }
+    })
+}
+
+fn pontos_conferem_steam_251(ler: impl Fn(u64) -> Option<u64>) -> bool {
+    let mut pontos = 0;
+    for linha in enderecos::IMPRESSAO_STEAM_251.lines().filter(|linha| !linha.starts_with('#') && !linha.is_empty()) {
+        let Some((vm, bytes)) = linha.split_once(' ') else { return false };
+        let Ok(vm) = u64::from_str_radix(vm.trim_start_matches("0x"), 16) else { return false };
+        let Ok(bytes) = u64::from_str_radix(bytes, 16) else { return false };
+        if ler(vm) != Some(bytes.swap_bytes()) {
+            return false;
+        }
+        pontos += 1;
+    }
+    pontos == 25
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requer os binários originais Steam 2.51, Steam 2.5.0 e GOG 2.5.0"]
+fn impressao_steam_251_exige_os_bytes_da_build_exata() {
+    use bwms_primitives::enderecos::LINK_BASE;
+    let ler_em = |chave| std::fs::read(std::env::var(chave).expect("indique o executável de teste")).unwrap();
+    let novo = ler_em("BWMS_TESTE_STEAM_251");
+    let ler = |bytes: &[u8], vm: u64| {
+        let offset = vm.checked_sub(LINK_BASE)? as usize;
+        Some(u64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?))
+    };
+    assert!(pontos_conferem_steam_251(|vm| ler(&novo, vm)));
+    assert!(!pontos_conferem_steam_251(|vm| ler(&novo, vm).map(|v| if vm == 0x1033c60fc { v ^ 1 } else { v })));
+    for chave in ["BWMS_TESTE_STEAM_250", "BWMS_TESTE_GOG_250"] {
+        let outra = ler_em(chave);
+        assert!(!pontos_conferem_steam_251(|vm| ler(&outra, vm)));
+    }
+}
+
+/// Flag: build_supported() deu falso no `on_load` (nenhum gancho de endereço instalado). Sem leitor no crate.
 pub(crate) static BUILD_UNSUPPORTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// True no Steam 2.5.0 e no GOG 2.5.0: todos os layouts do código (frame 0xA8, POD 0x100, `ScriptClass` +0x28) são da 2.5.0, e um binário de
-/// outra versão com o endereço traduzido ainda leria struct errada. Fora deles o gate do `on_load` não instala nenhum gancho e o jogo boota
-/// vanilla.
+/// Builds com perfil nativo próprio e entrada verificada no executável.
 pub(crate) fn build_supported() -> bool {
-    matches!(game_build(), GameBuild::Steam | GameBuild::Gog)
+    matches!(game_build(), GameBuild::Steam | GameBuild::Gog | GameBuild::Steam251)
 }
 
 /// Quantos endereços o `rebase` não achou neste build (o veredito do teste de endereços lê).
@@ -584,13 +653,46 @@ fn marcar_ultimo_boot(passo: &str, acrescentar: bool) {
     };
 }
 
-/// A linha do gate no `bwms-ultimo-boot.txt`; na build não reconhecida, a base da imagem e os 8 bytes nos endereços do executor do Steam e do
+fn perfil_da_build() -> Option<bwms_primitives::macho::BuildConhecida> {
+    identidade_do_jogo().and_then(bwms_primitives::macho::build_conhecida)
+}
+
+fn abrir_sem_registro_dos_scripts() {
+    if !unsafe { inicio::boot::in_game() } {
+        return;
+    }
+    let Some(jogo) = arquivos_do_jogo::game_dir_from_dylib() else { return };
+    let cache = std::path::Path::new(&jogo).join("r6/cache");
+    match scripts::compilacao_no_lancamento::cache_sem_registro(&cache, perfil_da_build()) {
+        Ok(false) => {}
+        Ok(true) => marcar_ultimo_boot("Cache original reposto / Original script cache restored", true),
+        Err(erro) => {
+            encerrar_por_cache_incompativel(&erro.to_string());
+        }
+    }
+}
+
+fn encerrar_por_cache_incompativel(motivo: &str) -> ! {
+    let aviso = format!("BWMS: {motivo}. Repare o jogo pela loja / Verify or repair the game through its store.");
+    marcar_ultimo_boot(&aviso, true);
+    if let Some(jogo) = arquivos_do_jogo::game_dir_from_dylib() {
+        if let Err(erro) = mods_do_usuario::pasta_mods::gravar_relatorio_do_boot_interrompido(std::path::Path::new(&jogo), &aviso) {
+            marcar_ultimo_boot(&format!("Falha ao gravar o relatório de Mods / Failed to write the Mods report: {erro}"), true);
+        }
+    }
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{aviso}");
+    std::process::exit(1);
+}
+
+/// A linha do gate no `bwms-ultimo-boot.txt`; na build não reconhecida, o UUID, a base da imagem e os 8 bytes nos endereços do executor do Steam e do
 /// GOG 2.5.0 (o prólogo esperado é `EXECUTOR_PROLOGO`), o que separa "outra versão do jogo" de "imagem lida no lugar errado".
 fn linha_do_gate() -> String {
     let b = game_build();
     if build_supported() {
         return format!("gate: build {b:?}, BWMS ativo");
     }
+    let uuid = identidade_do_jogo().map_or_else(|| "ilegível".into(), |(_, uuid)| format!("{:032x}", u128::from_be_bytes(uuid)));
     let base = game_base();
     let ler = |vm: u64| -> String {
         let p = (base + (vm - bwms_primitives::enderecos::LINK_BASE) as usize) as *const c_void;
@@ -598,13 +700,34 @@ fn linha_do_gate() -> String {
     };
     let gog = enderecos::traduzir_gog_25(crate::jogo::scripts::EXECUTOR_VM).map_or_else(|| "sem tabela".into(), ler);
     format!(
-        "gate: build {b:?}, BWMS não ativou (base {base:#x}; executor Steam {}, GOG {gog}; esperado {:#018x})",
+        "gate: build {b:?}, BWMS não ativou (UUID {uuid}; base {base:#x}; executor Steam {}, GOG {gog}; esperado {:#018x})",
         ler(crate::jogo::scripts::EXECUTOR_VM),
         crate::jogo::scripts::EXECUTOR_PROLOGO
     )
 }
 
 extern "C" fn on_load() {
+    // O executável da suíte também carrega este construtor. Só o jogo deve
+    // consumir o marcador de tentativa e escrever os relatórios de boot.
+    if cfg!(test) {
+        return;
+    }
+    #[cfg(feature = "devtools")]
+    if std::env::var_os("BWMS_TESTE_SEM_REDE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if let Err(erro) = inicio::rede_de_teste::bloquear() {
+            eprintln!("Teste interrompido. {erro}");
+            std::process::exit(78);
+        }
+        eprintln!("BWMS TESTE: rede bloqueada, pid={}", std::process::id());
+    }
+    #[cfg(feature = "devtools")]
+    if std::env::var_os("BWMS_TESTE_MUDO").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        if let Err(erro) = inicio::audio_de_teste::silenciar() {
+            eprintln!("Teste interrompido. {erro}");
+            std::process::exit(78);
+        }
+        eprintln!("BWMS TESTE: áudio deste processo mudo, pid={}", std::process::id());
+    }
     marcar_ultimo_boot(&format!("BWMS {BWMS_VERSION} carregado"), false);
     let delay_ms = std::env::var("BWMS_BOOT_DELAY_MS")
         .ok()
@@ -633,13 +756,18 @@ extern "C" fn on_load() {
     relatorio_de_crash::write_crash_report_if_crashed(energia_anterior.as_deref());
     // GATE DE VERSÃO: fora do Steam e do GOG 2.5.0 (Epic, o jogo atualizado além da versão dos offsets) NÃO instala NENHUM gancho. Os offsets e os
     // layouts de struct do código são da 2.5.0; num binário de outro layout leem/escrevem memória errada → crash antes do menu. O executor
-    // aborta por prólogo, mas os outros ganchos sempre ligados (bind/getfn/register) não têm essa guarda. No público o resultado é só "BWMS não
-    // ativou, o jogo bootou vanilla".
+    // é conferido junto com a identidade da build; o cache também precisa ser seguro para abrir sem registro nativo.
     marcar_ultimo_boot("pré-gate ok", true);
     marcar_ultimo_boot(&linha_do_gate(), true);
     if !build_supported() {
         BUILD_UNSUPPORTED.store(true, Ordering::Relaxed);
-        crate::log_dev!("[build] RECUSADO: o binário não é o Steam nem o GOG 2.5.0 (detectado: {:?}) — BWMS não instala nenhum gancho, o jogo boota sem o BWMS.", game_build());
+        crate::log_dev!("[build] RECUSADO: o UUID ou os pontos de verificação da build foram recusados (detectado: {:?}) — BWMS não instala nenhum gancho.", game_build());
+        abrir_sem_registro_dos_scripts();
+        return;
+    }
+    if let Err(etapa) = unsafe { inicio::boot::instalar_registro_dos_scripts() } {
+        marcar_ultimo_boot(&format!("Falha / Failed: {etapa}"), true);
+        abrir_sem_registro_dos_scripts();
         return;
     }
     #[cfg(feature = "devlog")]
@@ -654,31 +782,28 @@ extern "C" fn on_load() {
     mods_do_usuario::pasta_mods::ler_no_boot();
     // Compila os `.reds` se algo mudou, antes de qualquer gancho: o motor só abre o `final.redscripts` no `baseEngineInit`, depois do
     // `main()`, e este construtor roda antes dele.
-    scripts::compilacao_no_lancamento::compilar_se_mudou();
+    if !scripts::compilacao_no_lancamento::compilar_se_mudou() {
+        encerrar_por_cache_incompativel("Cache de scripts incompatível. Veja o relatório em Mods / Incompatible script cache. See the report in Mods");
+    }
     // CPVR (dev): limpa o marcador .cpvr-ingame STALE de uma sessão anterior. Sem isso, o cpvr.js
     // O leitor externo antigo lia o marcador preso no startup → gameplayActive=true → captura no menu/boot → o boot
     // TRAVA na tela preta antes do menu. O cp77_tick recria o marcador só quando há player (gameplay).
     #[cfg(feature = "cpvr")]
     cpvr_clear_stale_ingame();
-    // F-B: instala a ponte do bind orchestrator JÁ AQUI (topo do on_load), o mais cedo possível —
-    // o bind do script (RedScriptsHost::Load → hook em `BIND_ORCH_VM`) roda muito cedo, antes
-    // do overlay/selfboot. É só patch de código (sem RTTI). Sem marcador: só não instala se o prólogo não casar.
-    unsafe { inicio::boot::install_bind_bridge() };
-    // F4 (Facade/CallbackSystem/Reflection): hook de produção no validador de classe nativa (RE 2026-07-12,
-    // ver inicio/boot.rs): forja a classe do BWMS que o validador visita, antes da original. Sem marcador.
-    unsafe { inicio::boot::install_class_validate_probe() };
     // Espelho do `ScriptBundle` — lê o bundle no `ScriptValidator::Validate` e guarda contagens e arquivo/linha das funções.
     unsafe { inicio::boot::install_script_validate_hook() };
     // F2d: a recarga dos scripts dos mods do mod.io dá endereço novo às funções de script; o BWMS esquece as que guardou.
     unsafe { inicio::boot::install_recarga_de_scripts_dos_mods() };
     // Aparência do record no spawn por template (patch sempre ligado).
     unsafe { aparencia::do_record::instalar() };
+    unsafe { aparencia::tags_herdadas::instalar() };
     // Stats novos de mod (enum, `statRecords` e os getters de faixa e flags sem o teto do jogo).
     unsafe { tweakdb::stats::instalar() };
     // F2d: a recarga do TweakDB que o motor faz ao instalar mod do mod.io com o jogo aberto reaplica os tweaks da sessão.
     unsafe { tweakdb::instalar_recarga() };
     // Sem o teto de 10 world widgets atualizando.
     unsafe { interface::ink_mundo::instalar() };
+    localizacao::iniciar_idioma_da_interface();
     // Overlay (janela in-game) — swizzle do present do Metal numa thread própria.
     terminal::overlay::start();
     // Self-boot do runtime (hook do executor). É a única porta, e fica depois do gate de versão acima: com
@@ -687,6 +812,10 @@ extern "C" fn on_load() {
     // Pasta `Mods/`: varre, regrava as tabelas de `red4ext/` com os `.xl` dela e grava o relatório. Antes do gancho do `InitializeArchives`
     // (que carrega os `.archive` desta varredura) e de quem lê as tabelas (o `PostLoad` de setor abaixo e a carga do 1º tick).
     mods_do_usuario::pasta_mods::preparar_no_boot();
+    // O motor já pode pedir recursos de factories com preload antes do primeiro tick do BWMS.
+    if let Some(red4) = dylib_dir() {
+        mods_do_usuario::pipeline::carregar_redirecionamentos(std::path::Path::new(&red4), false);
+    }
     // Injeção de archive arbitrário (rota B) + `RegisterArchive`/`RegisterDir` da fachada de recursos: instala o hook no
     // InitializeArchives AQUI, no `on_load` SÍNCRONO (thread principal, na carga pelo dyld, mais cedo possível — ANTES do
     // InitializeArchives/LoadGlobs do boot). Instalar hook de CÓDIGO da nossa thread de heartbeat NÃO
@@ -745,6 +874,9 @@ extern "C" fn on_load() {
     #[cfg(feature = "devtools")] unsafe { crate::selftest::instalar() };
     // Offsets de roupa vazios com `DisableGarmentOffsets`, o padrão.
     unsafe { crate::roupas_e_armas::install_offsets_de_roupa() };
+    mods_do_usuario::guarda_roupa::relatar();
+    unsafe { crate::roupas_e_armas::calcados::instalar() };
+    unsafe { crate::roupas_e_armas::slots_de_anexo::instalar() };
     // HEARTBEAT de boot (diagnóstico do early-stick intermitente): thread que loga a cada 2s ONDE o boot
     // está, até chegar na gameplay. Se travar, a ÚLTIMA linha [hb] crava o ponto exato (t + fase). Custo ~0,
     // só loga no build dev (devlog). Para no player (gameplay) ou no cap ~30min.
@@ -822,12 +954,13 @@ extern "C" fn on_load() {
                 crate::log_dev!("[hb] t={t}s eng={eng} seen_eng={seen_eng} phase={phase}{spur} (esperando gameplay)");
             }
             last = (eng, seen_eng, phase);
-            // Canal pré-gameplay (só `ping`, do ferramental de dev): prefixo `[hb-early]` pra nunca confundir com o canal pós-gameplay.
+            // Canal pré-gameplay do DEV. As provas do overlay chegam à fila do próprio render sem passar pelo AppKit.
             #[cfg(feature = "devtools")]
             if let Ok(cmd) = std::fs::read_to_string("/tmp/cp77-cmd.txt") {
                 let cmd = cmd.trim().to_string();
                 let consumed = match cmd.as_str() {
                     "ping" => { crate::log_dev!("[hb-early] pong (t={t}s, pré-gameplay)"); true }
+                    _ if dev_mode() && !inicio::boot::PHASE_REACHED_5.load(Ordering::Relaxed) => comando_visual_dev(&cmd),
                     _ => false,
                 };
                 if consumed {
@@ -973,7 +1106,6 @@ static CURRENT_PLAYER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CURRENT_TX: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// Algum player já foi capturado no processo. Para quem separa "boot" de "depois do 1º player" (o Bink): o `CURRENT_PLAYER` nulo da troca de
 /// mundo não é boot.
-static PLAYER_JA_VISTO: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn registry() -> Option<&'static rtti::Registry> {
     REG.get().map(|s| &s.0)
@@ -982,13 +1114,7 @@ pub(crate) fn current_player() -> *mut c_void {
     CURRENT_PLAYER.load(Ordering::Relaxed)
 }
 pub(crate) fn set_current_player(p: *mut c_void) {
-    if !p.is_null() {
-        PLAYER_JA_VISTO.store(true, Ordering::Relaxed);
-    }
     CURRENT_PLAYER.store(p, Ordering::Relaxed);
-}
-pub(crate) fn player_ja_visto() -> bool {
-    PLAYER_JA_VISTO.load(Ordering::Relaxed)
 }
 pub(crate) fn set_current_tx(t: *mut c_void) {
     CURRENT_TX.store(t, Ordering::Relaxed);
@@ -1000,6 +1126,40 @@ pub(crate) fn current_tx() -> *mut c_void {
 /// Heartbeat do runtime: o cp77_tick incrementa todo tick (dentro do executor) só
 /// quando há player/tx vivos. O badge do overlay lê isso → mostra "ativo" sem spam.
 static TICKS: AtomicU64 = AtomicU64::new(0);
+
+// O menu em segundo plano pode levar mais de 20 s para produzir 300 ticks.
+// A contagem de cada prazo começa depois do grupo anterior, nunca junto dos dois grupos.
+fn etapa_da_sessao_pronta(tick: u64, alvo: u64, espera_no_menu: Option<u64>, limite_s: u64) -> bool {
+    tick >= alvo || espera_no_menu.is_some_and(|s| s >= limite_s)
+}
+
+fn espera_no_menu(inicio: &std::sync::OnceLock<std::time::Instant>) -> Option<u64> {
+    if inicio::boot::PHASE5_AT.get().is_some() || inicio::boot::exec_nested()
+        || inicio::boot::repouso_da_alavanca().is_none() || inicio::natives::ordem_no_menu() != inicio::natives::OrdemNoMenu::Aberta
+    {
+        return None;
+    }
+    Some(inicio.get()?.elapsed().as_secs())
+}
+
+#[test]
+fn menu_lento_separa_os_eventos_dos_tweaks_antes_do_limite_da_alavanca() {
+    // Doze ticks por segundo levam 25 s até o tick 300, além do prazo de 20 s do boot.
+    assert!(!etapa_da_sessao_pronta(60, 180, Some(5), 6));
+    assert!(etapa_da_sessao_pronta(72, 180, Some(6), 6));
+    let alvo_tweaks = 72 + 120;
+    assert!(!etapa_da_sessao_pronta(72, alvo_tweaks, Some(0), 4));
+    assert!(!etapa_da_sessao_pronta(108, alvo_tweaks, Some(3), 4));
+    assert!(etapa_da_sessao_pronta(120, alvo_tweaks, Some(4), 4));
+}
+
+#[test]
+fn sem_menu_em_repouso_os_tweaks_aguardam_os_ticks_completos() {
+    assert!(!etapa_da_sessao_pronta(179, 180, None, 6));
+    assert!(etapa_da_sessao_pronta(180, 180, Some(2), 6));
+    assert!(!etapa_da_sessao_pronta(299, 300, None, 4));
+    assert!(etapa_da_sessao_pronta(300, 300, None, 4));
+}
 
 // ---- registry de status por mod (badge colorido) --------------------------------
 
@@ -1030,7 +1190,7 @@ impl Drop for TickGuard {
 }
 
 /// Versão do BWMS — escrita no splash de boot. Bumpar a cada release pro Nexus.
-pub const BWMS_VERSION: &str = "0.1.5b";
+pub const BWMS_VERSION: &str = "0.1.5c";
 
 /// Chamado de dentro do hook do executor (`inicio::boot::exec_replacement`) a cada `TICK_EVERY` chamadas, na thread que fez a chamada: na
 /// prática um worker `redDispatcherN`, não a GameThread (`proofs/20260912-boot108-crash-a51f-tick-class-of.ips`). Chamar a VM vale por estar
@@ -1045,6 +1205,9 @@ pub extern "C" fn cp77_tick() {
         return;
     }
     let _tg = TickGuard;
+    arquivos_do_jogo::avisos_de_patch_app_tick();
+    mods_do_usuario::publicar_requisitos_tick();
+    terminal::overlay::publicar_diagnostico_tick();
     // As filas de tecla do AppKit esvaziam aqui, uma vez por tick, acima das saídas sem registry e sem
     // player. O overlay enfileira em menu, load e gameplay, com ou sem ouvinte; sem este ponto a fila retém as 64 teclas
     // mais velhas e um ouvinte de `Input/Key` registrado depois recebe todas num tick só. Toda saída antecipada descarta
@@ -1065,6 +1228,7 @@ pub extern "C" fn cp77_tick() {
     // Mode (CPU/GPU throttled -> acumulado do watchdog estoura o budget default de 120s). Roda
     // SEMPRE, todo tick, incondicional (não é diagnóstico) — ver inicio::boot::neutralize_engine_watchdog.
     inicio::boot::neutralize_engine_watchdog();
+    tarefas::fechar_filas_sem_dono();
     if REG.get().is_none() {
         if let Some(r) = unsafe { rtti::Registry::obtain() } {
             let _ = REG.set(SendReg(r));
@@ -1077,6 +1241,7 @@ pub extern "C" fn cp77_tick() {
     // F-B: re-tenta registrar as nativas do BWMS se o selfboot pegou o RTTI cedo demais
     // (idempotente via REGISTERED). Garante BlackwallPing no RTTI p/ o bind do redscript.
     unsafe { crate::register::register_all() };
+    interface::spawn_de_widget::despachar_spawns_assincronos();
     // TweakDB runtime: dump observe-only do singleton (gated ~/.bwms-tdbdump) p/ confirmar
     // o records-map in-vivo antes de registrar record novo (PASSO 0 do clone-runtime).
     unsafe { crate::tweakdb::dump_once_if_marked() };
@@ -1228,7 +1393,9 @@ pub extern "C" fn cp77_tick() {
         // fila-de-eventos do motor que os 4 `fire_event_args` já ocupam. Ver memória
         // `bwms-t82s-crash-vs-887pct-hang` (Atualização 10).
         static PENDING_SESSION_PHASE_AT: AtomicU64 = AtomicU64::new(0); // tick-alvo p/ o scan de tweaks; 0 = nada pendente
-        const SESSION_PHASE_EXTRA_DELAY_TICKS: u64 = 120; // ~2-4s DEPOIS dos 4 eventos (soma a HANDLE_EVENTS_DELAY_TICKS)
+        const SESSION_PHASE_EXTRA_DELAY_TICKS: u64 = 120;
+        static INICIO_DA_PRESENCA: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static FIM_DOS_EVENTOS: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         // Presença latcha: o player e o tx nulos da troca de mundo (`inicio::boot::trocar_de_mundo`) não são despawn. Disparar o ramo do
         // despawn ali poria `call_func` de ouvinte e `Entity/Detach` com o puppet do mundo que sai (`LAST_ENTITY_PTR`) dentro da carga.
         let present = PLAYER_PRESENT.load(Ordering::Relaxed) || (!player.is_null() && !tx.is_null());
@@ -1259,17 +1426,11 @@ pub extern "C" fn cp77_tick() {
                 // NÃO dispara Session/Start/Entity/Attach aqui — agenda pra N ticks depois (bloco
                 // fora do `if`, abaixo), fora da janela de flood do save-load real.
                 let target = TICKS.load(Ordering::Relaxed) + HANDLE_EVENTS_DELAY_TICKS;
+                INICIO_DA_PRESENCA.get_or_init(std::time::Instant::now);
                 PENDING_HANDLE_EVENTS_AT.store(target, Ordering::Relaxed);
                 crate::log_dev!(
-                    "[cbs] Session/Start+Entity/Attach AGENDADOS pra tick>={target} (delay anti-crash, atual={})",
+                    "[cbs] Session/Start+Entity/Attach agendados para o tick {target} ou 6 s no menu (atual={})",
                     TICKS.load(Ordering::Relaxed)
-                );
-                // session_phase (scan de tweaks) agendado num tick DEPOIS dos 4 eventos acima —
-                // ver comentário de `SESSION_PHASE_EXTRA_DELAY_TICKS` acima.
-                let sp_target = target + SESSION_PHASE_EXTRA_DELAY_TICKS;
-                PENDING_SESSION_PHASE_AT.store(sp_target, Ordering::Relaxed);
-                crate::log_dev!(
-                    "[cbs] session_phase (scan de tweaks) AGENDADO pra tick>={sp_target} (separado dos 4 eventos, +{SESSION_PHASE_EXTRA_DELAY_TICKS} ticks)"
                 );
             } else {
                 // Despawn/End: sem o padrão de flood conhecido (mundo saindo, não entrando) — mantém
@@ -1303,7 +1464,9 @@ pub extern "C" fn cp77_tick() {
         // que armou o alvo). Guarda `PLAYER_PRESENT` pra não disparar se o player já saiu de novo.
         let pending = PENDING_HANDLE_EVENTS_AT.load(Ordering::Relaxed);
         // Com o player nulo da troca de mundo o disparo espera o puppet novo: o `Entity/Assemble` levaria a entidade nula.
-        if pending != 0 && TICKS.load(Ordering::Relaxed) >= pending && !player.is_null() {
+        if pending != 0 && !player.is_null() && !tx.is_null()
+            && etapa_da_sessao_pronta(ticks(), pending, espera_no_menu(&INICIO_DA_PRESENCA), 6)
+        {
             PENDING_HANDLE_EVENTS_AT.store(0, Ordering::Relaxed);
             if PLAYER_PRESENT.load(Ordering::Relaxed) && present {
                 // Controller de sessão: "Session/Start" (nome REAL,
@@ -1313,7 +1476,7 @@ pub extern "C" fn cp77_tick() {
                 // Reserva do `Session/Start`: desliga na 1ª entrega do `OnGamePrepared` do jogo (`inicio::sessao_do_jogo`).
                 if inicio::sessao_do_jogo::pela_reserva(inicio::sessao_do_jogo::INICIO_DA_SESSAO, "Session/Start") {
                 let n2 = unsafe { inicio::natives::disparar_evento_de_sessao("Session/Start", false, true) };
-                crate::veredito_dev!("[sessao-reserva] Session/Start (atrasado {HANDLE_EVENTS_DELAY_TICKS} ticks) → {n2} callback(s)");
+                crate::veredito_dev!("[sessao-reserva] Session/Start → {n2} callback(s)");
                 }
                 // Construtor de entidade (2026-07-24): "Entity/Assemble" (nome REAL)
                 // — achado da investigação paralela: carrega o MESMO
@@ -1328,35 +1491,33 @@ pub extern "C" fn cp77_tick() {
                 // A pergunta barata vem antes do trabalho caro.
                 if tipos_do_motor::tem_ouvinte("Entity/Assemble") {
                     let n0 = unsafe { entidades::disparar_evento_de_entidade("Entity/Assemble", player) };
-                    crate::log_dev!("[cbs] Entity/Assemble (EntityLifecycleEvent real, atrasado {HANDLE_EVENTS_DELAY_TICKS} ticks) → {n0} callback(s)");
+                    crate::log_dev!("[cbs] Entity/Assemble (EntityLifecycleEvent real) → {n0} callback(s)");
                 }
                 // Controller de entidade: "Entity/Attach" (nome REAL) com
                 // `EntityLifecycleEvent` real (`GetEntity()->ref<Entity>`, "raw"/sem dono).
                 // Com o hook do `Attach` no ar, o `Entity/Attach` do player já sai dele; aqui repetiria.
                 if let Some(ev) = entidades::evento_do_player(present, player, entidades::HOOKS_DO_CICLO_NO_AR.load(Ordering::Relaxed), tipos_do_motor::tem_ouvinte) {
                     let n3 = unsafe { entidades::disparar_evento_de_entidade(ev, player) };
-                    crate::log_dev!("[cbs] {ev} (EntityLifecycleEvent real, atrasado {HANDLE_EVENTS_DELAY_TICKS} ticks) → {n3} callback(s)");
+                    crate::log_dev!("[cbs] {ev} (EntityLifecycleEvent real) → {n3} callback(s)");
                 }
-                // `Component/Toggle` sai só do `IComponent::Toggle` de verdade (hooks instalados pelo `RegisterCallback`);
-                // o disparo com o 1º componente do player que vivia aqui entregava o evento sem toggle nenhum.
+                FIM_DOS_EVENTOS.get_or_init(std::time::Instant::now);
+                PENDING_SESSION_PHASE_AT.store(ticks() + SESSION_PHASE_EXTRA_DELAY_TICKS, Ordering::Relaxed);
+                crate::log_dev!("[cbs] eventos concluídos no tick {}, t={}s", ticks(), inicio::boot::boot_elapsed_secs());
             }
         }
         // session_phase (scan de tweaks/GetAllTypes) — tick-alvo PRÓPRIO, separado dos 4 eventos
         // acima (ver `SESSION_PHASE_EXTRA_DELAY_TICKS`).
         let sp_pending = PENDING_SESSION_PHASE_AT.load(Ordering::Relaxed);
-        if sp_pending != 0 && TICKS.load(Ordering::Relaxed) >= sp_pending {
+        if sp_pending != 0 && !player.is_null() && !tx.is_null()
+            && etapa_da_sessao_pronta(ticks(), sp_pending, espera_no_menu(&FIM_DOS_EVENTOS), 4)
+        {
             PENDING_SESSION_PHASE_AT.store(0, Ordering::Relaxed);
-            if PLAYER_PRESENT.load(Ordering::Relaxed) && present {
-                // Pipeline de tweaks no Session/Start: ScriptableTweak dispatch + YAML auto-apply dos mods.
-                if let Some(reg) = unsafe { rtti::Registry::obtain() } {
-                    unsafe { mods_do_usuario::pipeline::session_phase(&reg) };
-                }
-            }
+            crate::log_dev!("[cbs] arquivos de tweak no tick {}, t={}s", ticks(), inicio::boot::boot_elapsed_secs());
+            unsafe { mods_do_usuario::pipeline::session_phase(reg) };
         }
     }
-    // Eventos de ciclo de vida: onOverlayOpen/onOverlayClose — a borda é sinalizada na thread do render
-    // (overlay.rs::desenhar_terminal, via presentDrawable) e consumida AQUI (cp77_tick, dentro do executor) pra
-    // disparar o fire_event com segurança (chamar a VM fora do executor é arriscado). Roda ANTES
+    // A captura do terminal sinaliza onOverlayOpen/onOverlayClose. Consome as bordas no executor
+    // para chamar os scripts na thread do jogo. Roda ANTES
     // do gate de player (o overlay abre/fecha tanto no menu quanto em gameplay).
     if terminal::overlay::OVERLAY_OPEN_EDGE.swap(false, Ordering::Relaxed) {
         let n = unsafe { tipos_do_motor::fire_event("Overlay/Open") };
@@ -1385,12 +1546,12 @@ pub extern "C" fn cp77_tick() {
     unsafe { corpo_e_rosto::drain_customization_edges() };
     // `Session/Ready` dos spawns do jogador contados pelo hook, no mundo do menu também (antes do gate de player).
     unsafe { inicio::natives::session_ready_tick() };
-    // Estado do VR pro painel: o transporte carimba um arquivo quando um headset está em sessão.
-    // A cada ~32 ticks (~1 s) — é o que a aba precisa pra acender e apagar sozinha.
+    // A cada ~32 ticks (~1 s), atualiza o painel de VR e recolhe o estado de aparência sem dono.
     {
         static VOLTAS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if crate::tempo::a_cada(VOLTAS.fetch_add(1, Ordering::Relaxed), 32) {
             crate::vr::painel::atualizar_do_transporte();
+            crate::aparencia::vida_util::limpar_donos_expirados();
         }
         // Mãos e cabeça só são lidas com headset em sessão: sem VR, isto é zero I/O por tick.
         #[cfg(feature = "cpvr")]
@@ -1413,9 +1574,11 @@ pub extern "C" fn cp77_tick() {
     #[cfg(feature = "devtools")] crate::scripts::tradutor_de_bytecode::teste_do_vigia_tick();
     // Bytes dos pedaços nativos do 2.5 (`Item:Controller`, anexar árvore, `OnInputKey`): veredito no menu e na gameplay.
     #[cfg(feature = "devtools")] crate::jogo::interface::bytes_nativos_tick(!player.is_null() && !tx.is_null());
-    // A alavanca d4=2 adiada pelo `OnApply` do menu sai aqui (ele termina no bloco do `OnApply`, mais abaixo; ela sai no tick seguinte).
-    // Antes do gate de player: o teto da espera não pode depender de haver jogador do menu.
+    // A espera de repouso e a alavanca adiada pelo `OnApply` avançam mesmo sem uma nova leitura da fase pelo jogo.
+    // Antes do gate de player: a espera não depende de haver jogador do menu.
     unsafe { inicio::natives::ordem_tick() };
+    // Os tokens dos .app já podem ficar prontos no menu e durante a carga do save.
+    crate::aparencia::cargas_de_definicao_tick();
     if player.is_null() || tx.is_null() {
         return;
     }
@@ -1586,13 +1749,9 @@ pub extern "C" fn cp77_tick() {
         // v4 (2026-09-11, hipótese em teste): nunca com o executor aninhado. `call_func` síncrono no meio de uma execução em voo é o
         // mecanismo já provado do crash do `equiponce`, e o canal do tick usa o mesmo guard; o `OnApply` rodava sem ele (boot 43b caiu
         // 30–45 s depois). Aninhado, tenta de novo no próximo tick.
-        let livre = !SCRIPTABLE_TWEAKS_DISPARADOS.load(Ordering::Relaxed)
-            && !inicio::boot::exec_nested()
-            && crate::tweakdb::arquivos_em_aplicacao() == 0;
+        let livre = !SCRIPTABLE_TWEAKS_DISPARADOS.load(Ordering::Relaxed) && unsafe { mods_do_usuario::pipeline::onapply_pronto() };
         let no_menu = livre
             && inicio::boot::PHASE5_AT.get().is_none()
-            && mods_do_usuario::pipeline::arquivos_da_sessao_aplicados()
-            && unsafe { crate::tweakdb::carregado() }
             // Por último: só começa com a engagement em repouso e sem alavanca, e a alavanca espera ele (`natives::OrdemNoMenu`).
             && unsafe { inicio::natives::onapply_no_menu_comecar() };
         let em_gameplay = livre
@@ -1673,8 +1832,6 @@ pub extern "C" fn cp77_tick() {
     unsafe { crate::npcs::dynent_despachar() };
     // Entidades estáticas descartadas que chegaram ao status 7 saem do registry e têm o handle solto.
     unsafe { crate::entidades::statent_tick() };
-    // Carga do `compiledData` das definições dos `.app` de patch.
-    crate::aparencia::cargas_de_definicao_tick();
     // Telas de mods de terceiro (comando `telasmod`): nada sem pedido; daqui sai o agendamento de cada passo no DelaySystem
     // e a leitura do retorno, e o passo roda no `Call`, chamado pelo motor (a thread do `Call` é [UNCONFIRMED]).
     #[cfg(feature = "devtools")] crate::interface::teste_telas_de_mod::tick();
@@ -2160,6 +2317,41 @@ mod inksystem_shape_tests {
 /// porque os `rettest*` saem de um `match` próprio.
 const TOTAL_DE_COMANDOS: usize = if cfg!(feature = "devtools") { 206 } else { 34 };
 
+fn alternar_overlay() {
+    let now = !terminal::overlay::is_shown();
+    terminal::overlay::set_shown(now);
+    crate::veredito_dev!("[overlaytoggle] SHOW agora={now}");
+}
+
+/// Comandos que só usam o estado do BWMS e a fila do render, sem depender de jogador, RTTI ou foco.
+#[cfg(feature = "devtools")]
+fn comando_visual_dev(cmd: &str) -> bool {
+    if cmd.contains(['\r', '\n']) {
+        return false;
+    }
+    if cmd == "overlaytoggle" {
+        alternar_overlay();
+    } else if let Some(args) = cmd.strip_prefix("termclique ") {
+        terminal::overlay::pedir_clique(args);
+    } else if let Some(rotulo) = cmd.strip_prefix("termonde ") {
+        terminal::overlay::pedir_onde(rotulo);
+    } else if cmd == "modslista" {
+        crate::veredito_dev!("{}", crate::mods_do_usuario::lista_dos_mods::veredito());
+    } else {
+        return false;
+    }
+    true
+}
+
+#[cfg(all(test, feature = "devtools"))]
+#[test]
+fn canal_visual_no_menu_deixa_comandos_do_motor_para_gameplay() {
+    for cmd in ["focusgame", "presskey 49", "give Items.money 10", "callf Algo", "termonde Mods\nfocusgame"] {
+        assert!(!comando_visual_dev(cmd), "{cmd:?}");
+    }
+    assert!(comando_visual_dev("modslista"));
+}
+
 /// O terminal do mod. Vai no build PÚBLICO com todos os comandos que respondem ao usuário ou mexem no jogo: digitar
 /// ali e receber o que se pediu é o produto, não ferramenta interna. O que sai do build público é o
 /// instrumental de DESCOBERTA — o `selftest`, as sondas, os marcadores que usamos pra achar gap, os
@@ -2305,21 +2497,13 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
     // Eventos de ciclo de vida: força o toggle do overlay (sem HID) — o cp77_tick do próximo tick
     // dispara onOverlayOpen/Close pela borda real (mesmo caminho que o backtick real usa).
     if cmd == "overlaytoggle" {
-        let now = !terminal::overlay::is_shown();
-        terminal::overlay::set_shown(now);
-        crate::log_dev!("[overlaytoggle] SHOW agora={now}");
+        alternar_overlay();
         return;
     }
     // Clique e procura de dev no terminal aberto, sem evento de sistema: o render atende um pedido por vez e o veredito sai em
     // `[terminal-clique]`/`[terminal-onde]` (`terminal::overlay::pedir_clique`).
     #[cfg(feature = "devtools")]
-    if let Some(args) = cmd.strip_prefix("termclique ") {
-        terminal::overlay::pedir_clique(args);
-        return;
-    }
-    #[cfg(feature = "devtools")]
-    if let Some(rotulo) = cmd.strip_prefix("termonde ") {
-        terminal::overlay::pedir_onde(rotulo);
+    if comando_visual_dev(cmd) {
         return;
     }
     // Player, agendamento e veículo: chama a extensão REAL `DelaySystem.DelayEvent`.
@@ -3136,7 +3320,12 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
                 return;
             }
             crate::log_dev!("[equiprawv3] chamando 0x102445e8c direto via transmute...");
-            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(0x1_0244_5e8cu64));
+            let endereco = crate::rebase(0x1_0244_5e8c);
+            if endereco.is_null() {
+                crate::log_dev!("[equipraw] chamada indisponível nesta build");
+                return;
+            }
+            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
             tf(es_ptr, req_ptr);
             crate::log_dev!("[equiprawv3] transmute retornou — ZERO CRASH, via completa!");
         }
@@ -3226,7 +3415,12 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
             // escrita de 8 bytes, offset fixo (não resolvível via RTTI — não é propriedade refletida).
             (req_ptr as *mut u8).add(0x40).cast::<*mut c_void>().write_unaligned(es_ptr);
             crate::log_dev!("[equiprawv4] req+0x40={es_ptr:p} (fix do campo interno não-refletido) — req montado, chamando 0x102445e8c direto...");
-            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(0x1_0244_5e8cu64));
+            let endereco = crate::rebase(0x1_0244_5e8c);
+            if endereco.is_null() {
+                crate::log_dev!("[equipraw] chamada indisponível nesta build");
+                return;
+            }
+            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
             tf(es_ptr, req_ptr);
             crate::log_dev!("[equiprawv4] transmute retornou — ZERO CRASH, via completa!");
         }
@@ -3321,7 +3515,12 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
                 "[equiprawv5] frame montado (fr={:p} bc={:p} locals={:p} cprop={:p} itype={:p}) — chamando 0x102445e8c(es_ptr, &frame)...",
                 fr.as_ptr(), bc.as_ptr(), locals.as_ptr(), cprop.as_ptr(), itype
             );
-            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(0x1_0244_5e8cu64));
+            let endereco = crate::rebase(0x1_0244_5e8c);
+            if endereco.is_null() {
+                crate::log_dev!("[equipraw] chamada indisponível nesta build");
+                return;
+            }
+            let tf: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
             tf(es_ptr, fr.as_mut_ptr() as *mut c_void);
             crate::log_dev!("[equiprawv5] transmute retornou — ZERO CRASH, via completa (frame real)!");
         }
@@ -3452,7 +3651,12 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
                 return;
             }
             crate::log_dev!("[equiprawv2] chamando 0x102445e8c direto via transmute, DIRETO de run_cmd (zero aninhamento)");
-            let f: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(crate::rebase(0x1_0244_5e8cu64));
+            let endereco = crate::rebase(0x1_0244_5e8c);
+            if endereco.is_null() {
+                crate::log_dev!("[equipraw] chamada indisponível nesta build");
+                return;
+            }
+            let f: extern "C" fn(*mut c_void, *mut c_void) = std::mem::transmute(endereco);
             f(es_ptr, req_ptr);
             crate::log_dev!("[equiprawv2] transmute retornou — zero crash até aqui!");
         }
@@ -3575,9 +3779,12 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
             crate::resposta!("'{cmd}' falhou: precisa do V em gameplay. Tente de novo com o jogo carregado, fora do menu.");
         }
     };
-    let pts = |member: &str, n: &str| {
-        let q = n.parse().unwrap_or(1);
+    let pts = |member: &str, q: u32| {
         act("enviado", unsafe { status_do_personagem::add_points(reg, player, q, member) });
+    };
+    let quantidade = match quantidade_do_comando(&parts) {
+        Ok(q) => q,
+        Err(motivo) => return crate::resposta!("{motivo}"),
     };
     let ajuda = |assunto: &str| {
         for linha in crate::terminal::catalogo::ajuda(assunto, TOTAL_DE_COMANDOS).lines() {
@@ -3588,11 +3795,11 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
         // Primeiro comando do terminal: comando sem índice é o mesmo que nenhum.
         ["ajuda"] | ["help"] | ["?"] => return ajuda(""),
         ["ajuda", assunto] | ["help", assunto] => return ajuda(assunto),
-        ["attrs", n] => return pts("Attribute", n),
-        ["perks", n] => return pts("Primary", n),
-        ["relic", n] => return pts("Espionage", n),
-        ["level", n] => {
-            return act("enviado", unsafe { status_do_personagem::level(reg, player, n.parse().unwrap_or(1)) })
+        ["attrs", _] => return pts("Attribute", quantidade),
+        ["perks", _] => return pts("Primary", quantidade),
+        ["relic", _] => return pts("Espionage", quantidade),
+        ["level", _] => {
+            return act("enviado", unsafe { status_do_personagem::level(reg, player, quantidade) })
         }
         ["godmode"] | ["god"] => return act("ON", unsafe { status_do_personagem::godmode(reg, player, true) }),
         ["godmode", "off"] | ["god", "off"] => {
@@ -3721,6 +3928,13 @@ fn run_cmd(reg: &rtti::Registry, player: *mut c_void, tx: *mut c_void, cmd: &str
         #[cfg(feature = "devtools")]
         ["inkgetbaseline"] => {
             crate::selftest::inkget_baseline();
+            return;
+        }
+        #[cfg(feature = "devtools")]
+        ["modsettingsscan"] => {
+            if let Err(erro) = crate::scripts::configuracoes_de_mod::registrar_no_log() {
+                crate::log_dev!("[modsettings] {erro}");
+            }
             return;
         }
         #[cfg(feature = "devtools")]
@@ -5586,11 +5800,9 @@ slot0x30==worldStreamingSector::PostLoad: {batem} -> {amostra:?}");
     }
     let r = unsafe {
         match parts.as_slice() {
-            ["money", n] => roupas_e_armas::give(reg, player, tx, "Items.money", n.parse().unwrap_or(1)),
-            ["give", name] => roupas_e_armas::give(reg, player, tx, name, 1),
-            ["give", name, n] => roupas_e_armas::give(reg, player, tx, name, n.parse().unwrap_or(1)),
-            ["remove", name] => roupas_e_armas::remove(reg, player, tx, name, 1),
-            ["remove", name, n] => roupas_e_armas::remove(reg, player, tx, name, n.parse().unwrap_or(1)),
+            ["money", _] => roupas_e_armas::give(reg, player, tx, "Items.money", quantidade),
+            ["give", name] | ["give", name, _] => roupas_e_armas::give(reg, player, tx, name, quantidade),
+            ["remove", name] | ["remove", name, _] => roupas_e_armas::remove(reg, player, tx, name, quantidade),
             // `spawnsub <tdbid-or-path> [x y z]` via `CompanionSystem.SpawnSubcharacterOnPosition` (ver
             // `entidades::spawn_subcharacter`). Não testado em boot ainda. A função é `-> Void` (`orphans.script:28135`):
             // o buffer volta zerado mesmo quando o NPC nasce, então a resposta confirma só a chamada, como no `summon`.
@@ -5694,7 +5906,7 @@ fn split_top_level_args(s: &str) -> Vec<String> {
         }
     }
     let last = cur.trim();
-    if !last.is_empty() {
+    if !last.is_empty() || !out.is_empty() {
         out.push(last.to_string());
     }
     out
@@ -5743,6 +5955,18 @@ fn parse_chamada_colada(line: &str) -> Option<ChamadaColada> {
     Some(ChamadaColada { namespace, method, args })
 }
 
+fn quantidade_valida(n: i64) -> Option<u32> {
+    i32::try_from(n).ok().filter(|&q| q > 0).map(|q| q as u32)
+}
+
+fn quantidade_do_comando(partes: &[&str]) -> Result<u32, &'static str> {
+    let texto = match partes {
+        ["give" | "remove", _, n] | ["money" | "attrs" | "perks" | "relic" | "level", n] => n,
+        _ => return Ok(1),
+    };
+    texto.parse().ok().and_then(quantidade_valida).ok_or("Use um número inteiro entre 1 e 2147483647.")
+}
+
 /// Linha Lua → (item, qtd), o par que o comando `give` do BWMS entende (build 0%-Lua). Aceita
 /// `Game.AddToInventory("Items.X", 5)` (aspas '/"', qtd opcional=1) e `Game.AddMoney(7777)` →
 /// ("Items.money", 7777). None = não é uma dessas duas. Construído sobre [`parse_chamada_colada`]
@@ -5753,10 +5977,10 @@ fn parse_linha_de_give(cmd: &str) -> Option<(String, u32)> {
         return None;
     }
     match (call.method.as_str(), call.args.as_slice()) {
-        ("AddMoney", [ArgColado::Int(n)]) => Some(("Items.money".to_string(), *n as u32)),
+        ("AddMoney", [ArgColado::Int(n)]) => Some(("Items.money".to_string(), quantidade_valida(*n)?)),
         ("AddToInventory", [ArgColado::Str(name)]) if !name.is_empty() => Some((name.clone(), 1)),
         ("AddToInventory", [ArgColado::Str(name), ArgColado::Int(q)]) if !name.is_empty() => {
-            Some((name.clone(), *q as u32))
+            Some((name.clone(), quantidade_valida(*q)?))
         }
         _ => None,
     }
@@ -5832,6 +6056,26 @@ mod arg_marshalling_tests {
 #[cfg(test)]
 mod chamada_colada_tests {
     use super::{inferir_arg, parse_chamada_colada, parse_linha_de_give, ArgColado};
+    #[test]
+    fn quantidade_invalida_nao_vira_uma_unidade() {
+        use super::quantidade_do_comando;
+        for verbo in ["give", "remove"] {
+            assert_eq!(quantidade_do_comando(&[verbo, "Items.X"]), Ok(1));
+            assert_eq!(quantidade_do_comando(&[verbo, "Items.X", "3"]), Ok(3));
+        }
+        for n in ["abc", "-1", "0", "1.5", "2147483648", "4294967297", "99999999999999999999"] {
+            for verbo in ["give", "remove"] {
+                assert!(quantidade_do_comando(&[verbo, "Items.X", n]).is_err());
+            }
+            for verbo in ["money", "attrs", "perks", "relic", "level"] {
+                assert!(quantidade_do_comando(&[verbo, n]).is_err());
+            }
+            assert_eq!(parse_linha_de_give(&format!("Game.AddMoney({n})")), None);
+            assert_eq!(parse_linha_de_give(&format!("Game.AddToInventory('Items.X', {n})")), None);
+        }
+        assert_eq!(parse_linha_de_give("Game.AddToInventory('Items.X', )"), None);
+        assert_eq!(quantidade_do_comando(&["money", "2147483647"]), Ok(i32::MAX as u32));
+    }
     #[test]
     fn traduz_linhas_cet() {
         assert_eq!(

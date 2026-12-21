@@ -33,3 +33,4 @@ pub(crate) const APPDEF_PARTSOVERRIDES_OFF: usize = 0x78;
 
 pub(crate) const APPDEF_VISUALTAGS_OFF: usize = 0x88;
 
+pub(crate) const APPDEF_INHERITED_VISUALTAGS_OFF: usize = 0x98;

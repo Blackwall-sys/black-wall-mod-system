@@ -1,12 +1,3 @@
-// ponte-resourceref.reds — `ResourceRef`/`ResourceAsyncRef` com nomes BWMS, sobre `ResRef` (2026-09-12).
-//
-// A referência forja duas structs nativas (`ResourceRef` = caminho + token, `ResourceAsyncRef` = só caminho). O BWMS não forja struct: aqui são
-// classes de script em cima do que já está provado — hash do `ResRef` (`BwmsResRefToHash`), carga por token-id do `#18`
-// (`BwmsDepotLoadResourceToken`, status 0 carregando / 1 carregado / 2 falhou, recurso pelo token) e duas natives novas: hash → `ResRef` e o texto do
-// caminho registrado. O `ResourcePath` guarda só o hash; `ResRefToString` devolve o texto quando o caminho passou como texto por
-// `ResRefHashFromPath`/`BwmsResRefFromPath` (o limite de um `ResourcePathRegistry`) e vazio quando não passou.
-// Divergências: `GetToken` devolve o token-id (a API de token do BWMS é por id) e `ToVariant`/`FromVariant` carregam o `ResRef`.
-// `BwmsHashToResRef` é declarado em ponte-casts.reds.
 native func BwmsResourcePathPart(hash: Uint64, part: Int32) -> String
 
 public func ResRefFromHash(hash: Uint64) -> ResRef {
@@ -42,6 +33,13 @@ public class BwmsResourceRef {
     public static func FromVariant(value: Variant) -> ref<BwmsResourceRef> {
         let path: ResRef = FromVariant<ResRef>(value);
         return BwmsResourceRef.FromPath(path);
+    }
+
+    public static func FromTypedVariant(value: Variant) -> ref<BwmsResourceRef> {
+        let carga = new BwmsResourceRef();
+        carga.m_hash = BwmsResourceFromVariant(false, value);
+        carga.m_token = BwmsResourceFromVariant(true, value);
+        return carga;
     }
 
     public func LoadPath(path: ResRef) -> Void {
@@ -108,24 +106,15 @@ public class BwmsResourceRef {
 }
 
 public class BwmsResourceAsyncRef {
-    private let m_hash: Uint64;
+    private let valor: ResourceAsyncRef;
 
     public func SetPath(path: ResRef) -> Void {
-        this.m_hash = BwmsResRefToHash(path);
+        this.valor = ResourceAsyncRef.FromPath(path);
     }
 
-    public func GetPath() -> ResRef {
-        let r: ResRef = BwmsHashToResRef(this.m_hash);
-        return r;
-    }
-
-    public func GetHash() -> Uint64 {
-        return this.m_hash;
-    }
-
-    public func IsEmpty() -> Bool {
-        return this.m_hash == 0ul;
-    }
+    public func GetPath() -> ResRef = ResourceAsyncRef.GetPath(this.valor)
+    public func GetHash() -> Uint64 = ResourceAsyncRef.GetHash(this.valor)
+    public func IsEmpty() -> Bool = ResourceAsyncRef.IsEmpty(this.valor)
 }
 
 public func OperatorAssignMultiply(out res: ref<BwmsResourceRef>, path: ResRef) -> Void {
@@ -141,3 +130,115 @@ public func OperatorAssignMultiply(out res: ref<BwmsResourceAsyncRef>, path: Res
     };
     res.SetPath(path);
 }
+
+public struct ResourceAsyncRef {
+    private let caminho: ResRef;
+
+    public static func FromPath(path: ResRef) -> ResourceAsyncRef {
+        let resultado: ResourceAsyncRef;
+        resultado.caminho = path;
+        return resultado;
+    }
+
+    public static func SetPath(out self: ResourceAsyncRef, path: ResRef) -> Void {
+        self.caminho = path;
+    }
+
+    public static func GetPath(self: ResourceAsyncRef) -> ResRef {
+        return self.caminho;
+    }
+
+    public static func GetHash(self: ResourceAsyncRef) -> Uint64 {
+        return ResRefGetHash(self.caminho);
+    }
+
+    public static func IsEmpty(self: ResourceAsyncRef) -> Bool {
+        let id = ResRefGetHash(self.caminho);
+        return id == 0ul;
+    }
+}
+
+public func OperatorAssignMultiply(out destino: ResourceAsyncRef, caminho: ResRef) -> Void {
+    destino = ResourceAsyncRef.FromPath(caminho);
+}
+
+public func OperatorEqual(refA: ResourceAsyncRef, refB: ResRef) -> Bool {
+    return ResourceAsyncRef.GetPath(refA) == refB;
+}
+
+public func OperatorNotEqual(refA: ResourceAsyncRef, refB: ResRef) -> Bool {
+    return !(refA == refB);
+}
+
+public func Cast(value: ResourceAsyncRef) -> ResRef {
+    return ResourceAsyncRef.GetPath(value);
+}
+
+public func Cast(value: ResRef) -> ResourceAsyncRef {
+    return ResourceAsyncRef.FromPath(value);
+}
+
+public struct ResourceRef {
+    private let carga: ref<BwmsResourceRef>;
+
+    public static func FromPath(path: ResRef) -> ResourceRef {
+        let resultado: ResourceRef;
+        ResourceRef.LoadPath(resultado, path);
+        return resultado;
+    }
+
+    public static func LoadPath(out self: ResourceRef, path: ResRef) -> Void {
+        self.carga = BwmsResourceRef.FromPath(path);
+    }
+
+    public static func GetHash(self: ResourceRef) -> Uint64 {
+        return IsDefined(self.carga) ? self.carga.GetHash() : 0ul;
+    }
+
+    public static func GetPath(self: ResourceRef) -> ResRef {
+        return BwmsHashToResRef(ResourceRef.GetHash(self));
+    }
+
+    public static func GetToken(self: ResourceRef) -> ref<ResourceToken> {
+        if IsDefined(self.carga) {
+            let id = self.carga.GetToken();
+            if id != 0ul { return ResourceToken.FromId(id); };
+        };
+        return null;
+    }
+
+    public static func GetResource(self: ResourceRef) -> ref<IScriptable> {
+        if IsDefined(self.carga) { return self.carga.GetResource(); };
+        return null;
+    }
+
+    public static func IsEmpty(self: ResourceRef) -> Bool {
+        return !IsDefined(self.carga) || self.carga.IsEmpty();
+    }
+
+    public static func IsLoaded(self: ResourceRef) -> Bool {
+        return IsDefined(self.carga) && self.carga.IsLoaded();
+    }
+
+    public static func IsFailed(self: ResourceRef) -> Bool {
+        return IsDefined(self.carga) && self.carga.IsFailed();
+    }
+
+    public static func ToVariant(self: ResourceRef, type: CName) -> Variant {
+        let id = IsDefined(self.carga) ? self.carga.GetToken() : 0ul;
+        return BwmsResourceToVariant(ResourceRef.GetHash(self), id, NameToString(type));
+    }
+
+    public static func FromVariant(variant: Variant) -> ResourceRef {
+        let resultado: ResourceRef;
+        resultado.carga = BwmsResourceRef.FromTypedVariant(variant);
+        return resultado;
+    }
+}
+
+public func OperatorAssignMultiply(out destino: ResourceRef, caminho: ResRef) -> Void {
+    ResourceRef.LoadPath(destino, caminho);
+}
+
+native func BwmsResourceToVariant(path: Uint64, id: Uint64, type: String) -> Variant
+native func BwmsResourceFromVariant(token: Bool, value: Variant) -> Uint64

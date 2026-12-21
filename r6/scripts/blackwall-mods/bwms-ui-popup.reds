@@ -1,22 +1,3 @@
-// bwms-ui-popup.reds — diálogo modal de mod.
-//
-// Os objetos ficam em `array<wref<T>>` no `ScriptableSystem`, nunca `array<ref<T>>`: com `ref`, o motor trata os objetos como posse
-// do sistema e, ao destruí-lo no world-swap do autocontinue (`phase=-1`), tenta liberá-los — crash em `red::memory::Free<PoolEngine>`,
-// null deref na GameThread. Com `wref` o sistema só observa; quem criou o objeto continua dono dele.
-//
-// A ESTRUTURA, e por que é uma só: um tipo por combinação (popup de
-// jogo, popup de menu, conteúdo, cabeçalho, rodapé...) multiplica arquivo sem multiplicar
-// capacidade — as diferenças reais entre eles são o texto e quais botões aparecem. Aqui é UM
-// popup com três faixas (cabeçalho, corpo, rodapé) e uma pilha que sabe qual está por cima.
-//
-// A PILHA existe por um motivo concreto: dois mods podem abrir diálogo ao mesmo tempo. Sem
-// alguém rastreando ordem, o ESC fecha o errado, ou fecha os dois, ou nenhum. `BwmsPopupStack`
-// responde "quem está no topo" e fecha na ordem certa.
-//
-// Construído sobre `BwmsUIController` (fila de callbacks + keep-alive) e `BwmsButton`.
-
-// MESMA REGRA DO BOTÃO: nada de pixel absoluto. As margens abaixo são medidas BASE em unidades
-// de 1080p, multiplicadas pelo fator da tela real de quem está jogando.
 public class BwmsPopup extends BwmsUIController {
 
     private let m_scale: Float;
@@ -28,7 +9,6 @@ public class BwmsPopup extends BwmsUIController {
     private let m_buttons: array<ref<BwmsButton>>;
     private let m_visible: Bool;
 
-    // Forma recomendada: com o `game`, o diálogo se dimensiona para a tela de quem joga.
     public static func Create(title: String, message: String, game: GameInstance) -> ref<BwmsPopup> {
         let popup: ref<BwmsPopup> = new BwmsPopup();
         popup.m_title = title;
@@ -38,7 +18,6 @@ public class BwmsPopup extends BwmsUIController {
         return popup;
     }
 
-    // Sem `game`, assume 1080p — e diz isso, em vez de fingir.
     public static func CreateUnscaled(title: String, message: String) -> ref<BwmsPopup> {
         let popup: ref<BwmsPopup> = new BwmsPopup();
         popup.m_title = title;
@@ -83,7 +62,6 @@ public class BwmsPopup extends BwmsUIController {
         body.Reparent(root, -1);
         this.m_body = body;
 
-        // A mensagem é o primeiro item do corpo; conteúdo extra entra depois via `AddContent`.
         let message: ref<inkText> = new inkText();
         message.SetName(n"message");
         message.SetText(this.m_message);
@@ -100,8 +78,6 @@ public class BwmsPopup extends BwmsUIController {
         return root;
     }
 
-    // --- Conteúdo ----------------------------------------------------------------------------
-
     public func SetTitle(title: String) -> Void {
         this.m_title = title;
         if IsDefined(this.m_header) {
@@ -109,7 +85,6 @@ public class BwmsPopup extends BwmsUIController {
         }
     }
 
-    // Pendura qualquer widget do mod no corpo — é o que faz este popup servir pra mais de um caso.
     public func AddContent(widget: ref<inkWidget>) -> Bool {
         if !IsDefined(widget) || !IsDefined(this.m_body) {
             return false;
@@ -118,13 +93,10 @@ public class BwmsPopup extends BwmsUIController {
         return true;
     }
 
-    // Adiciona botão no rodapé. Guarda referência FORTE — um botão só em `wref` some.
     public func AddButton(text: String, target: ref<IScriptable>, functionName: CName) -> ref<BwmsButton> {
         if !IsDefined(this.m_footer) {
             return null;
         }
-        // O botão herda a escala do popup — senão um diálogo escalado ganharia botões fora de
-        // proporção em qualquer tela que não seja 1080p.
         let btn: ref<BwmsButton> = BwmsButton.CreateUnscaled(text);
         btn.SetBaseSize(BwmsButton.BaseWidth() * this.Scale(), BwmsButton.BaseHeight() * this.Scale());
         btn.OnClick(target, functionName);
@@ -137,12 +109,6 @@ public class BwmsPopup extends BwmsUIController {
         return ArraySize(this.m_buttons);
     }
 
-    // --- Visibilidade ------------------------------------------------------------------------
-
-    // Monta sob `parent` e entra na pilha. É a chamada que abre o diálogo.
-    // `game` é pedido explicitamente porque a pilha vive num `ScriptableSystem` — redscript não
-    // tem campo estático mutável (o compilador recusa: `UNSUPPORTED`), então não existe pilha
-    // global de verdade sem passar pelo motor.
     public func Show(parent: ref<inkCompoundWidget>, game: GameInstance) -> Bool {
         if !this.Mount(parent) {
             return false;
@@ -177,9 +143,6 @@ public class BwmsPopup extends BwmsUIController {
     }
 }
 
-// Pilha de diálogos abertos. É um `ScriptableSystem` porque a ordem é global por natureza (quem
-// está por cima não depende de qual mod perguntou) e redscript não permite campo estático
-// mutável — o motor instancia e mantém isto sozinho.
 public class BwmsPopupStack extends ScriptableSystem {
 
     private let m_open: array<wref<BwmsPopup>>;
@@ -208,7 +171,6 @@ public class BwmsPopupStack extends ScriptableSystem {
         }
     }
 
-    // Quem está por cima — o que o ESC deve fechar.
     public func Top() -> wref<BwmsPopup> {
         let n: Int32 = ArraySize(this.m_open);
         if n == 0 {
@@ -222,7 +184,6 @@ public class BwmsPopupStack extends ScriptableSystem {
         return ArraySize(this.m_open);
     }
 
-    // Fecha só o de cima. Fechar todos de uma vez é decisão do mod, não default.
     public func CloseTop(game: GameInstance) -> Bool {
         let top: wref<BwmsPopup> = this.Top();
         if !IsDefined(top) {

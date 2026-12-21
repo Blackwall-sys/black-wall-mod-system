@@ -204,6 +204,13 @@ thread_local! {
 /// Uma passada do job do motor sobre os 12 componentes sintéticos: `(atualizados, desviados)`.
 #[cfg(feature = "devtools")]
 unsafe fn job_sintetico() -> (u64, u64) {
+    let [le, job, grava] = [TLS_LE_VM, JOB_VM, crate::jogo::fila::THREAD_GRAVAR_VM].map(crate::rebase);
+    if le.is_null() || job.is_null() || grava.is_null() {
+        return (0, 0);
+    }
+    let le: extern "C" fn() -> u8 = std::mem::transmute(le);
+    let job: extern "C" fn(*const u64, u64, u32, u32, *const u64) = std::mem::transmute(job);
+    let grava: extern "C" fn(u8) = std::mem::transmute(grava);
     SINT_ATUALIZA.store(0, Ordering::Relaxed);
     SINT_ALEM.store(0, Ordering::Relaxed);
     SINTETICOS.with(|c| {
@@ -220,11 +227,8 @@ unsafe fn job_sintetico() -> (u64, u64) {
         LAYER_SINTETICO.store(s.layer.as_ptr() as u64, Ordering::Release);
         s.fechamento = [s.layer.as_ptr() as u64, rc, s.array.as_ptr() as u64];
         s.contexto = [0; 8];
-        let le: extern "C" fn() -> u8 = std::mem::transmute(crate::rebase(TLS_LE_VM));
         let antes = le();
-        let job: extern "C" fn(*const u64, u64, u32, u32, *const u64) = std::mem::transmute(crate::rebase(JOB_VM));
         job(s.fechamento.as_ptr(), 0, 0, COMPONENTES as u32, s.contexto.as_ptr());
-        let grava: extern "C" fn(u8) = std::mem::transmute(crate::rebase(crate::jogo::fila::THREAD_GRAVAR_VM));
         grava(antes);
     });
     (SINT_ATUALIZA.load(Ordering::Relaxed), SINT_ALEM.load(Ordering::Relaxed))

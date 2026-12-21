@@ -1,22 +1,3 @@
-// -----------------------------------------------------------------------------
-// StaticEntitySpec
-// -----------------------------------------------------------------------------
-//
-// O spec do `StaticEntitySystem`. É um struct de dado PURO
-// (`struct StaticEntitySpec : Red::IScriptable`), sem método, com 6 `RTTI_PROPERTY`:
-//
-//   Red::RaRef<>              templatePath;
-//   Red::CName                appearanceName;
-//   Red::Vector4               position;
-//   Red::Quaternion            orientation;
-//   Red::DynArray<Red::CName> tags;
-//   bool                      attached;
-//
-// Aqui a classe é `extends IScriptable` direto, instanciável (`Create()`), com o estado por instância num registro do Rust indexado
-// pelo ponteiro `this` (a mesma receita do `CallbackSystemHandler`); quem lê o spec é o `SpawnEntity` do `StaticEntitySystem`.
-// `templatePath` sai como `ResRef` (o `RaRef<T>` não é declarável), `tags` por `AddTag` + `Count()`/`ByIndex(i)`, e
-// `position`(Vector4)/`orientation`(Quaternion) passam como parâmetro struct de 16 bytes pela leitura genérica de parâmetro.
-
 public native class StaticEntitySpec extends IScriptable {
     public static native func Create() -> ref<StaticEntitySpec>
 

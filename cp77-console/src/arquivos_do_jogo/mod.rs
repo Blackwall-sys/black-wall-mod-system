@@ -28,7 +28,7 @@ use crate::entidades::*;
 use crate::mundo::*;
 use crate::ganchos::*;
 use crate::diagnostico::{
-    register_ativacao_118_utils, register_targets_utils, A17_PATCHES_INEXISTENTES, A51B_TESTE_ALVO, A51F2_TESTE, A51F2_TESTE_NONE, A51F3_TESTE,
+    register_ativacao_118_utils, register_targets_utils, A17_PATCHES_INEXISTENTES, A51F2_TESTE, A51F2_TESTE_NONE,
     C122_CONTEXTOS, C122_DESPACHOS,
 };
 // Só os ramos de teste da tabela de patches usam, e o público não os cita.
@@ -231,13 +231,22 @@ pub(crate) unsafe extern "C" fn tramp_resource_token_watch(_c: *mut c_void, fram
     write_bool_ret(out, ok);
 }
 
-/// `BwmsDepotLoadResourceToken(path: Uint64) -> Uint64` — `ResourceDepot.LoadResource` (2026-09-11): carga
-/// assíncrona pelo loader do motor (`0x1010f0d34`) sem esperar; devolve o id do token guardado (0 = sem loader).
+/// Carga assíncrona de uma referência, sem atualizar o cache do jogo.
 pub(crate) unsafe extern "C" fn tramp_depot_load_resource_token(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let args = rtti::read_params_consuming(current_native_func(), frame);
     let path = args.first().map(|(v, _)| *v).unwrap_or(0);
     let id = if path != 0 { crate::arquivos_do_jogo::carregar_e_guardar(path) } else { 0 };
     crate::log_dev!("[depot] BwmsDepotLoadResourceToken(path={path:#x}) -> id={id}");
+    write_uint_ret(out, id, 8);
+}
+
+/// `ResourceDepot.LoadResource` pede que o motor atualize seu cache.
+unsafe extern "C" fn tramp_depot_load_cached_resource_token(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let path = args.first().map_or(0, |(v, _)| *v);
+    let id = crate::jogo::recursos::token_do_path_com_cache(path)
+        .filter(|token| token[0] != 0)
+        .map_or(0, guardar_token);
     write_uint_ret(out, id, 8);
 }
 
@@ -328,24 +337,44 @@ pub(crate) unsafe extern "C" fn tramp_resource_helper_debug_typekind(_c: *mut c_
     write_uint_ret(out, kind as u64, 4);
 }
 
-// ===== `GameFileExists` — **achado 2026-08-09: as utilidades de número e de texto já
-// estavam 100% implementadas** (`register_number_utils`/`register_string_utils`, acima —
-// primeira tentativa desta rodada duplicou esse trabalho por não ter checado antes; revertida).
-// `GameFileExists` é o único item genuinamente novo desse lote: existência de arquivo
-// com guarda de path-traversal, zero dependência de RTTI/endereço nativo.
+/// Consulta de caminho relativo ao jogo, com a rota de archives de Windows resolvida pelo depot do Mac.
 pub(crate) unsafe extern "C" fn tramp_game_file_exists(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
     let func = current_native_func();
     let (_args, strings) = rtti::read_params_consuming_with_strings(func, frame);
-    let rel = strings.first().cloned().flatten().unwrap_or_default();
-    // Guarda de path-traversal (rejeita path que normalize pra fora do jogo).
-    let exists = if rel.is_empty() || rel.contains("..") {
-        false
-    } else {
-        crate::game_dir_from_dylib()
-            .map(|root| std::path::Path::new(&root).join(&rel).exists())
-            .unwrap_or(false)
-    };
+    let rel = strings.first().and_then(Option::as_deref).unwrap_or_default();
+    let raiz = game_dir_from_dylib();
+    let depot = PATHB_DEPOT.load(Ordering::Relaxed).cast();
+    let exists = arquivo_do_jogo_existe(raiz.as_deref().map(std::path::Path::new), rel, |nome| archive_de_mod_montado(depot, nome));
     write_bool_ret(out, exists);
+}
+
+fn arquivo_do_jogo_existe(raiz: Option<&std::path::Path>, caminho: &str, montado: impl FnOnce(&str) -> bool) -> bool {
+    if caminho.starts_with(['/', '\\']) || caminho.contains('\0') {
+        return false;
+    }
+    let partes: Vec<_> = caminho.split(['/', '\\']).filter(|p| !p.is_empty() && *p != ".").collect();
+    let Some(primeira) = partes.first() else { return false };
+    if primeira.as_bytes().get(1) == Some(&b':') || partes.contains(&"..") {
+        return false;
+    }
+    if raiz.is_some_and(|raiz| {
+        let mut atual = raiz.to_path_buf();
+        partes.iter().all(|parte| {
+            atual.push(parte);
+            // Verifica cada componente antes de descer, inclusive se um link aponta para fora do jogo.
+            std::fs::symlink_metadata(&atual).is_ok_and(|m| !m.file_type().is_symlink())
+        })
+    }) {
+        return true;
+    }
+    match partes.as_slice() {
+        [archive, pc, pasta_mod, resto @ ..] if archive.eq_ignore_ascii_case("archive")
+            && pc.eq_ignore_ascii_case("pc") && pasta_mod.eq_ignore_ascii_case("mod") =>
+        {
+            resto.last().is_some_and(|nome| montado(nome))
+        }
+        _ => false,
+    }
 }
 
 pub(crate) unsafe fn register_compatibility_utils(reg: &Registry, proto: *mut c_void) {
@@ -364,6 +393,13 @@ pub(crate) unsafe extern "C" fn tramp_resource_exists(_c: *mut c_void, frame: *m
     let path = strings.first().cloned().flatten().unwrap_or_default();
     let exists = if path.is_empty() { false } else { crate::resource_exists(&path) };
     write_bool_ret(out, exists);
+}
+
+/// Um ResRef já contém o hash e pode nunca ter passado pelo registro de nomes.
+unsafe extern "C" fn tramp_resource_exists_por_hash(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let args = rtti::read_params_consuming(current_native_func(), frame);
+    let path = args.first().map_or(0, |(v, _)| *v);
+    write_bool_ret(out, path != 0 && crate::resource_exists_hash(path) == Some(true));
 }
 
 /// `ResourceDepot.ArchiveExists` — ponta redscript-callable de
@@ -513,6 +549,90 @@ pub(crate) unsafe fn register_restarget_137_utils(reg: &Registry, proto: *mut c_
     crate::log_dev!("[reg] register_all: ResTargetMatches={a} ResTargetRegex={b}");
 }
 
+// ResourceReference ocupa um caminho e os dois campos de um SharedPtr<ResourceToken>.
+// A referência assíncrona tem apenas o caminho e nunca admite a leitura dos outros campos.
+unsafe fn referencia_com_token(tipo: *mut c_void) -> bool {
+    rtti::sane(tipo) && rtti::type_kind(tipo) == Some(11) && rtti::type_size(tipo) == 24
+}
+
+unsafe fn valor_da_referencia(caminho: u64, id: u64, nome: &str) -> Option<(*mut c_void, [u64; 3])> {
+    let classe = nome.strip_prefix("rRef:")?;
+    let reg = Registry::obtain()?;
+    let tipo = reg.type_by_name(nome);
+    if !referencia_com_token(tipo) {
+        return None;
+    }
+    if id == 0 {
+        return Some((tipo, [caminho, 0, 0]));
+    }
+    let [token, bloco] = *TOKENS_GUARDADOS.lock().ok()?.get((id as usize).checked_sub(1)?)?;
+    if bloco == 0 || !crate::memoria::is_readable(token as *const c_void, 0x60)
+        || ((token + 0x48) as *const u64).read_unaligned() != caminho
+    {
+        return None;
+    }
+    if status_do_token(token) == 1 {
+        let alvo = ((token + 0x28) as *const *mut c_void).read_unaligned();
+        if !rtti::sane(alvo) || !class_is_kind_of(rtti::class_of(alvo), reg.class_by_name(classe)) {
+            return None;
+        }
+    }
+    Some((tipo, [caminho, token, bloco]))
+}
+
+unsafe extern "C" fn tramp_referencia_para_variante(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let (args, textos) = rtti::read_params_consuming_with_strings(current_native_func(), frame);
+    if out.is_null() { return; }
+    let valor = match (args.first(), args.get(1), textos.get(2).and_then(Option::as_deref)) {
+        (Some(&(caminho, _)), Some(&(id, _)), Some(nome)) => valor_da_referencia(caminho, id, nome),
+        _ => None,
+    };
+    if let Some((tipo, dados)) = valor {
+        // O Assign do motor retém a cópia. O token da tabela continua com seu próprio dono.
+        rtti::variante_montar(out.cast(), tipo, dados.as_ptr().cast());
+    } else {
+        std::ptr::write_bytes(out.cast::<u8>(), 0, 24);
+    }
+}
+
+unsafe fn id_do_token_emprestado(token: [u64; 2]) -> Option<u64> {
+    if token[1] == 0 || token[1] % 4 != 0 || !crate::memoria::is_readable(token[0] as *const c_void, 0x60) {
+        return None;
+    }
+    let mut tabela = TOKENS_GUARDADOS.lock().ok()?;
+    if let Some(i) = tabela.iter().position(|h| *h == token) {
+        return Some(i as u64 + 1);
+    }
+    if !travar_fraco(token[1]) {
+        return None;
+    }
+    tabela.push(token);
+    Some(tabela.len() as u64)
+}
+
+unsafe extern "C" fn tramp_referencia_da_variante(_c: *mut c_void, frame: *mut c_void, out: *mut c_void, _rt: i64) {
+    let mut ler_token = None;
+    let mut resultado = 0;
+    // O valor não é inline. É preciso terminar a leitura antes da destruição do argumento.
+    rtti::read_params_consuming_visit(current_native_func(), frame, &mut |indice, _, inst| {
+        if inst.is_null() { return; }
+        if indice == 0 {
+            ler_token = Some(inst.cast::<u8>().read() != 0);
+            return;
+        }
+        if indice != 1 { return; }
+        let Some((tipo, valor)) = rtti::variante_partes(inst.cast()) else { return };
+        if !referencia_com_token(tipo) || !crate::memoria::is_readable(valor, 24) { return; }
+        let [caminho, objeto, bloco] = valor.cast::<[u64; 3]>().read_unaligned();
+        resultado = match ler_token {
+            Some(true) => id_do_token_emprestado([objeto, bloco]).unwrap_or(0),
+            Some(false) => caminho,
+            None => 0,
+        };
+    });
+    write_uint_ret(out, resultado, 8);
+}
+
 pub(crate) unsafe fn register_resref_17_utils(reg: &Registry, proto: *mut c_void) {
     let a = register_argful_by_types(reg, proto, &["String"], "BwmsResRefFromPath", "BwmsResRefFromPath", tramp_resref_from_path as NativeHandler);
     let b = register_argful_by_types(reg, proto, &["Uint64"], "BwmsResRefIsEmpty", "BwmsResRefIsEmpty", tramp_resref_is_empty as NativeHandler);
@@ -520,13 +640,19 @@ pub(crate) unsafe fn register_resref_17_utils(reg: &Registry, proto: *mut c_void
     let d = register_argful_by_types(reg, proto, &["Uint64"], "BwmsResRefResourceClass", "BwmsResRefResourceClass", tramp_resref_resource_class as NativeHandler);
     // `BwmsHashToResRef` já é registrado no bloco dos casts (item `#63`).
     let f17 = register_argful_by_types(reg, proto, &["Uint64", "Int32"], "BwmsResourcePathPart", "BwmsResourcePathPart", tramp_resource_path_part as NativeHandler);
-    crate::log_dev!("[reg] register_all: cw-17 ResourcePathPart={f17}");
+    let converter = register_argful_by_types(reg, proto, &["Uint64", "Uint64", "String"], "BwmsResourceToVariant", "BwmsResourceToVariant", tramp_referencia_para_variante);
+    let ler = register_argful_by_types(reg, proto, &["Bool", "Variant"], "BwmsResourceFromVariant", "BwmsResourceFromVariant", tramp_referencia_da_variante);
+    crate::log_dev!("[reg] referências de recursos: trecho={f17} converter={converter} ler={ler}");
     crate::log_dev!("[reg] register_all: ResRef FromPath={a} IsEmpty={b} IsLoaded={c} ResourceClass={d}");
 }
 
 pub(crate) unsafe fn register_resourcedepot_utils(reg: &Registry, proto: *mut c_void) {
     let ok = register_argful_by_types(reg, proto, &["String"], "BwmsResourceExists", "BwmsResourceExists", tramp_resource_exists);
     crate::log_dev!("[reg] register_all: Depot.ResourceExists (BwmsResourceExists)={ok}");
+    let ok = register_argful_by_types(
+        reg, proto, &["Uint64"], "BwmsResourceExistsByHash", "BwmsResourceExistsByHash", tramp_resource_exists_por_hash,
+    );
+    crate::log_dev!("[reg] register_all: BwmsResourceExistsByHash={ok}");
     let ok2 = register_argful_by_types(reg, proto, &["String"], "BwmsArchiveExists", "BwmsArchiveExists", tramp_archive_exists);
     crate::log_dev!("[reg] register_all: Depot.ArchiveExists (BwmsArchiveExists)={ok2}");
     register_resref_17_utils(reg, proto);
@@ -893,6 +1019,10 @@ pub(crate) unsafe fn register_hash_wrapper_utils(reg: &Registry, proto: *mut c_v
     crate::log_dev!("[reg] register_all: BwmsResourceTokenWatch={ok_watch}");
     // Tokens por id (#198 `LoadResource`, #168 `LoadResourceToken`) e job/espera (#18 `GetJobHandle`) — 2026-09-11.
     let ok_tk1 = register_argful_by_types(reg, proto, &["Uint64"], "BwmsDepotLoadResourceToken", "BwmsDepotLoadResourceToken", tramp_depot_load_resource_token as NativeHandler);
+    let ok_cache = register_argful_by_types(
+        reg, proto, &["Uint64"], "BwmsDepotLoadCachedResourceToken", "BwmsDepotLoadCachedResourceToken", tramp_depot_load_cached_resource_token,
+    );
+    crate::log_dev!("[reg] register_all: BwmsDepotLoadCachedResourceToken={ok_cache}");
     let ok_tk2 = register_argful_by_types(reg, proto, &["Uint64"], "BwmsResourceTokenIdStatus", "BwmsResourceTokenIdStatus", tramp_token_id_status as NativeHandler);
     let ok_tk3 = register_argful_by_types(reg, proto, &["Uint64"], "BwmsResourceTokenIdHash", "BwmsResourceTokenIdHash", tramp_token_id_hash as NativeHandler);
     let ok_tk4 = register_argful_by_types(reg, proto, &["Uint64"], "BwmsResourceTokenIdResource", "BwmsResourceTokenIdResource", tramp_token_id_resource as NativeHandler);
@@ -1021,7 +1151,11 @@ pub(crate) unsafe fn garantir_hooks_de_recurso() {
 
 /// `Wait` do job do token (`+0x50`) numa fila do motor — o que os chamadores do motor fazem com ele. Sem espera bloqueante.
 pub(crate) unsafe fn esperar_token(obj: u64) {
-    let wait: extern "C" fn(*mut c_void, *const c_void) = std::mem::transmute(crate::rebase(crate::jogo::fila::FILA_ESPERAR_VM));
+    let endereco = crate::rebase(crate::jogo::fila::FILA_ESPERAR_VM);
+    if endereco.is_null() {
+        return;
+    }
+    let wait: unsafe extern "C" fn(*mut c_void, *const c_void) = std::mem::transmute(endereco);
     com_fila_de_jobs(&mut |fila| wait(fila, (obj as usize + 0x50) as *const c_void));
 }
 
@@ -1034,7 +1168,7 @@ pub(crate) const RESBANK_FORGET_VM: u64 = 0x1_010e_4454;
 pub(crate) const LOADER_BANK_OFF: u64 = 0x48;
 
 /// `RemoveResourceFromCache(path)`: `Some(true)` se o bank tinha o recurso (o handle devolvido é solto na hora), `Some(false)` se
-/// não tinha, `None` sem loader ou bank legível.
+/// não tinha, `None` se faltar loader, bank legível ou rotina do motor.
 pub(crate) unsafe fn esquecer_recurso(path_hash: u64) -> Option<bool> {
     let loader = resloader_this();
     if loader == 0 {
@@ -1048,15 +1182,18 @@ pub(crate) unsafe fn esquecer_recurso(path_hash: u64) -> Option<bool> {
     if bank == 0 || !crate::memoria::is_readable(bank as *const c_void, 0x88) {
         return None;
     }
+    let esquecer = crate::rebase(RESBANK_FORGET_VM);
+    let trava = (loader + 0x40) as *mut u8;
+    if esquecer.is_null() || !crate::jogo::travas::travar_escrita(trava) {
+        return None;
+    }
     let mut recurso = [0u64; 2];
-    core::arch::asm!(
-        "blr {f}",
-        f = in(reg) crate::rebase(RESBANK_FORGET_VM) as u64,
-        in("x0") bank,
-        in("x1") path_hash,
-        in("x8") recurso.as_mut_ptr() as u64,
-        clobber_abi("C"),
-    );
+    let chamou = crate::jogo::chamada::sret_chamar(esquecer, [bank, path_hash, 0, 0], recurso.as_mut_ptr().cast());
+    // O loader usa a mesma trava ao publicar um token. Solte antes de destruir o handle.
+    crate::jogo::travas::soltar_escrita(trava);
+    if !chamou {
+        return None;
+    }
     let tinha = recurso[0] != 0;
     crate::jogo::objetos::soltar_handle(&mut recurso);
     Some(tinha)
@@ -1272,17 +1409,17 @@ pub(crate) unsafe fn find_pathb_content_group(depot: *mut u8) -> Option<*mut u8>
     Some(g)
 }
 
-/// `ResourceDepot.ArchiveExists`: varre `depot->groups` e compara o nome de arquivo de `archive.path`
-/// contra o nome pedido. Layout de `ArchiveInfo` (name RedString@+0x10, stride 0x50) CONFIRMADO
-/// ao vivo em 2026-08-10 (`archivenamedump`, refutando a incerteza registrada em
-/// `notes/RE-archiveinfo-inject-2026-07-17.md` sobre a RE estática original) — paths reais lidos
-/// corretos (`basegame_1_engine.archive` etc.). **Escolha documentada**: em vez de filtrar por
-/// `scope==Mod` (campo de scope do GRUPO ainda não mapeado com certeza — `+0x30` do grupo é
-/// "key" 3=content/1=memoryresident por uma nota antiga, não confirmadamente "Mod"), varre TODOS
-/// os grupos — superset seguro (nunca dá falso-negativo pra archive de mod real; risco de
-/// falso-positivo só em colisão de nome de arquivo entre mod e vanilla, praticamente nulo).
+/// `ResourceDepot.ArchiveExists` consulta todos os grupos pelo nome do arquivo.
 pub unsafe fn archive_exists_by_name(name: &str) -> bool {
-    let depot = PATHB_DEPOT.load(Ordering::Relaxed) as *mut u8;
+    algum_archive_com_nome(PATHB_DEPOT.load(Ordering::Relaxed).cast(), None, |arquivo| arquivo == name)
+}
+
+unsafe fn archive_de_mod_montado(depot: *mut u8, nome: &str) -> bool {
+    const SCOPO_DE_MODS_MAC: u32 = 6;
+    algum_archive_com_nome(depot, Some(SCOPO_DE_MODS_MAC), |arquivo| arquivo.eq_ignore_ascii_case(nome))
+}
+
+unsafe fn algum_archive_com_nome(depot: *mut u8, scope: Option<u32>, casa: impl Fn(&str) -> bool) -> bool {
     if depot.is_null() {
         crate::log_dev!("[archiveexists] depot ainda não capturado (InitializeArchives não rodou) — abortado");
         return false;
@@ -1297,6 +1434,9 @@ pub unsafe fn archive_exists_by_name(name: &str) -> bool {
         if !crate::memoria::is_readable(gi as *const c_void, 0x38) {
             continue;
         }
+        if scope.is_some_and(|scope| (gi.add(0x30) as *const u32).read() != scope) {
+            continue;
+        }
         let cnt = (gi.add(0x0c) as *const u32).read();
         let arr = (gi as *const *const u8).read();
         if arr.is_null() || cnt == 0 || cnt > 100_000 {
@@ -1309,7 +1449,7 @@ pub unsafe fn archive_exists_by_name(name: &str) -> bool {
             }
             let path = crate::rtti::red_string_read(entry.add(0x10));
             let filename = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-            if filename == name {
+            if casa(filename) {
                 return true;
             }
         }
@@ -1317,13 +1457,17 @@ pub unsafe fn archive_exists_by_name(name: &str) -> bool {
     false
 }
 
-/// O scope do conjunto do `depot` que montou um archive cujo caminho, em minúsculas, termina em `sufixo` (já em minúsculas). Leitura pura dos
+/// Os caminhos e scopes dos archives que o jogo registrou na abertura. Leitura pura dos
 /// conjuntos (`depot+0x10`, stride 0x38, `DynArray` de `ArchiveInfo` de 0x50 com o caminho em `+0x10`, scope `u32` em `+0x30`, `0x10151f6e8`).
-pub(crate) unsafe fn scope_do_archive_no_depot(depot: *mut u8, sufixo: &str) -> Option<u32> {
+pub(crate) unsafe fn archives_no_depot(depot: *mut u8) -> Vec<(String, u32)> {
+    let mut archives = Vec::new();
+    if depot.is_null() || !crate::memoria::is_readable(depot.cast(), 0x20) {
+        return archives;
+    }
     let grupos = (depot.add(0x10) as *const *mut u8).read();
     let n = (depot.add(0x1c) as *const u32).read();
     if grupos.is_null() || n == 0 || n > 64 {
-        return None;
+        return archives;
     }
     for gi in 0..n as usize {
         let g = grupos.add(gi * 0x38);
@@ -1335,16 +1479,17 @@ pub(crate) unsafe fn scope_do_archive_no_depot(depot: *mut u8, sufixo: &str) -> 
         if arr.is_null() || cnt == 0 || cnt > 100_000 {
             continue;
         }
+        let scope = (g.add(0x30) as *const u32).read();
         for i in 0..cnt as usize {
             let entrada = arr.add(i * 0x50);
-            if crate::memoria::is_readable(entrada as *const c_void, 0x50)
-                && crate::rtti::red_string_read(entrada.add(0x10)).to_lowercase().ends_with(sufixo)
-            {
-                return Some((g.add(0x30) as *const u32).read());
+            if crate::memoria::is_readable(entrada as *const c_void, 0x50) {
+                if let Some(caminho) = crate::rtti::read_cstring(entrada.add(0x10)).filter(|p| !p.is_empty()) {
+                    archives.push((caminho, scope));
+                }
             }
         }
     }
-    None
+    archives
 }
 
 /// `<jogo>/`: o pai da pasta da dylib (`crate::dylib_dir`) quando ela é a pasta do runtime, o layout instalado
@@ -1383,7 +1528,7 @@ pub(crate) unsafe fn load_archive_into_group(depot: *mut u8, g: *mut u8, abs_pat
 /// `0x103edee14`): `RDAR`, versão 11/12/20, índice alinhado em 4 KB (como o do jogo e o de todo mod medido) e inteiro dentro do arquivo.
 /// O cabeçalho, o do índice e o limite do índice são os do `bwms_primitives::rdar`, o mesmo leitor do `bwms archive`; versão e alinhamento
 /// são do motor. `None` = não entregar.
-pub(crate) fn archive_valido(caminho: &str) -> Option<u32> {
+pub(crate) fn archive_valido(caminho: impl AsRef<std::path::Path>) -> Option<u32> {
     abrir_archive_valido(caminho).map(|(_, _, recursos)| recursos)
 }
 
@@ -1436,6 +1581,8 @@ pub(crate) enum Recusa {
     MotorNaoMontou,
     /// A trava do depot seguiu ocupada pela carga do jogo durante a espera.
     DepotOcupado,
+    /// Uma rotina necessária para montar em tempo de execução está ausente.
+    RotinaNativaIndisponivel,
 }
 
 impl Recusa {
@@ -1459,6 +1606,10 @@ impl Recusa {
                 "o jogo estava carregando arquivos; o mod pode chamar de novo depois da carga",
                 "the game was loading files; the mod can call again after loading",
             ),
+            Recusa::RotinaNativaIndisponivel => (
+                "o BWMS não encontrou as rotinas de montagem de archives desta build",
+                "BWMS could not resolve the archive loading routines for this build",
+            ),
         }
     }
 }
@@ -1466,9 +1617,25 @@ impl Recusa {
 /// Entrega `arquivos` (caminho, recursos pelo cabeçalho) ao grupo `g` do depot, um por chamada ao `LoadArchives` @0x10151b18c, na
 /// ordem dada, com a trava exclusiva do depot. Devolve os que o motor não montou (a contagem do grupo não subiu).
 unsafe fn montar_no_grupo(depot: *mut u8, g: *mut u8, arquivos: &[(&str, u32)]) -> Vec<(String, Recusa)> {
+    let enderecos = [
+        crate::jogo::travas::TRAVA_TENTAR_ESCRITA_VM,
+        0x1_0002_ccac,
+        0x1_0151_b18c,
+        crate::jogo::texto::TEXTO_DESTRUIR_VM,
+    ].map(crate::rebase);
+    montar_no_grupo_nos_enderecos(depot, g, arquivos, enderecos)
+}
+
+unsafe fn montar_no_grupo_nos_enderecos(
+    depot: *mut u8, g: *mut u8, arquivos: &[(&str, u32)],
+    [tentar, criar_caminho, carregar, destruir_caminho]: [*mut c_void; 4],
+) -> Vec<(String, Recusa)> {
     use core::arch::asm;
     if arquivos.is_empty() {
         return Vec::new();
+    }
+    if [tentar, criar_caminho, carregar, destruir_caminho].into_iter().any(|p| p.is_null()) {
+        return arquivos.iter().map(|&(c, _)| (c.to_string(), Recusa::RotinaNativaIndisponivel)).collect();
     }
     #[repr(C)]
     struct FileList {
@@ -1490,7 +1657,8 @@ unsafe fn montar_no_grupo(depot: *mut u8, g: *mut u8, arquivos: &[(&str, u32)]) 
     // a thread do tick até o jogo parar. A tentativa do motor (`0x100001614`: `casalb` 0 → 0x80, devolve se pegou) vai por até 50 ms; ocupada,
     // nada é entregue.
     let trava = depot.add(0x78);
-    let tentar: unsafe extern "C" fn(*mut u8) -> u8 = std::mem::transmute(crate::rebase(crate::jogo::travas::TRAVA_TENTAR_ESCRITA_VM));
+    let tentar: unsafe extern "C" fn(*mut u8) -> u8 = std::mem::transmute(tentar);
+    let destruir: unsafe extern "C" fn(*mut u8) = std::mem::transmute(destruir_caminho);
     if !(0..500).any(|i| {
         if i > 0 {
             std::thread::sleep(std::time::Duration::from_micros(100));
@@ -1506,11 +1674,11 @@ unsafe fn montar_no_grupo(depot: *mut u8, g: *mut u8, arquivos: &[(&str, u32)]) 
             continue;
         };
         let mut s_path = [0u8; 0x20];
-        asm!("blr {f}", f = in(reg) crate::rebase(0x1_0002_ccac), in("x0") s_path.as_mut_ptr(), in("x1") cpath.as_ptr(), clobber_abi("C"));
+        asm!("blr {f}", f = in(reg) criar_caminho, in("x0") s_path.as_mut_ptr(), in("x1") cpath.as_ptr(), clobber_abi("C"));
         let flist = FileList { ptr: s_path.as_ptr(), cap: 1, count: 1 };
         let mut lista = ListaHash { ptr: buf.as_mut_ptr(), cap, count: 0 };
         let k0 = (g.add(0x0c) as *const u32).read();
-        asm!("blr {f}", f = in(reg) crate::rebase(0x1_0151_b18c),
+        asm!("blr {f}", f = in(reg) carregar,
             in("x0") 0usize, in("x1") g, in("x2") &flist as *const FileList,
             in("x3") &mut lista as *mut ListaHash, in("x4") 0usize, in("x5") 2usize,
             clobber_abi("C"));
@@ -1518,7 +1686,7 @@ unsafe fn montar_no_grupo(depot: *mut u8, g: *mut u8, arquivos: &[(&str, u32)]) 
         // guardar o ponteiro, então destruir na volta é seguro. Caminho de 20 bytes ou mais mora num bloco do `PoolString`.
         #[cfg(feature = "devtools")]
         let antes = s_path;
-        crate::jogo::cstring::destroi_cstring_da_pilha(&mut s_path);
+        destruir(s_path.as_mut_ptr());
         #[cfg(feature = "devtools")]
         registrar_caminho_solto(c, &antes, &s_path);
         if (g.add(0x0c) as *const u32).read() == k0 {
@@ -1770,13 +1938,18 @@ pub(crate) struct PatchDeRecurso {
     /// token). Fica retido (1 template por alvo, consciente).
     pub(crate) alvo_token: [u64; 2],
     /// Alvo `.app`: o patch também entra nos extratores de aparência do `EntityBuilder` (51f-2).
-    pub(crate) app: bool,
+    pub(crate) caminhos_app: Option<std::sync::Arc<(String, String)>>,
 }
 
 /// Tabela viva do `resource.patch` com os índices que os ganchos de carga consultam. Tudo entra junto sob a trava de `PATCHES_DE_RECURSO`, então um índice
 /// nunca aponta para outra versão de `patches`.
 pub(crate) struct TabelaDePatches {
     pub(crate) patches: Vec<PatchDeRecurso>,
+    revisao: u64,
+    /// Caminho do alvo → instâncias dos tokens dos patches que ele espera no Deserialize.
+    pub(crate) esperas: Option<std::collections::HashMap<u64, Vec<u64>>>,
+    pub(crate) mescla_no_builder: bool,
+    pub(crate) mescla_de_aparencia: bool,
     /// `(alvo, índice em patches)` ordenado pelo alvo e, no mesmo alvo, pela ordem da tabela: o gancho de cada carga busca o caminho do recurso em
     /// O(log n), em vez de varrer `patches`. Vec ordenado e não `HashMap`: cabe no `static` const e, de 32 a 1.000 patches,
     /// empatou ou ganhou do `HashMap` (`busca_por_alvo_custo`).
@@ -1789,7 +1962,7 @@ pub(crate) struct TabelaDePatches {
 }
 
 impl TabelaDePatches {
-    pub(crate) const VAZIA: TabelaDePatches = TabelaDePatches { patches: Vec::new(), por_alvo: Vec::new(), com_alvo_token: Vec::new(), apps: Vec::new() };
+    pub(crate) const VAZIA: TabelaDePatches = TabelaDePatches { patches: Vec::new(), revisao: 0, esperas: None, mescla_no_builder: false, mescla_de_aparencia: false, por_alvo: Vec::new(), com_alvo_token: Vec::new(), apps: Vec::new() };
 
     pub(crate) fn nova(patches: Vec<PatchDeRecurso>) -> TabelaDePatches {
         let mut por_alvo: Vec<(u64, u32)> = patches.iter().zip(0u32..).map(|(p, i)| (p.alvo, i)).collect();
@@ -1797,8 +1970,22 @@ impl TabelaDePatches {
         por_alvo.sort_by_key(|&(alvo, _)| alvo);
         let indices = |f: fn(&PatchDeRecurso) -> bool| patches.iter().zip(0u32..).filter(|(p, _)| f(p)).map(|(_, i)| i).collect::<Vec<u32>>();
         let com_alvo_token = indices(|p| p.alvo_token[0] != 0);
-        let apps = indices(|p| p.app);
-        TabelaDePatches { patches, por_alvo, com_alvo_token, apps }
+        let apps = indices(|p| p.caminhos_app.is_some());
+        TabelaDePatches { patches, revisao: 0, esperas: None, mescla_no_builder: false, mescla_de_aparencia: false, por_alvo, com_alvo_token, apps }
+    }
+
+    fn completar_tokens_de_alvo(&mut self, tokens: &std::collections::HashMap<u64, [u64; 2]>) {
+        self.com_alvo_token.clear();
+        for (patch, i) in self.patches.iter_mut().zip(0u32..) {
+            if patch.alvo_token[0] == 0 {
+                if let Some(token) = tokens.get(&patch.alvo) {
+                    patch.alvo_token = *token;
+                }
+            }
+            if patch.alvo_token[0] != 0 {
+                self.com_alvo_token.push(i);
+            }
+        }
     }
 
     /// Índices dos patches cujo alvo é `caminho`, na ordem da tabela.
@@ -1852,30 +2039,173 @@ pub(crate) use bwms_primitives::{
 };
 
 /// Linhas da tabela como estão no arquivo (`bwms_primitives::tabelas::ResourcePatch`; linha fora do formato fica de fora). O install já resolveu os mods
-/// entre si (`bwms_primitives::instalacao::tabelas_de_runtime::emit_resource_patch_table`: alvo que é patch sai, par repetido entra uma vez, props do último config
-/// do patch). Props em máscara hex (`0x…`); `-` liga todas; tabela posta à mão pode
+/// entre si (`bwms_primitives::instalacao::tabelas_de_runtime::emit_resource_patch_table`: alvo que é patch sai, par repetido entra uma vez com as props
+/// da última declaração do par). Props em máscara hex (`0x…`); `-` liga todas; tabela posta à mão pode
 /// trazer os nomes (`bwms_primitives::a17_props_mascara`).
 pub(crate) fn linhas_da_tabela_de_patches(texto: &str) -> Vec<bwms_primitives::tabelas::ResourcePatch<'_>> {
     bwms_primitives::tabelas::ler(texto, bwms_primitives::tabelas::ResourcePatch::ler).flatten().collect()
 }
 
+// Os ganchos levam ponteiros de recursos para fora da trava da tabela. Mantemos uma
+// referência por par (instância, bloco) até o fim do processo, inclusive após recargas.
+static TOKENS_RETIDOS_DOS_PATCHES: Mutex<std::collections::BTreeSet<[u64; 2]>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn reter_token_em(
+    retidos: &Mutex<std::collections::BTreeSet<[u64; 2]>>,
+    token: [u64; 2],
+    soltar: impl FnOnce([u64; 2]),
+) -> [u64; 2] {
+    if token[0] == 0 || token[1] == 0 {
+        return token;
+    }
+    let novo = retidos.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(token);
+    if !novo {
+        soltar(token);
+    }
+    token
+}
+
+/// Recebe o forte de LoadAsync. Um token já retido continua vivo enquanto devolvemos o forte duplicado.
+unsafe fn reter_token_de_patch(token: [u64; 2]) -> [u64; 2] {
+    reter_token_em(&TOKENS_RETIDOS_DOS_PATCHES, token, |duplicado| {
+        if let Some(soltar) = crate::jogo::recursos::SoltarToken::resolver() {
+            soltar.soltar(duplicado);
+        }
+    })
+}
+
 /// Troca a tabela viva inteira, com os índices montados fora da trava. Toda mescla do `#17`/`#51` consulta `PATCHES_DE_RECURSO`: tabela vazia desliga a mescla.
-fn publicar_tabela_de_patches(patches: Vec<PatchDeRecurso>) -> usize {
-    let n = patches.len();
-    let tabela = TabelaDePatches::nova(patches);
-    if let Ok(mut g) = PATCHES_DE_RECURSO.write() {
+pub(crate) fn publicar_tabela_de_patches(
+    mut tabela: TabelaDePatches,
+    esperas: std::collections::HashMap<u64, Vec<u64>>,
+    espera_ativa: bool,
+) -> Option<u64> {
+    let n = tabela.patches.len();
+    tabela.esperas = (espera_ativa && !esperas.is_empty()).then_some(esperas);
+    let revisao;
+    {
+        let mut g = PATCHES_DE_RECURSO.write().ok()?;
+        revisao = g.revisao.wrapping_add(1);
+        tabela.revisao = revisao;
+        let cargas_pendentes = tabela.mescla_de_aparencia && tabela.apps().any(|p| p.token[0] != 0);
         *g = tabela;
+        CARGAS_DE_DEFINICAO_PENDENTES.store(cargas_pendentes, Ordering::Release);
+        ESPERA_DE_PATCH_ATIVA.store(espera_ativa, Ordering::Release);
+        PATCHES_DE_RECURSO_ATIVOS.store(n > 0, Ordering::Release);
+        if let Ok(mut avisos) = AVISOS_DE_PATCH_APP.lock() {
+            if !avisos.is_empty() {
+                avisos.clear();
+                AVISOS_DE_PATCH_APP_MUDARAM.store(true, Ordering::Release);
+            }
+        }
     }
-    PATCHES_DE_RECURSO_ATIVOS.store(n > 0, Ordering::Relaxed);
-    if n == 0 {
-        limpar_esperas();
+    Some(revisao)
+}
+
+#[cfg(test)]
+#[test]
+fn recarga_de_patches_devolve_fortes_repetidos_e_preserva_tokens_distintos() {
+    use std::sync::atomic::AtomicU32;
+
+    let retidos = Mutex::new(std::collections::BTreeSet::new());
+    let refs_anteriores = AtomicU32::new(0);
+    let refs_novas = AtomicU32::new(0);
+    let anterior = [7, &refs_anteriores as *const AtomicU32 as u64];
+    let novo = [7, &refs_novas as *const AtomicU32 as u64];
+    let soltar = crate::jogo::recursos::SoltarToken::sem_alocador_do_jogo();
+
+    for (token, refs) in [(anterior, &refs_anteriores), (novo, &refs_novas), (anterior, &refs_anteriores), (novo, &refs_novas)] {
+        refs.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(reter_token_em(&retidos, token, |duplicado| unsafe { soltar.soltar(duplicado) }), token);
     }
-    n
+
+    assert_eq!(refs_anteriores.load(Ordering::SeqCst), 1);
+    assert_eq!(refs_novas.load(Ordering::SeqCst), 1);
+    assert_eq!(retidos.into_inner().unwrap(), std::collections::BTreeSet::from([anterior, novo]));
+}
+
+fn precisa_token_do_alvo(alvo: &str, props: u32) -> bool {
+    props & (A17_PROP_COMPONENTS | A17_PROP_ENTITY) != 0 && alvo.to_ascii_lowercase().ends_with(".ent")
+}
+
+unsafe fn carregar_tokens_dos_alvos(revisao: u64, alvos: std::collections::BTreeSet<u64>) {
+    if alvos.is_empty() {
+        return;
+    }
+    // LoadAsync pode executar PostLoad em outra thread. A tabela e as esperas do alvo já estão publicadas.
+    let tokens: std::collections::HashMap<_, _> = alvos.into_iter()
+        .filter_map(|alvo| token_do_path(alvo).filter(|token| token[0] != 0).map(|token| (alvo, token))).collect();
+    if let Ok(mut tabela) = PATCHES_DE_RECURSO.write() {
+        if tabela.revisao == revisao {
+            // Só transfere fortes dos tokens que a revisão publicou.
+            let publicados = tabela.patches.iter()
+                .filter(|p| p.alvo_token[0] == 0 && tokens.contains_key(&p.alvo))
+                .map(|p| p.alvo)
+                .collect::<std::collections::BTreeSet<_>>();
+            tabela.completar_tokens_de_alvo(&tokens);
+            drop(tabela);
+            let soltar = crate::jogo::recursos::SoltarToken::resolver();
+            for (alvo, token) in tokens {
+                if publicados.contains(&alvo) {
+                    reter_token_de_patch(token);
+                } else if let Some(soltar) = &soltar {
+                    soltar.soltar(token);
+                }
+            }
+            return;
+        }
+    }
+    for token in tokens.into_values() {
+        if let Some(soltar) = crate::jogo::recursos::SoltarToken::resolver() {
+            soltar.soltar(token);
+        }
+    }
 }
 
 /// Os patches de recurso que o depot não tem na última carga da tabela, `(mod_id, caminho do patch)`: a linha deles sai da tabela, e o mod
 /// dono fica amarelo (`mods_do_usuario::pasta_mods::estados_dos_mods`).
 static PATCHES_FORA_DO_DEPOT: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MotivoDeAvisoPatchApp {
+    RecursoIndisponivel,
+    ComponentesIndisponiveis,
+    DefinicoesIlegiveis,
+    DefinicaoNaoAnexada(u64),
+    DefinicaoSemPacote(u64),
+    ComponentesNaoMesclados(u64),
+    ParteIndisponivel(u64),
+}
+
+type AvisoDePatchApp = (String, std::sync::Arc<(String, String)>, MotivoDeAvisoPatchApp);
+static AVISOS_DE_PATCH_APP: Mutex<std::collections::BTreeSet<AvisoDePatchApp>> = Mutex::new(std::collections::BTreeSet::new());
+static AVISOS_DE_PATCH_APP_MUDARAM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn guardar_aviso_de_patch_app(patch: &PatchDeRecurso, motivo: MotivoDeAvisoPatchApp, falhou: bool) {
+    let Some(caminhos) = patch.caminhos_app.as_ref() else { return };
+    let Ok(tabela) = PATCHES_DE_RECURSO.read() else { return };
+    // Uma carga que começou antes da troca da tabela não publica resultados de um patch removido.
+    if !tabela.do_alvo(patch.alvo).any(|p| p.patch == patch.patch && p.mod_id == patch.mod_id && p.token == patch.token) {
+        return;
+    }
+    let Ok(mut avisos) = AVISOS_DE_PATCH_APP.lock() else { return };
+    let chave = (patch.mod_id.clone(), caminhos.clone(), motivo);
+    let mudou = if falhou { avisos.insert(chave) } else { avisos.remove(&chave) };
+    if mudou {
+        AVISOS_DE_PATCH_APP_MUDARAM.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn avisos_de_patch_app() -> Vec<AvisoDePatchApp> {
+    AVISOS_DE_PATCH_APP.lock().map(|avisos| avisos.iter().cloned().collect()).unwrap_or_default()
+}
+
+pub(crate) fn avisos_de_patch_app_tick() {
+    if AVISOS_DE_PATCH_APP_MUDARAM.swap(false, Ordering::AcqRel) {
+        crate::mods_do_usuario::pasta_mods::publicar_avisos_de_patch_app();
+    }
+}
 
 pub(crate) fn patches_fora_do_depot() -> Vec<(String, String)> {
     PATCHES_FORA_DO_DEPOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
@@ -1902,29 +2232,54 @@ fn guardar_patches_fora_do_depot(fora: Vec<(String, String)>) {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn recarga_sem_tabela_de_patches_limpa_aviso_de_recurso_antigo() {
+    let aviso = ("Mods/Joias/visibilidade".to_string(), "mod\\colar_fpp.app".to_string());
+    guardar_patches_fora_do_depot(vec![aviso.clone()]);
+    assert_eq!(patches_fora_do_depot(), [aviso]);
+    let inexistente = std::env::temp_dir().join(format!("bwms-tabela-ausente-{}", std::process::id()));
+    let carregadas = unsafe { carregar_tabela_de_patches(inexistente.to_str().unwrap()) };
+    assert_eq!(carregadas, 0);
+    let avisos = patches_fora_do_depot();
+    guardar_patches_fora_do_depot(Vec::new());
+    assert!(avisos.is_empty(), "aviso antigo reapareceu: {avisos:?}");
+}
+
 /// Carrega `bwms-resource-patch.txt` na carga das tabelas (game thread): classes e tipo da mescla, token de cada patch e o hook. Devolve os patches ligados.
 /// Arquivo ausente ou carga que não monta deixa a tabela vazia: a mescla desliga em vez de ficar com a tabela da carga anterior.
 pub(crate) unsafe fn carregar_tabela_de_patches(arquivo: &str) -> usize {
-    let Ok(texto) = std::fs::read_to_string(arquivo) else { return publicar_tabela_de_patches(Vec::new()) };
-    let linhas = linhas_da_tabela_de_patches(&texto);
-    let Some(reg) = crate::rtti::Registry::obtain() else { return publicar_tabela_de_patches(Vec::new()) };
+    let esvaziar = || {
+        if publicar_tabela_de_patches(TabelaDePatches::VAZIA, std::collections::HashMap::new(), false).is_some() {
+            guardar_patches_fora_do_depot(Vec::new());
+        }
+        0
+    };
+    let Some(reg) = crate::rtti::Registry::obtain() else { return esvaziar() };
     if let Err(motivo) = guardar_classes_da_mescla(&reg) {
         crate::veredito_dev!("[a17] tabela {arquivo}: mescla desligada — {motivo}");
-        return publicar_tabela_de_patches(Vec::new());
+        return esvaziar();
     }
+    CLASSE_ENTENTITYTEMPLATE.store(reg.class_by_name("entEntityTemplate"), Ordering::Relaxed);
+    guardar_offsets_do_template(&reg);
+    // A tag AppearanceParts também pode vir de um .app carregado direto do archive.
+    preparar_inclusao_de_partes(&reg);
+
+    let Ok(texto) = std::fs::read_to_string(arquivo) else { return esvaziar() };
+    let linhas = linhas_da_tabela_de_patches(&texto);
+    #[cfg(feature = "devtools")]
+    crate::selftest::sondar_cache_dos_apps(&linhas);
     let mut patches: Vec<PatchDeRecurso> = Vec::new();
     // Classes dos recursos de patch conferidas nos hooks (`recurso_do_patch_da_classe`): patch de outra classe fica de fora.
-    CLASSE_ENTENTITYTEMPLATE.store(reg.class_by_name("entEntityTemplate"), Ordering::Relaxed);
     CLASSE_APPEARANCERESOURCE.store(reg.class_by_name("appearanceAppearanceResource"), Ordering::Relaxed);
     CLASSE_MORPHTARGETMESH.store(reg.class_by_name("MorphTargetMesh"), Ordering::Relaxed);
     // Os hooks do `PostLoad` do template (51a) e do `AppearanceResource` (51c) entram antes de pedir os tokens: alvo que carregar depois disso passa pela
     // mescla. O tipo do alvo sai da extensão do caminho.
     let alvo_de = |l: &bwms_primitives::tabelas::ResourcePatch, ext: &str| l.alvo.to_ascii_lowercase().ends_with(ext);
     if linhas.iter().any(|l| alvo_de(l, ".ent") && l.props & (A17_PROP_APPEARANCES | A17_PROP_DEPENDENCIES | A17_PROP_VISUALTAGS) != 0) {
-        guardar_offsets_do_template(&reg);
         install_template_postload_hook();
     }
-    if linhas.iter().any(|l| alvo_de(l, ".app") && l.props & (A17_PROP_APPEARANCES | A17_PROP_CENSORSHIP) != 0) {
+    if linhas.iter().any(|l| alvo_de(l, ".app") && patch_do_app_no_postload(l.props, true)) {
         guardar_offsets_do_app(&reg);
         install_app_postload_hook();
     }
@@ -1990,10 +2345,10 @@ pub(crate) unsafe fn carregar_tabela_de_patches(arquivo: &str) -> usize {
     // 51f-2: alvo `.app` também passa pelo job do builder (componentes da definição homônima do patch nos extratores de aparência).
     let teste_51f2 = marcador_individual("a51f2-teste");
     let app_51f2 = teste_51f2 || linhas.iter().any(|l| alvo_de(l, ".app"));
-    let builder_51f =
-        teste_51f || app_51f2 || linhas.iter().any(|l| alvo_de(l, ".ent") && l.props & (A17_PROP_COMPONENTS | A17_PROP_ENTITY) != 0);
+    let builder_51f = teste_51f || app_51f2 || linhas.iter().any(|l| precisa_token_do_alvo(l.alvo, l.props));
     let mut inexistentes: Vec<u64> = Vec::new();
     let mut fora: Vec<(String, String)> = Vec::new();
+    let mut alvos_de_template = std::collections::BTreeSet::new();
     for bwms_primitives::tabelas::ResourcePatch { mod_id, patch, alvo, props } in linhas {
         let app = alvo.to_ascii_lowercase().ends_with(".app");
         let h = bwms_primitives::resource_path_hash(patch);
@@ -2013,15 +2368,14 @@ pub(crate) unsafe fn carregar_tabela_de_patches(arquivo: &str) -> usize {
         let a = bwms_primitives::resource_path_hash(alvo);
         let token = match patches.iter().find(|p| p.patch == h) {
             Some(p) => p.token,
-            None => token_do_path(h).unwrap_or([0; 2]),
+            None => reter_token_de_patch(token_do_path(h).unwrap_or([0; 2])),
         };
-        // Só a extração de parte (17d/17e) usa o token do alvo; o template alvo da 51a carrega quando o jogo pede e passa pelo hook do `PostLoad`.
-        let alvo_token = match patches.iter().find(|p| p.alvo == a && p.alvo_token[0] != 0) {
-            Some(p) => p.alvo_token,
-            None if props & (A17_PROP_COMPONENTS | A17_PROP_ENTITY) != 0 => token_do_path(a).unwrap_or([0; 2]),
-            None => [0; 2],
-        };
-        patches.push(PatchDeRecurso { mod_id: mod_id.to_string(), patch: h, alvo: a, props, token, alvo_token, app });
+        // Só a extração de partes de templates usa o token do alvo. Um .app com todas as props tem também o bit components.
+        if precisa_token_do_alvo(alvo, props) {
+            alvos_de_template.insert(a);
+        }
+        let caminhos_app = app.then(|| std::sync::Arc::new((patch.to_string(), alvo.to_string())));
+        patches.push(PatchDeRecurso { mod_id: mod_id.to_string(), patch: h, alvo: a, props, token, alvo_token: [0; 2], caminhos_app });
     }
     guardar_patches_fora_do_depot(fora);
     // Teste da 51f (`~/.bwms-hook-a51f-teste`): os templates do V entram como patch de si mesmos com `components`. O install tira alvo que também é patch,
@@ -2030,8 +2384,8 @@ pub(crate) unsafe fn carregar_tabela_de_patches(arquivo: &str) -> usize {
     if teste_51f {
         for c in A51F_TESTE_ALVOS {
             let h = bwms_primitives::resource_path_hash(c);
-            let t = token_do_path(h).unwrap_or([0; 2]);
-            patches.push(PatchDeRecurso { mod_id: "bwms-teste-51f".to_string(), patch: h, alvo: h, props: A17_PROP_COMPONENTS, token: t, alvo_token: t, app: false });
+            let t = reter_token_de_patch(token_do_path(h).unwrap_or([0; 2]));
+            patches.push(PatchDeRecurso { mod_id: "bwms-teste-51f".to_string(), patch: h, alvo: h, props: A17_PROP_COMPONENTS, token: t, alvo_token: t, caminhos_app: None });
         }
     }
     let n = patches.len();
@@ -2039,44 +2393,28 @@ pub(crate) unsafe fn carregar_tabela_de_patches(arquivo: &str) -> usize {
     let sem_token = patches.iter().filter(|p| p.token[0] == 0).count();
     // 51k: alvo → tokens dos patches que ele espera no `Deserialize` (sem ciclo; o teste da 51f, patch de si mesmo, sai por ciclo).
     let (esperas, fora_por_ciclo) = esperas_da_tabela(&patches);
-    publicar_tabela_de_patches(patches);
-    preparar_esperas(esperas, fora_por_ciclo);
-    MESCLA_NO_BUILDER_ATIVA.store(n > 0 && builder_51f, Ordering::Relaxed);
+    // O Deserialize precisa enxergar as esperas da mesma revisão que a mescla consulta.
+    let espera_ativa = preparar_gancho_de_espera(esperas.len(), fora_por_ciclo);
     if n > 0 {
         install_extract_part_components_hook();
         // 17e v3 provada no boot 124 (`garment-ok=true`): roda com a tabela; o marcador só liga o veredito do tick.
         install_garment_extract_job_hook();
         if builder_51f {
-            MESCLA_DE_APARENCIA_ATIVA.store(app_51f2, Ordering::Relaxed);
+            install_job_do_builder_hook();
             A51F2_TESTE.store(teste_51f2, Ordering::Relaxed);
             let teste_none = marcador_individual("a51f2-none-teste");
             A51F2_TESTE_NONE.store(teste_none, Ordering::Relaxed);
             if teste_none {
                 crate::veredito_dev!("[a51f2] teste com as definições do patch sem nome (None): a 1ª definição vale pra toda aparência");
             }
-            install_job_do_builder_hook();
-            crate::veredito_dev!(
-                "[a51f] hook do job de componentes do EntityBuilder {}",
-                if ORIG_JOB_DO_BUILDER.load(Ordering::Relaxed) == 0 { "FALHOU" } else { "instalado" }
-            );
         }
     }
-    // 51f-3: `IncludeAppearanceParts` não depende de patch — liga com qualquer linha na tabela e com o teste (`~/.bwms-hook-a51f3-teste`, que pede já na
-    // carga o token da parte de teste, pra ela estar pronta quando o builder do V rodar).
-    let teste_51f3 = marcador_individual("a51f3-teste");
-    if n > 0 || teste_51f3 {
-        A51F3_TESTE.store(teste_51f3, Ordering::Relaxed);
-        if teste_51f3 {
-            let _ = token_da_parte(bwms_primitives::resource_path_hash(A51B_TESTE_ALVO));
-        }
-        INCLUSAO_DE_PARTES_ATIVA.store(true, Ordering::Relaxed);
-        install_job_do_builder_hook();
-        crate::veredito_dev!(
-            "[a51f3] inclusão de partes ligada (teste {teste_51f3}, tag AppearanceParts {:#018x}); hook do job de componentes do EntityBuilder {}",
-            tag_appearance_parts(),
-            if ORIG_JOB_DO_BUILDER.load(Ordering::Relaxed) == 0 { "FALHOU" } else { "instalado" }
-        );
-    }
+    // Os jobs podem entrar assim que a tabela aparecer, inclusive sem token explícito do alvo.
+    let mut tabela = TabelaDePatches::nova(patches);
+    tabela.mescla_no_builder = n > 0 && builder_51f;
+    tabela.mescla_de_aparencia = tabela.mescla_no_builder && app_51f2;
+    let Some(revisao) = publicar_tabela_de_patches(tabela, esperas, espera_ativa) else { return 0 };
+    carregar_tokens_dos_alvos(revisao, alvos_de_template);
     crate::veredito_dev!("[a17] tabela {arquivo}: {n} patch(es) de parte de {mods} mod(s), {sem_token} sem token");
     n
 }
@@ -2105,13 +2443,16 @@ unsafe fn lista_de_u64(obj: *const u8, off: usize) -> Option<Vec<u64>> {
 unsafe fn anexar_handle_no_array(arr: *mut u8, h: [u64; 2]) -> bool {
     let (_, n, cap) = dynarray_no_campo(arr, 0);
     if n + 1 > cap {
-        let mover = if n == 0 { std::ptr::null() } else { crate::rebase(crate::jogo::listas::MOVER_HANDLES_VM) as *const c_void };
+        let Some(mover) = crate::jogo::listas::mover_handles(n) else { return false };
         crate::jogo::listas::reservar(arr as *mut c_void, (n + 1) as u32, 0x10, 8, mover);
         if dynarray_no_campo(arr, 0).2 < n + 1 {
             return false;
         }
     }
     let b = dynarray_no_campo(arr, 0).0;
+    if b.is_null() {
+        return false;
+    }
     (b.add(n * 16) as *mut u64).write_unaligned(h[0]);
     (b.add(n * 16 + 8) as *mut u64).write_unaligned(h[1]);
     (arr.add(0x0c) as *mut u32).write_unaligned((n + 1) as u32);
@@ -2326,18 +2667,13 @@ fn resumo_da_lista(campo: &str, antes: usize, depois: usize, ok: bool) -> String
     format!("{campo} {antes} → {depois} ({}); ", if ok { "ok" } else { "sem capacidade" })
 }
 
-/// Junta numa lista de 8 B do alvo (`alvo + off`) os valores da do patch (`patch + off`) que ela não tem; com `no_depot`, só os caminhos que o
-/// depot tem. Devolve `(antes, depois, ok)`, ou `None` com uma das listas ilegível.
-unsafe fn juntar_lista_de_u64(alvo: *mut u8, patch: *const u8, off: usize, no_depot: Option<&str>) -> Option<(usize, usize, bool)> {
+/// Junta os valores novos do patch que passam pelo filtro. Devolve `(antes, depois, ok)`, ou `None` com uma das listas ilegível.
+unsafe fn juntar_lista_de_u64(alvo: *mut u8, patch: *const u8, off: usize, mut aceita: impl FnMut(u64) -> bool) -> Option<(usize, usize, bool)> {
     let (existentes, novos) = (lista_de_u64(alvo, off)?, lista_de_u64(patch, off)?);
     let plano: Vec<PassoDaMescla> = plano_de_novos(&existentes, &novos)
         .into_iter()
         .zip(&novos)
-        .map(|(novo, &v)| match (novo, no_depot) {
-            (true, Some(onde)) if !existe_no_depot_ou_conta(v, onde) => PassoDaMescla::Pula,
-            (true, _) => PassoDaMescla::Anexa,
-            (false, _) => PassoDaMescla::Pula,
-        })
+        .map(|(novo, &v)| if novo && aceita(v) { PassoDaMescla::Anexa } else { PassoDaMescla::Pula })
         .collect();
     if !plano.iter().any(|p| matches!(p, PassoDaMescla::Anexa)) {
         return Some((existentes.len(), existentes.len(), true));
@@ -2402,7 +2738,7 @@ pub(crate) unsafe fn mesclar_tags_do_schema(alvo: *mut u8, ptpl: *const u8) -> S
     if schema.is_null() || !crate::memoria::is_readable(schema as *const c_void, SCHEMA_VISUALTAGS_OFF + 0x10) {
         return "schema do alvo ilegível; ".into();
     }
-    match juntar_lista_de_u64(schema, pschema, SCHEMA_VISUALTAGS_OFF, None) {
+    match juntar_lista_de_u64(schema, pschema, SCHEMA_VISUALTAGS_OFF, |_| true) {
         Some((antes, depois, ok)) => resumo_da_lista("visualTags", antes, depois, ok),
         None => "visualTags do alvo ilegíveis; ".into(),
     }
@@ -2449,7 +2785,7 @@ pub(crate) unsafe fn mesclar_patches_no_template(tpl: *mut c_void) {
             }
         }
         if props & A17_PROP_DEPENDENCIES != 0 {
-            match juntar_lista_de_u64(alvo, ptpl, TEMPLATE_DEPENDENCIES_OFF, Some("resolvedDependencies do template")) {
+            match juntar_lista_de_u64(alvo, ptpl, TEMPLATE_DEPENDENCIES_OFF, |v| existe_no_depot_ou_conta(v, "resolvedDependencies do template")) {
                 Some((antes, depois, ok)) => resumo += &resumo_da_lista("resolvedDependencies", antes, depois, ok),
                 None => resumo += "resolvedDependencies ilegíveis; ",
             }
@@ -2493,11 +2829,15 @@ pub(crate) static CLASSE_MORPHTARGETMESH: AtomicPtr<c_void> = AtomicPtr::new(std
 
 /// O depot tem o caminho (`CheckResource` do motor, `0x10151aa2c`). Sem depot capturado ou caminho 0 conta como existente.
 pub(crate) unsafe fn existe_no_depot(caminho: u64) -> bool {
-    let depot = crate::arquivos_do_jogo::PATHB_DEPOT.load(Ordering::Relaxed);
+    let depot = PATHB_DEPOT.load(Ordering::Relaxed);
     if depot.is_null() || caminho == 0 {
         return true;
     }
-    let f: unsafe extern "C" fn(*mut c_void, u64) -> u8 = std::mem::transmute(crate::rebase(0x1_0151_aa2c));
+    let endereco = crate::rebase(0x1_0151_aa2c);
+    if endereco.is_null() {
+        return true;
+    }
+    let f: unsafe extern "C" fn(*mut c_void, u64) -> u8 = std::mem::transmute(endereco);
     f(depot, caminho) != 0
 }
 
@@ -2544,28 +2884,16 @@ pub(crate) enum PassoDaDefinicao {
     Nova,
 }
 
-/// Plano das definições do patch sobre os nomes do alvo (`0` = nome `None`): `None` modifica todas (inclusive as anexadas antes nesta chamada);
-/// nome que um patch anterior do mesmo recurso anexou (`anexados`) não modifica nenhuma; nome existente modifica a 1ª ocorrência; nome novo é
-/// `Nova`, vai pro fim dos nomes e pra `anexados`.
-pub(crate) fn plano_das_definicoes(existentes: &[u64], patch: &[u64], anexados: &mut Vec<u64>) -> Vec<PassoDaDefinicao> {
-    let mut nomes = existentes.to_vec();
-    patch
-        .iter()
-        .map(|&nome| {
-            if nome == 0 {
-                return PassoDaDefinicao::Modifica((0..nomes.len()).collect());
-            }
-            match nomes.iter().position(|&n| n == nome) {
-                Some(_) if anexados.contains(&nome) => PassoDaDefinicao::Modifica(Vec::new()),
-                Some(i) => PassoDaDefinicao::Modifica(vec![i]),
-                None => {
-                    nomes.push(nome);
-                    anexados.push(nome);
-                    PassoDaDefinicao::Nova
-                }
-            }
-        })
-        .collect()
+/// Decide a próxima mescla a partir das definições que já estão no alvo.
+pub(crate) fn passo_da_definicao(existentes: &[u64], nome: u64, anexados: &[u64]) -> PassoDaDefinicao {
+    if nome == 0 {
+        return PassoDaDefinicao::Modifica((0..existentes.len()).collect());
+    }
+    match existentes.iter().position(|&n| n == nome) {
+        Some(_) if anexados.contains(&nome) => PassoDaDefinicao::Modifica(Vec::new()),
+        Some(i) => PassoDaDefinicao::Modifica(vec![i]),
+        None => PassoDaDefinicao::Nova,
+    }
 }
 
 /// Offsets do `appearanceAppearanceResource` e da `appearanceAppearanceDefinition` pelo RTTI, conferidos contra as constantes (game thread, na carga da tabela).
@@ -2591,20 +2919,20 @@ pub(crate) unsafe fn guardar_offsets_do_app(reg: &crate::rtti::Registry) {
 
 /// A#51 51c: uma definição do patch (`pd`) numa definição do alvo (`d`), conforme `props`; devolve quantos entraram de `partsValues`,
 /// `resolvedDependencies`, `visualTags` e `partsOverrides`.
-pub(crate) unsafe fn mesclar_definicao(d: *mut u8, pd: *const u8, props: u32) -> [usize; 4] {
+unsafe fn mesclar_definicao(d: *mut u8, pd: *const u8, props: u32, aceita_parte: impl FnMut(u64) -> bool) -> [usize; 4] {
     let mut n = [0usize; 4];
     if d as *const u8 == pd {
         return n;
     }
     let entraram = |r: Option<(usize, usize, bool)>| r.map_or(0, |(antes, depois, _)| depois.saturating_sub(antes));
     if props & A17_PROP_PARTSVALUES != 0 {
-        n[0] = entraram(juntar_lista_de_u64(d, pd, APPDEF_PARTSVALUES_OFF, Some("partsValues da definição")));
+        n[0] = entraram(juntar_lista_de_u64(d, pd, APPDEF_PARTSVALUES_OFF, aceita_parte));
     }
     if props & A17_PROP_DEPENDENCIES != 0 {
-        n[1] = entraram(juntar_lista_de_u64(d, pd, APPDEF_DEPENDENCIES_OFF, Some("resolvedDependencies da definição")));
+        n[1] = entraram(juntar_lista_de_u64(d, pd, APPDEF_DEPENDENCIES_OFF, |v| existe_no_depot_ou_conta(v, "resolvedDependencies da definição")));
     }
     if props & A17_PROP_VISUALTAGS != 0 {
-        n[2] = entraram(juntar_lista_de_u64(d, pd, APPDEF_VISUALTAGS_OFF, None));
+        n[2] = entraram(juntar_lista_de_u64(d, pd, APPDEF_VISUALTAGS_OFF, |_| true));
     }
     if props & A17_PROP_PARTSOVERRIDES != 0 {
         n[3] = copiar_parts_overrides(d, pd);
@@ -2657,6 +2985,9 @@ pub(crate) unsafe fn copiar_parts_overrides(d: *mut u8, pd: *const u8) -> usize 
 
 /// Handles de definições (`DynArray<Handle<AppearanceDefinition>>` em `recurso + 0x98`), com cada definição legível até as dependências; `None` se algo não é.
 pub(crate) unsafe fn definicoes_do_app(recurso: *const u8) -> Option<Vec<[u64; 2]>> {
+    if recurso.is_null() || !crate::memoria::is_readable(recurso as *const c_void, APPRESOURCE_APPEARANCES_OFF + 0x10) {
+        return None;
+    }
     let (b, n, _) = dynarray_no_campo(recurso, APPRESOURCE_APPEARANCES_OFF);
     if n > 0 && !crate::memoria::is_readable(b as *const c_void, n * 16) {
         return None;
@@ -2666,31 +2997,43 @@ pub(crate) unsafe fn definicoes_do_app(recurso: *const u8) -> Option<Vec<[u64; 2
 }
 
 /// A#51 51c: definições (`appearances`) do recurso do patch no recurso alvo; devolve o resumo pro log.
-pub(crate) unsafe fn mesclar_definicoes(alvo: *mut u8, pres: *const u8, props: u32, anexados: &mut Vec<u64>) -> String {
-    let (Some(mut defs), Some(pdefs)) = (definicoes_do_app(alvo), definicoes_do_app(pres)) else { return "definições ilegíveis; ".into() };
+unsafe fn mesclar_definicoes(alvo: *mut u8, pres: *const u8, patch: &PatchDeRecurso, anexados: &mut Vec<u64>) -> String {
+    let (Some(mut defs), Some(pdefs)) = (definicoes_do_app(alvo), definicoes_do_app(pres)) else {
+        guardar_aviso_de_patch_app(patch, MotivoDeAvisoPatchApp::DefinicoesIlegiveis, true);
+        return "definições ilegíveis; ".into();
+    };
+    guardar_aviso_de_patch_app(patch, MotivoDeAvisoPatchApp::DefinicoesIlegiveis, false);
     let nome = |h: &[u64; 2]| ((h[0] as *const u8).add(APPDEF_NAME_OFF) as *const u64).read_unaligned();
-    let existentes: Vec<u64> = defs.iter().map(nome).collect();
-    let novos: Vec<u64> = pdefs.iter().map(nome).collect();
-    let plano = plano_das_definicoes(&existentes, &novos, anexados);
+    let mut existentes: Vec<u64> = defs.iter().map(nome).collect();
+    let antes = defs.len();
     let arr = alvo.add(APPRESOURCE_APPEARANCES_OFF);
     let (mut novas, mut sem_capacidade, mut modificadas, mut itens) = (0usize, 0usize, 0usize, [0usize; 4]);
-    for (passo, ph) in plano.iter().zip(&pdefs) {
-        match passo {
+    for ph in &pdefs {
+        let nome_do_patch = nome(ph);
+        match passo_da_definicao(&existentes, nome_do_patch, anexados) {
             PassoDaDefinicao::Nova => {
                 // O alvo passa a dividir a definição do patch: o forte é do array do alvo.
                 crate::register::handle_strong_soma(ph, 1);
-                if anexar_handle_no_array(arr, *ph) {
+                let anexou = anexar_handle_no_array(arr, *ph);
+                if anexou {
                     defs.push(*ph);
+                    existentes.push(nome_do_patch);
+                    anexados.push(nome_do_patch);
                     novas += 1;
                 } else {
                     crate::register::handle_strong_soma(ph, -1);
                     sem_capacidade += 1;
                 }
+                guardar_aviso_de_patch_app(patch, MotivoDeAvisoPatchApp::DefinicaoNaoAnexada(nome_do_patch), !anexou);
             }
             PassoDaDefinicao::Modifica(indices) => {
-                for &i in indices {
-                    let Some(d) = defs.get(i) else { continue };
-                    let n = mesclar_definicao(d[0] as *mut u8, ph[0] as *const u8, props);
+                for i in indices {
+                    let d = &defs[i];
+                    let n = mesclar_definicao(d[0] as *mut u8, ph[0] as *const u8, patch.props, |caminho| {
+                        let existe = existe_no_depot_ou_conta(caminho, "partsValues da definição");
+                        guardar_aviso_de_patch_app(patch, MotivoDeAvisoPatchApp::ParteIndisponivel(caminho), !existe);
+                        existe
+                    });
                     for k in 0..4 {
                         itens[k] += n[k];
                     }
@@ -2701,7 +3044,7 @@ pub(crate) unsafe fn mesclar_definicoes(alvo: *mut u8, pres: *const u8, props: u
     }
     format!(
         "definições {} → {} ({novas} nova(s), {modificadas} mesclada(s), {sem_capacidade} sem capacidade; partsValues +{}, resolvedDependencies +{}, visualTags +{}, partsOverrides +{}); ",
-        existentes.len(),
+        antes,
         defs.len(),
         itens[0],
         itens[1],
@@ -2712,6 +3055,12 @@ pub(crate) unsafe fn mesclar_definicoes(alvo: *mut u8, pres: *const u8, props: u
 
 /// `censorshipMapping`: elemento de 0x18 B.
 const CENSORSHIPMAPPING_TAM: usize = 0x18;
+
+const PROPS_MESCLADAS_NO_POSTLOAD_APP: u32 = A17_PROP_APPEARANCES | A17_PROP_CENSORSHIP;
+
+fn patch_do_app_no_postload(props: u32, preparar_componentes: bool) -> bool {
+    props & PROPS_MESCLADAS_NO_POSTLOAD_APP != 0 || (preparar_componentes && props & A17_PROP_COMPONENTS != 0)
+}
 
 /// A#51 51c, no `PostLoad` do `appearanceAppearanceResource` (thread de job), antes da original. `anexados` é um por recurso alvo, dividido entre os
 /// patches dele.
@@ -2725,19 +3074,44 @@ pub(crate) unsafe fn mesclar_patches_no_app(res: *mut c_void) {
         return;
     }
     let caminho = (alvo.add(0x30) as *const u64).read_unaligned();
-    let mascara = A17_PROP_APPEARANCES | A17_PROP_CENSORSHIP;
-    let patches = patches_do_alvo(caminho, mascara);
+    if caminho == 0 || !PATCHES_DE_RECURSO_ATIVOS.load(Ordering::Relaxed) {
+        return;
+    }
+    let (mescla_de_aparencia, patches): (bool, Vec<PatchDeRecurso>) = {
+        let Ok(tabela) = PATCHES_DE_RECURSO.read() else { return };
+        let patches: Vec<_> = tabela
+            .do_alvo(caminho)
+            .filter(|p| patch_do_app_no_postload(p.props, tabela.mescla_de_aparencia && p.caminhos_app.is_some()))
+            .cloned()
+            .collect();
+        (tabela.mescla_de_aparencia, patches)
+    };
     let classe = CLASSE_APPEARANCERESOURCE.load(Ordering::Relaxed);
     let mut anexados = Vec::new();
-    for (pt, props) in patches {
-        let pres = recurso_do_patch_da_classe(pt, fim, classe);
+    for patch in patches {
+        let props = patch.props;
+        let mesclar_no_postload = props & PROPS_MESCLADAS_NO_POSTLOAD_APP != 0;
+        let pres = recurso_do_patch_da_classe(patch.token, fim, classe);
+        if mesclar_no_postload {
+            let indisponivel = pres.is_null();
+            if indisponivel {
+                PATCHES_DE_APP_NAO_PRONTOS.fetch_add(1, Ordering::Relaxed);
+            }
+            guardar_aviso_de_patch_app(&patch, MotivoDeAvisoPatchApp::RecursoIndisponivel, indisponivel);
+        }
         if pres.is_null() {
-            PATCHES_DE_APP_NAO_PRONTOS.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        if mescla_de_aparencia && patch.caminhos_app.is_some() && props & A17_PROP_COMPONENTS != 0 {
+            crate::aparencia::preparar_pacotes_do_patch_app(patch.patch, pres as u64);
+        }
+        // O extrator do EntityBuilder ainda é responsável pela mescla de components.
+        if !mesclar_no_postload {
             continue;
         }
         let mut resumo = String::new();
         if props & A17_PROP_APPEARANCES != 0 {
-            resumo += &mesclar_definicoes(alvo, pres, props, &mut anexados);
+            resumo += &mesclar_definicoes(alvo, pres, &patch, &mut anexados);
         }
         if props & A17_PROP_CENSORSHIP != 0 {
             let (pb, pn, _) = dynarray_no_campo(pres, APPRESOURCE_CENSORSHIPMAPPING_OFF);
@@ -2751,6 +3125,17 @@ pub(crate) unsafe fn mesclar_patches_no_app(res: *mut c_void) {
         PATCHES_DE_APP_APLICADOS.fetch_add(1, Ordering::Relaxed);
         crate::log_dev!("[a51c] recurso {caminho:#018x}: {resumo}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn postload_do_app_prepara_components_mesmo_sem_mesclar_definicoes() {
+    assert!(patch_do_app_no_postload(A17_PROP_COMPONENTS, true));
+    assert!(!patch_do_app_no_postload(A17_PROP_COMPONENTS, false));
+    assert!(patch_do_app_no_postload(A17_PROP_APPEARANCES, false));
+    assert!(patch_do_app_no_postload(A17_PROP_CENSORSHIP, false));
+    assert!(patch_do_app_no_postload(u32::MAX, true));
+    assert!(!patch_do_app_no_postload(A17_PROP_ENTITY, true));
 }
 
 // ===== A#51 51d: `MorphTargetMesh` =====
@@ -2821,7 +3206,11 @@ pub(crate) unsafe fn copiar_dynarray(arr: *mut u8, origem: *const u8, elem: usiz
         }
     }
     if on > 0 {
-        std::ptr::copy(ob, dynarray_no_campo(arr, 0).0, on * elem);
+        let destino = dynarray_no_campo(arr, 0).0;
+        if destino.is_null() {
+            return false;
+        }
+        std::ptr::copy(ob, destino, on * elem);
     }
     (arr.add(0x0c) as *mut u32).write_unaligned(on as u32);
     true
@@ -3173,8 +3562,6 @@ pub(crate) fn pares_substituidos(plano: &[PassoDaMescla], resultado: &[[u64; 2]]
         })
         .collect()
 }
-
-pub(crate) static TOKENS_DE_PARTE: std::sync::Mutex<Vec<(u64, [u64; 2])>> = std::sync::Mutex::new(Vec::new());
 
 /// `CurveSet` e offset de `curves` pelo RTTI (thread do jogo, na carga da tabela). `true` com a mescla ligável.
 pub(crate) unsafe fn guardar_offsets_do_curveset(reg: &crate::rtti::Registry) -> bool {
@@ -3645,9 +4032,6 @@ pub(crate) static ORIG_DESERIALIZE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) static ESPERA_DE_PATCH_ATIVA: AtomicBool = AtomicBool::new(false);
 
-/// Caminho do alvo → instâncias dos tokens dos patches que ele espera (retidos pela tabela ou pelo teste).
-pub(crate) static ESPERAS_DE_PATCH: std::sync::RwLock<Option<std::collections::HashMap<u64, Vec<u64>>>> = std::sync::RwLock::new(None);
-
 pub(crate) type DeserializeFn = unsafe extern "C" fn(u64, u64, u64, *mut u64, *const u8, u64, u64, u64) -> u64;
 
 /// Pares `(alvo, patch)` que podem esperar.
@@ -3712,9 +4096,10 @@ pub(crate) unsafe fn job_do_token(token: u64) -> Option<(u64, bool)> {
 
 /// O job do alvo espera o job do token do patch.
 pub(crate) unsafe fn juntar_job_do_patch(job: *mut u64, token: u64, caminho: u64, off: u64) {
+    let endereco = crate::rebase(JOB_JOIN_VM);
     match job_do_token(token) {
-        Some((_, true)) if !job.is_null() && !crate::rebase(JOB_JOIN_VM).is_null() => {
-            let juntar: unsafe extern "C" fn(*mut u64, *const u64) = std::mem::transmute(crate::rebase(JOB_JOIN_VM));
+        Some((_, true)) if !job.is_null() && !endereco.is_null() => {
+            let juntar: unsafe extern "C" fn(*mut u64, *const u64) = std::mem::transmute(endereco);
             juntar(job, (token + 0x50) as *const u64);
             let n = crate::diagnostico::A51K_JUNCOES.fetch_add(1, Ordering::Relaxed);
             if n < 8 {
@@ -3732,12 +4117,12 @@ pub(crate) unsafe fn juntar_job_do_patch(job: *mut u64, token: u64, caminho: u64
 /// casar por ele prendeu outra desserialização em espera mútua (boot 123). A original recebe os 8 argumentos como chegaram.
 pub(crate) unsafe extern "C" fn deserialize_hook(a0: u64, a1: u64, a2: u64, job: *mut u64, req: *const u8, a5: u64, a6: u64, a7: u64) -> u64 {
     let orig: DeserializeFn = std::mem::transmute(original_publicado(&ORIG_DESERIALIZE));
-    if ESPERA_DE_PATCH_ATIVA.load(Ordering::Relaxed) && !req.is_null() {
+    if ESPERA_DE_PATCH_ATIVA.load(Ordering::Acquire) && !req.is_null() {
         crate::diagnostico::A51K_CHAMADAS.fetch_add(1, Ordering::Relaxed);
         let (c28, c30) = ((req.add(0x28) as *const u64).read_unaligned(), (req.add(0x30) as *const u64).read_unaligned());
-        let tokens = match ESPERAS_DE_PATCH.read() {
-            Ok(g) => {
-                let mapa = g.as_ref();
+        let tokens = match PATCHES_DE_RECURSO.read() {
+            Ok(tabela) => {
+                let mapa = tabela.esperas.as_ref();
                 if mapa.is_some_and(|m| c30 != c28 && m.contains_key(&c30)) {
                     crate::diagnostico::A51K_CASADOS_30.fetch_add(1, Ordering::Relaxed);
                 }
@@ -3755,28 +4140,14 @@ pub(crate) unsafe extern "C" fn deserialize_hook(a0: u64, a1: u64, a2: u64, job:
     orig(a0, a1, a2, job, req, a5, a6, a7)
 }
 
-/// As esperas saem com a tabela que as gerou; o gancho, se já subiu, fica e passa reto.
-fn limpar_esperas() {
-    if let Ok(mut g) = ESPERAS_DE_PATCH.write() {
-        *g = None;
-    }
-    ESPERA_DE_PATCH_ATIVA.store(false, Ordering::Relaxed);
-}
-
-/// Na carga da tabela (game thread): mapa de esperas e gancho do `Deserialize`. Sem espera e sem o teste (`a51k-teste`), limpa.
-pub(crate) unsafe fn preparar_esperas(esperas: std::collections::HashMap<u64, Vec<u64>>, fora: usize) {
+/// Prepara o gancho antes de publicar a revisão da tabela que contém as esperas.
+unsafe fn preparar_gancho_de_espera(alvos: usize, fora: usize) -> bool {
     let teste = marcador_individual("a51k-teste");
-    if esperas.is_empty() && !teste {
-        limpar_esperas();
-        return;
-    }
-    let alvos = esperas.len();
-    if let Ok(mut g) = ESPERAS_DE_PATCH.write() {
-        *g = Some(esperas);
+    if alvos == 0 && !teste {
+        return false;
     }
     install_deserialize_hook();
     let no_ar = ORIG_DESERIALIZE.load(Ordering::Relaxed) != 0;
-    ESPERA_DE_PATCH_ATIVA.store(no_ar, Ordering::Relaxed);
     if teste {
         install_cmesh_postload_hook();
     }
@@ -3785,6 +4156,7 @@ pub(crate) unsafe fn preparar_esperas(esperas: std::collections::HashMap<u64, Ve
         if no_ar { "no ar" } else { "AUSENTE" },
         if teste { " (teste)" } else { "" }
     );
+    no_ar
 }
 
 /// Pool de CName (`CNamePool::Get` `0x104e38560`) e o byte de pronto (bit 0).
@@ -4389,16 +4761,19 @@ pub(crate) unsafe fn garantir_gancho_de_dependencias() -> bool {
 pub(crate) unsafe extern "C" fn dependencias_prontas_hook(ctx: *mut c_void) {
     let orig: DependenciasProntasFn = std::mem::transmute(original_publicado(&ORIG_DEPENDENCIAS));
     let c = ctx as *const u8;
-    let legivel = !ctx.is_null() && crate::memoria::is_readable(ctx as *const c_void, 0x240);
-    if legivel && RESOURCE_LOAD_ATIVO.load(Ordering::Relaxed) && crate::tipos_do_motor::tem_ouvinte("Resource/Load") {
-        despachar_resource_load_dos_serializables(c);
-    }
+    let carga = RESOURCE_LOAD_ATIVO.load(Ordering::Relaxed);
+    let intro = crate::inicio::intro::pendente();
     let (curvas, devices, inkanim) = (
         A51G_ATIVO.load(Ordering::Relaxed),
         MESCLA_DE_DEVICES_ATIVA.load(Ordering::Relaxed),
         crate::interface::MESCLA_DE_INKANIM_ATIVA.load(Ordering::Relaxed),
     );
-    if legivel && (curvas || devices || inkanim) {
+    let examinar = curvas || devices || inkanim || intro;
+    let legivel = (carga || examinar) && !ctx.is_null() && crate::memoria::is_readable(ctx as *const c_void, 0x240);
+    if legivel && carga && crate::tipos_do_motor::tem_ouvinte("Resource/Load") {
+        despachar_resource_load_dos_serializables(c);
+    }
+    if legivel && examinar {
         let (b, n, _) = dynarray_no_campo(c, 0x230);
         if n > 0 && n <= 4096 && crate::memoria::is_readable(b as *const c_void, n * 16) {
             let (cls_curvas, cls_devices, cls_inkanim) = (
@@ -4419,8 +4794,13 @@ pub(crate) unsafe extern "C" fn dependencias_prontas_hook(ctx: *mut c_void) {
                     crate::curvas::a51g_mesclar_curvas(obj);
                 } else if devices && cls == cls_devices {
                     crate::mundo::mesclar_devices(obj);
-                } else if inkanim && cls == cls_inkanim {
-                    crate::interface::mesclar_inkanim(obj);
+                } else if (inkanim || intro) && cls == cls_inkanim {
+                    if inkanim {
+                        crate::interface::mesclar_inkanim(obj);
+                    }
+                    if intro {
+                        crate::inicio::intro::ajustar(obj);
+                    }
                 }
             }
         }
@@ -4579,6 +4959,76 @@ mod testes {
         let dylib = crate::dylib_dir().expect("dladdr no executável de teste");
         assert_eq!(pasta_do_jogo(&dylib), None, "{dylib}");
         assert_eq!(game_dir_from_dylib(), None);
+    }
+
+    #[test]
+    fn game_file_exists_resolve_o_caminho_windows_do_eex() {
+        let montado = |nome: &str| "BaseGame_Underwear_Patch.ARCHIVE".eq_ignore_ascii_case(nome);
+        for caminho in [
+            "archive/pc/mod/basegame_underwear_patch.archive",
+            r"ARCHIVE\PC\MOD\basegame_underwear_patch.archive",
+            "./archive/pc/mod/./basegame_underwear_patch.archive",
+        ] {
+            assert!(arquivo_do_jogo_existe(None, caminho, montado), "{caminho}");
+        }
+        for caminho in [
+            "/archive/pc/mod/basegame_underwear_patch.archive",
+            r"C:\archive\pc\mod\basegame_underwear_patch.archive",
+            "../archive/pc/mod/basegame_underwear_patch.archive",
+            r"archive\pc\mod\..\basegame_underwear_patch.archive",
+            "archive/Mac/content/basegame_underwear_patch.archive",
+        ] {
+            assert!(!arquivo_do_jogo_existe(None, caminho, |_| panic!("não consulta o depot para {caminho}")), "{caminho}");
+        }
+    }
+
+    #[test]
+    fn conflito_do_equipment_ex_so_considera_archive_de_mod_montado() {
+        let caminho_consultado = "archive/pc/mod/basegame_underwear_patch.archive";
+        let caminhos = [
+            "archive/Mac/content/basegame_underwear_patch.archive",
+            "archive/Mac/mod/BWMS-Mods/0001/BaseGame_Underwear_Patch.ARCHIVE",
+        ];
+        let infos = caminhos.map(|caminho| {
+            let mut info = [0u64; 10];
+            info[2] = caminho.as_ptr() as u64;
+            info[4] = (0x4000_0000 | caminho.len() as u64) << 32;
+            info
+        });
+        let grupos = std::array::from_fn::<_, 2, _>(|i| {
+            let mut grupo = [0u64; 7];
+            grupo[0] = infos[i].as_ptr() as u64;
+            grupo[1] = 1 << 32;
+            grupo[6] = if i == 0 { 1 } else { 6 };
+            grupo
+        });
+        let mut depot = [0u64, 0, grupos.as_ptr() as u64, 1 << 32];
+        let consultar = |depot: &mut [u64; 4]| unsafe {
+            arquivo_do_jogo_existe(None, caminho_consultado, |nome| archive_de_mod_montado(depot.as_mut_ptr().cast(), nome))
+        };
+        assert!(!consultar(&mut depot), "o mesmo nome na base não caracteriza conflito");
+        assert!(unsafe {
+            algum_archive_com_nome(depot.as_mut_ptr().cast(), None, |nome| nome == "basegame_underwear_patch.archive")
+        }, "ArchiveExists continua encontrando arquivos do jogo base");
+        depot[3] = 2 << 32;
+        assert!(consultar(&mut depot), "o archive do mod montado aciona o conflito");
+    }
+
+    #[test]
+    fn game_file_exists_aceita_pontos_no_nome_e_nao_segue_links() {
+        let raiz = std::env::temp_dir().join(format!("bwms-teste-game-file-exists-{}", std::process::id()));
+        let dados = raiz.join("r6");
+        std::fs::create_dir_all(&dados).expect("pasta de teste");
+        let arquivo = dados.join("predefinicao..v2.json");
+        let link = raiz.join("atalho");
+        std::fs::write(&arquivo, b"{}").expect("fixture");
+        std::os::unix::fs::symlink(&dados, &link).expect("link de teste");
+        assert!(arquivo_do_jogo_existe(Some(&raiz), r"r6\predefinicao..v2.json", |_| false));
+        assert!(!arquivo_do_jogo_existe(Some(&raiz), "atalho/predefinicao..v2.json", |_| false));
+        std::fs::remove_file(link).expect("remover link");
+        std::fs::remove_file(arquivo).expect("remover fixture");
+        std::fs::remove_dir(dados).expect("remover subpasta");
+        std::fs::remove_dir(raiz).expect("remover pasta de teste");
     }
 
     /// `ativ:N5`: a tabela de `resource.patch`, o `RegisterCallback` de `Resource/Load` e o `desativar_hooks_de_recurso` instalam e tiram o hook
@@ -5043,7 +5493,7 @@ mod testes {
         let conferir = |patches: &[PatchDeRecurso], caminhos: &[u64], rotulo: &str| {
             let tabela = TabelaDePatches::nova(patches.to_vec());
             let varredura = |f: &dyn Fn(&PatchDeRecurso) -> bool| patches.iter().filter(|p| f(p)).map(|p| p.patch).collect::<Vec<u64>>();
-            assert_eq!(tabela.apps().map(|p| p.patch).collect::<Vec<_>>(), varredura(&|p| p.app), "{rotulo}: apps");
+            assert_eq!(tabela.apps().map(|p| p.patch).collect::<Vec<_>>(), varredura(&|p| p.caminhos_app.is_some()), "{rotulo}: apps");
             for &c in caminhos {
                 assert_eq!(tabela.do_alvo(c).map(|p| p.patch).collect::<Vec<_>>(), varredura(&|p| p.alvo == c), "{rotulo}: alvo {c:#x}");
                 for tpl in [0x3000, 0x4000, 0x5000] {
@@ -5063,7 +5513,7 @@ mod testes {
             props,
             token: [patch, 0],
             alvo_token: [alvo_token, 0],
-            app,
+            caminhos_app: app.then(|| Default::default()),
         };
         let a_mao = [
             p(1, 30, A17_PROP_COMPONENTS, 0x300, false),
@@ -5083,6 +5533,12 @@ mod testes {
         assert_eq!(t.do_alvo_ou_da_instancia(Some(10), 0x3000, |p| p.props & mascara_51f != 0, instancia).map(|p| p.patch).collect::<Vec<_>>(), [1, 3, 5, 10]);
         conferir(&[], &[0, 10], "vazia");
 
+        let mut adiada = TabelaDePatches::nova(vec![p(1, 10, A17_PROP_COMPONENTS, 0, false)]);
+        assert_eq!(adiada.do_alvo(10).count(), 1);
+        assert_eq!(adiada.do_alvo_ou_da_instancia(None, 0x3000, |_| true, instancia).count(), 0);
+        adiada.completar_tokens_de_alvo(&[(10, [0x300, 0])].into());
+        assert_eq!(adiada.do_alvo_ou_da_instancia(None, 0x3000, |_| true, instancia).map(|p| p.patch).collect::<Vec<_>>(), [1]);
+
         let mut estado = 0x9e37_79b9_7f4a_7c15u64;
         let mut sorteio = |teto: u64| {
             estado ^= estado << 13;
@@ -5099,6 +5555,17 @@ mod testes {
                 .collect();
             conferir(&tabela, &(0..13).collect::<Vec<u64>>(), &format!("sorteio {rodada}"));
         }
+    }
+
+    #[test]
+    fn pre_carga_do_alvo_so_para_extracao_de_template() {
+        let tabela = "Mods/Joias/joias | joia_fpp.app | joia_tpp.app | -\n\
+                      Mods/Joias/joias | joia_patch.ent | joia.ENT | components\n\
+                      Mods/Joias/joias | joia_dep.ent | outro.ent | appearances\n\
+                      Mods/Joias/joias | joia_patch.mesh | joia.mesh | -\n";
+        let alvos: Vec<_> = linhas_da_tabela_de_patches(tabela).into_iter()
+            .filter(|l| precisa_token_do_alvo(l.alvo, l.props)).map(|l| l.alvo).collect();
+        assert_eq!(alvos, ["joia.ENT"]);
     }
 
     /// F6-05: custo de uma busca de gancho de carga, impresso com `--nocapture`, na forma do 51a (trava de leitura, filtro de props, `Vec` coletado):
@@ -5138,7 +5605,7 @@ mod testes {
                     props: props[i % props.len()],
                     token: [i as u64 + 1, 0],
                     alvo_token: [0; 2],
-                    app: i % 5 == 0,
+                    caminhos_app: (i % 5 == 0).then(|| Default::default()),
                 })
                 .collect();
             let mut mapa = Mapa::default();
@@ -5387,19 +5854,58 @@ mod testes {
         const MARCA_DO_TESTE: &str = "#[cfg(test)]\nmod testes {";
         let fonte = include_str!("mod.rs");
         let producao = &fonte[..fonte.find(MARCA_DO_TESTE).expect("módulo de teste de arquivos_do_jogo")];
-        let inicio = producao.find("unsafe fn montar_no_grupo(").expect("`montar_no_grupo` sumiu");
+        let inicio = producao.find("unsafe fn montar_no_grupo_nos_enderecos(").expect("rotina de montagem sumiu");
         let corpo = &producao[inicio..inicio + producao[inicio..].find("\n}\n").expect("fim de `montar_no_grupo`")];
         let unico = |trecho: &str| {
             assert_eq!(corpo.matches(trecho).count(), 1, "`{trecho}` tem de aparecer uma vez em `montar_no_grupo`");
             corpo.find(trecho).expect("conferido acima")
         };
-        let construtor = unico("crate::rebase(0x1_0002_ccac)");
-        let load_archives = unico("crate::rebase(0x1_0151_b18c)");
-        let destrutor = unico("crate::jogo::cstring::destroi_cstring_da_pilha(&mut s_path);");
+        let construtor = unico("f = in(reg) criar_caminho");
+        let load_archives = unico("f = in(reg) carregar");
+        let destrutor = unico("destruir(s_path.as_mut_ptr());");
         assert!(construtor < load_archives && load_archives < destrutor, "ordem: construtor, LoadArchives, destrutor");
         let entre = &corpo[construtor..destrutor];
         for saida in ["continue", "break", "return", "?;"] {
             assert!(!entre.contains(saida), "`{saida}` entre o construtor e o destrutor deixa a CString sem dono");
         }
+    }
+
+    #[test]
+    fn montagem_com_endereco_ausente_recusa_todos_os_archives_antes_da_trava() {
+        let arquivos = [("joias.archive", 2), ("roupas.archive", 3)];
+        for i in 0..4 {
+            let mut enderecos = [std::ptr::dangling_mut(); 4];
+            enderecos[i] = std::ptr::null_mut();
+            let recusados = unsafe { montar_no_grupo_nos_enderecos(std::ptr::null_mut(), std::ptr::null_mut(), &arquivos, enderecos) };
+            assert_eq!(recusados, arquivos.map(|(caminho, _)| (caminho.into(), Recusa::RotinaNativaIndisponivel)));
+        }
+    }
+
+    #[test]
+    fn mescla_descarta_e_identifica_apenas_partes_novas_ausentes() {
+        let mut alvo = [0u8; APPDEF_PARTSVALUES_OFF + 16];
+        let mut patch = [0u8; APPDEF_PARTSVALUES_OFF + 16];
+        let mut partes_do_alvo = [10u64, 0, 0];
+        let partes_do_patch = [10u64, 20, 30, 20];
+        let escrever_lista = |def: &mut [u8], dados: *const u64, capacidade: u32, tamanho: u32| {
+            let lista = &mut def[APPDEF_PARTSVALUES_OFF..];
+            lista[..8].copy_from_slice(&(dados as u64).to_ne_bytes());
+            lista[8..12].copy_from_slice(&capacidade.to_ne_bytes());
+            lista[12..].copy_from_slice(&tamanho.to_ne_bytes());
+        };
+        escrever_lista(&mut alvo, partes_do_alvo.as_mut_ptr(), 3, 1);
+        escrever_lista(&mut patch, partes_do_patch.as_ptr(), 4, 4);
+
+        let mut consultadas = Vec::new();
+        let mescladas = unsafe {
+            mesclar_definicao(alvo.as_mut_ptr(), patch.as_ptr(), A17_PROP_PARTSVALUES, |parte| {
+                consultadas.push(parte);
+                parte == 30
+            })
+        };
+        assert_eq!(mescladas, [1, 0, 0, 0]);
+        assert_eq!(consultadas, [20, 30]);
+        assert_eq!(partes_do_alvo, [10, 30, 0]);
+        assert_eq!(unsafe { lista_de_u64(alvo.as_ptr(), APPDEF_PARTSVALUES_OFF) }, Some(vec![10, 30]));
     }
 }

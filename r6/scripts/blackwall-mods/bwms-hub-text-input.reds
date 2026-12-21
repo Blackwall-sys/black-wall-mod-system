@@ -1,17 +1,3 @@
-// bwms-hub-text-input.reds — campo de texto com a cara dos filtros dos menus do jogo, 2026-09-13.
-//
-// PARA QUE SERVE: um campo que combina com as telas de inventário, mapa e diário, sem o mod desenhar moldura. É o `BwmsTextInput` inteiro, com cinco
-// camadas de imagem da forma `sorting` do atlas de formas do jogo, cores pelo estilo `main_colors` e transições curtas:
-//   - fundo escuro, sempre;
-//   - preenchimento azul bem fraco com foco;
-//   - moldura, sempre;
-//   - moldura vermelha no hover;
-//   - moldura azul com foco.
-// Desabilitado, o campo inteiro cai pra 30% de opacidade e as molduras de hover e foco somem.
-//
-// USO: `let campo = BwmsHubTextInput.Create(520.0); campo.Mount(raiz); campo.Focus(controller);`. `SetAnimated(false)` troca as transições por
-// mudança imediata.
-
 public class BwmsHubTextInput extends BwmsTextInput {
     private let m_hubFill: ref<inkImage>;
     private let m_hubHover: ref<inkImage>;
@@ -41,7 +27,6 @@ public class BwmsHubTextInput extends BwmsTextInput {
         this.m_animated = animated;
     }
 
-    // Quantas camadas de tema entraram na moldura (5 quando o atlas e o estilo carregaram as partes).
     public func LayerCount() -> Int32 {
         return this.m_hubLayers;
     }
@@ -63,7 +48,6 @@ public class BwmsHubTextInput extends BwmsTextInput {
     }
 
     protected func DecorateFrame(frame: ref<inkCanvas>) -> Void {
-        // Da camada de trás pra da frente; cada uma entra no índice 0 antes da seguinte, então a ordem de criação é a inversa.
         this.m_hubFocus = this.Layer(frame, n"hub_focus", n"sorting_fg", n"MainColors.Blue", 0.0);
         this.m_hubHover = this.Layer(frame, n"hub_hover", n"sorting_fg", n"MainColors.Red", 0.0);
         this.Layer(frame, n"hub_frame", n"sorting_fg", n"MainColors.Fullscreen_SecondaryBackground4", 1.0);
@@ -79,7 +63,6 @@ public class BwmsHubTextInput extends BwmsTextInput {
         image.SetStyle(BwmsHubTextInput.Style());
         let colorOk: Bool = image.BindProperty(n"tintColor", color);
         image.SetAnchor(inkEAnchor.Fill);
-        // O script deste build não declara `SetNineSliceScale`/`SetNineSliceGrid` no `inkImage`: a native liga o nine-slice pelos campos do RTTI.
         let nineSlice: Bool = BwmsImageNineSlice(image, 50.0, 30.0, 100.0, 30.0);
         image.SetOpacity(opacity);
         image.Reparent(frame, 0);
@@ -102,7 +85,6 @@ public class BwmsHubTextInput extends BwmsTextInput {
         this.m_rootProxy = this.Fade(this.m_frame, this.m_rootProxy, this.m_disabled ? 0.3 : 1.0, 0.05);
     }
 
-    // Transição da opacidade atual até `target`; sem animação, o valor entra direto.
     private func Fade(widget: ref<inkWidget>, running: ref<inkAnimProxy>, target: Float, duration: Float) -> ref<inkAnimProxy> {
         if IsDefined(running) {
             running.Stop();
@@ -122,6 +104,4 @@ public class BwmsHubTextInput extends BwmsTextInput {
     }
 }
 
-// Liga o nine-slice do `inkImage` com a grade `left`/`top`/`right`/`bottom`: grava `useNineSliceScale` e `nineSliceScale` pelos offsets que o RTTI reporta.
-// `false` quando a classe não tem os dois campos.
 public static native func BwmsImageNineSlice(image: ref<inkImage>, left: Float, top: Float, right: Float, bottom: Float) -> Bool

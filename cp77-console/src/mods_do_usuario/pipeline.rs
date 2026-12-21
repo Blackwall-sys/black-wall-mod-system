@@ -14,7 +14,8 @@
 //!   `session_phase(reg)` — no timing do Session/Start (player presente, RTTI completo)
 
 use bwms_primitives::tabelas;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static BOOT_DONE: AtomicBool = AtomicBool::new(false);
@@ -33,6 +34,10 @@ pub(crate) fn boot_phase() {
         return;
     }
 
+    if let Some(reg) = crate::registry() {
+        unsafe { crate::scripts::configuracoes_de_mod::restaurar_padroes_no_boot(reg) };
+        unsafe { crate::inicio::intro::preparar(reg) };
+    }
     recarregar_tabelas_de_runtime(false);
 
     // --- plugins Rust de 3os --- (normalmente já carregados no bind; aqui só o que faltou)
@@ -71,19 +76,23 @@ pub(crate) fn recarregar_tabelas_de_runtime(substituir: bool) {
     unsafe { crate::arquivos_do_jogo::preparar_hook_de_psd() };
 }
 
-/// As tabelas de `red4` (a pasta `red4ext/`, onde o boot as grava), com a regra de `substituir` de `recarregar_tabelas_de_runtime`.
-fn carregar_tabelas_xl(red4: &std::path::Path, substituir: bool) {
-    // --- resource.link ---
-    // bwms-reslink.txt é gerado por bwms_primitives::instalacao::tabelas_de_runtime::emit_reslink_do_plano a partir das
-    // seções `resource.link` dos .xl ativos. O hook é idempotente (só instala 1x).
+/// Links e cópias dos .xl ativos. Esta tabela e os ganchos não precisam do RTTI nem do depot inicializado.
+pub(crate) fn carregar_redirecionamentos(red4: &std::path::Path, substituir: bool) {
     let f = red4.join(tabelas::RESLINK.arquivo);
-    if f.is_file() {
+    let existe = f.is_file();
+    if existe {
         unsafe { crate::arquivos_do_jogo::install_reslink() };
     }
-    if f.is_file() || substituir {
+    if existe || substituir {
         crate::arquivos_do_jogo::reslink_file(&f.to_string_lossy(), substituir);
-        crate::log_dev!("[pipeline] resource.link: tabela carregada");
+        crate::log_dev!("[pipeline] tabelas de resource.link e resource.copy carregadas");
     }
+}
+
+/// As tabelas de `red4` (a pasta `red4ext/`, onde o boot as grava), com a regra de `substituir` de `recarregar_tabelas_de_runtime`.
+fn carregar_tabelas_xl(red4: &std::path::Path, substituir: bool) {
+    // No primeiro tick, conserva a precedência das tabelas sobre os pares que um ScriptableService registrou no OnLoad.
+    carregar_redirecionamentos(red4, substituir);
 
     // --- streaming.sectors (deleções de node) ---
     // bwms-streaming.txt gerado por bwms_primitives::instalacao::tabelas_de_runtime::emit_streaming_table. O hook do `PostLoad` do setor instala no on_load quando o
@@ -161,7 +170,13 @@ fn carregar_tabelas_xl(red4: &std::path::Path, substituir: bool) {
     // bwms-customizations.txt gerado por bwms_primitives::instalacao::tabelas_de_runtime::emit_customization_table. Aqui (game thread) o token de cada recurso é pedido e
     // os hooks do fluxo de edição instalam; a mescla roda no hook do `Initialize` do `CharacterCustomizationSystem`, na abertura do criador ou do espelho.
     // Sem o arquivo, a carga desfaz a tabela anterior.
-    if let Ok(texto) = std::fs::read_to_string(red4.join(tabelas::CUSTOMIZATIONS.arquivo)) {
+    let customizacoes = std::fs::read_to_string(red4.join(tabelas::CUSTOMIZATIONS.arquivo));
+    match &customizacoes {
+        Ok(texto) => crate::aparencia::tipo_de_corpo::carregar(texto),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => crate::aparencia::tipo_de_corpo::carregar(""),
+        Err(_) => {}
+    }
+    if let Ok(texto) = customizacoes {
         // Teste 47d: com `~/.bwms-hook-a47d-arquivo`, o archive nomeado no marcador entra por `RegisterArchive` antes da tabela, pra o recurso de
         // mod existir quando a tabela o pedir.
         #[cfg(feature = "devtools")]
@@ -262,7 +277,7 @@ unsafe fn carregar_resource_patch(red4: &std::path::Path) {
 /// **Fase 2** — roda no timing do Session/Start (player presente, RTTI completo).
 ///
 /// - tweaks: auto-apply dos tweaks da pasta `Mods/` (`apply_mod_tweaks`)
-/// - (o `OnApply` dos `ScriptableTweak` sai do `cp77_tick` depois destes arquivos, ver [`arquivos_da_sessao_aplicados`])
+/// - (o `OnApply` dos `ScriptableTweak` sai do `cp77_tick` depois destes arquivos, ver [`onapply_pronto`])
 pub(crate) unsafe fn session_phase(reg: &crate::rtti::Registry) {
     let _ = reg;
 
@@ -275,10 +290,13 @@ pub(crate) unsafe fn session_phase(reg: &crate::rtti::Registry) {
 /// chamada).
 static ARQUIVOS_DA_SESSAO: AtomicBool = AtomicBool::new(false);
 
-/// Os arquivos de tweak da 1ª sessão (a do menu, quando o jogador do menu aparece antes do load) foram aplicados: o `OnApply` vem depois
-/// deles: primeiro os arquivos, depois os `ScriptableTweak`.
-pub(crate) fn arquivos_da_sessao_aplicados() -> bool {
-    ARQUIVOS_DA_SESSAO.load(Ordering::Acquire) && crate::tweakdb::arquivos_em_aplicacao() == 0
+/// Uma fila vazia também pode significar que `session_phase` ainda não enfileirou os arquivos. Os `OnApply` dependem dos records
+/// criados por eles, tanto no menu quanto na reserva em gameplay.
+pub(crate) unsafe fn onapply_pronto() -> bool {
+    ARQUIVOS_DA_SESSAO.load(Ordering::Acquire)
+        && !crate::inicio::boot::exec_nested()
+        && crate::tweakdb::arquivos_em_aplicacao() == 0
+        && crate::tweakdb::carregado()
 }
 
 /// TweakDB em que o despacho do `OnApply` gravou, pra o veredito de gameplay conferir que é o mesmo.
@@ -343,10 +361,7 @@ static ONAPPLY_PENDENTE: AtomicBool = AtomicBool::new(false);
 /// Chamado pelo `cp77_tick` depois do 1º `OnApply`: despacha o da recarga quando as threads de arquivo terminaram, nunca com o
 /// executor aninhado (a mesma regra do disparo de gameplay).
 pub(crate) unsafe fn despachar_onapply_da_recarga(reg: &crate::rtti::Registry) {
-    if crate::tweakdb::arquivos_em_aplicacao() != 0 || crate::inicio::boot::exec_nested() {
-        return;
-    }
-    if ONAPPLY_PENDENTE.load(Ordering::Acquire) {
+    if ONAPPLY_PENDENTE.load(Ordering::Acquire) && onapply_pronto() {
         crate::log_dev!("[pipeline] recarga: OnApply depois dos arquivos reaplicados");
         dispatch_scriptable_tweaks(reg);
     }
@@ -365,7 +380,12 @@ pub(crate) fn apply_mod_tweaks() {
         })
         .collect();
     // Todos num conjunto só (os arquivos juntos, e as mutações de array depois das atribuições de todos).
-    crate::tweakdb::aplicar_arquivos(&caminhos);
+    let mut pedidos = PedidosDeRoupa::default();
+    crate::tweakdb::aplicar_arquivos_com(&caminhos, |arquivo, ops| {
+        coletar_slots_de_roupa(arquivo, ops, &mut pedidos.slots);
+        coletar_variantes_de_roupa(arquivo, ops, &mut pedidos.variantes);
+    });
+    *TWEAKS_DE_ROUPA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pedidos;
     // O roteiro de prova lê daqui quando os tweaks da `Mods/` foram para a fila de aplicação (cada arquivo grava ~500 ms depois, na vez dele),
     // em que momento do boot e em que TweakDB: o `flatconf` de gameplay compara o ponteiro.
     if !da_pasta.is_empty() {
@@ -381,10 +401,142 @@ pub(crate) fn apply_mod_tweaks() {
     }
 }
 
+struct SlotDeRoupa {
+    arquivo: PathBuf,
+    flat: u64,
+    nome: String,
+    id: u64,
+}
+
+#[derive(Default)]
+struct PedidosDeRoupa {
+    slots: Vec<SlotDeRoupa>,
+    variantes: BTreeMap<String, VarianteDeRoupa>,
+}
+
+struct VarianteDeRoupa {
+    arquivo: PathBuf,
+    seletor: String,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct AvisoDeVariante {
+    pub(crate) arquivo: PathBuf,
+    pub(crate) flat: String,
+    pub(crate) seletor: String,
+    pub(crate) problema: ProblemaDaVariante,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProblemaDaVariante {
+    FlatIlegivel,
+    NomeIndisponivel(u64),
+    ValorDiferente(String),
+}
+
+static TWEAKS_DE_ROUPA: std::sync::Mutex<PedidosDeRoupa> = std::sync::Mutex::new(PedidosDeRoupa {
+    slots: Vec::new(), variantes: BTreeMap::new(),
+});
+
+fn coletar_variantes_de_roupa(arquivo: &str, ops: &[bwms_primitives::operacoes::Op], saida: &mut BTreeMap<String, VarianteDeRoupa>) {
+    use bwms_primitives::operacoes::{EditOp, Op};
+    for op in ops {
+        let (flat, texto) = match op {
+            Op::Edit { flat, op: EditOp::Assign(texto) } | Op::Criar { flat, op: EditOp::Assign(texto), .. }
+                if flat.starts_with("Items.") && flat.ends_with(".appearanceName") => (flat, texto),
+            _ => continue,
+        };
+        let seletor = crate::tweakdb::escritor::normalizar_cname_de_tweak(texto);
+        if seletor.contains('!') {
+            saida.insert(flat.clone(), VarianteDeRoupa { arquivo: arquivo.into(), seletor });
+        } else {
+            saida.remove(flat);
+        }
+    }
+}
+
+fn avisos_de_variantes(
+    pedidos: &BTreeMap<String, VarianteDeRoupa>,
+    mut ler_flat: impl FnMut(u64) -> Option<u64>,
+    mut ler_pool: impl FnMut(u64) -> String,
+) -> BTreeSet<AvisoDeVariante> {
+    pedidos.iter().filter_map(|(flat, pedido)| {
+        let problema = match ler_flat(bwms_primitives::tweak_db_id(flat)) {
+            None => ProblemaDaVariante::FlatIlegivel,
+            Some(hash) => match ler_pool(hash) {
+                texto if texto == pedido.seletor => return None,
+                texto if texto.is_empty() => ProblemaDaVariante::NomeIndisponivel(hash),
+                texto => ProblemaDaVariante::ValorDiferente(texto),
+            },
+        };
+        Some(AvisoDeVariante { arquivo: pedido.arquivo.clone(), flat: flat.clone(), seletor: pedido.seletor.clone(), problema })
+    }).collect()
+}
+
+fn coletar_slots_de_roupa(arquivo: &str, ops: &[bwms_primitives::operacoes::Op], saida: &mut Vec<SlotDeRoupa>) {
+    use bwms_primitives::operacoes::{texto_em_lista, EditOp, Op};
+    for op in ops {
+        let (flat, edicao) = match op {
+            Op::Edit { flat, op } | Op::Criar { flat, op, .. } if flat.starts_with("Items.") && flat.ends_with(".placementSlots") => (flat, op),
+            _ => continue,
+        };
+        let nomes = match edicao {
+            EditOp::Assign(texto) => texto_em_lista(texto).unwrap_or_default(),
+            EditOp::Append(valor) | EditOp::AppendOnce(valor) | EditOp::Prepend(valor) | EditOp::PrependOnce(valor) => vec![valor.clone()],
+            _ => continue,
+        };
+        for nome in nomes {
+            let nome = bwms_primitives::tweaks::normalizar_para("TweakDBID", &nome);
+            if nome.starts_with("OutfitSlots.") || nome.starts_with("AttachmentSlots.") {
+                saida.push(SlotDeRoupa { arquivo: arquivo.into(), flat: bwms_primitives::tweak_db_id(flat), id: bwms_primitives::tweak_db_id(&nome), nome });
+            }
+        }
+    }
+}
+
+/// Só avisa sobre um slot ainda presente no flat final. Outro mod pode removê-lo, ou criá-lo em `OnApply`.
+fn slots_ausentes(
+    slots: &[SlotDeRoupa],
+    mut slot_existe: impl FnMut(u64) -> bool,
+    mut slots_do_flat: impl FnMut(u64) -> Option<Vec<u64>>,
+) -> BTreeSet<(PathBuf, String)> {
+    let mut existe = HashMap::new();
+    let mut finais = HashMap::new();
+    slots
+        .iter()
+        .filter(|slot| {
+            !*existe.entry(slot.id).or_insert_with(|| slot_existe(slot.id))
+                && finais.entry(slot.flat).or_insert_with(|| slots_do_flat(slot.flat)).as_ref().is_some_and(|ids| {
+                    ids.iter().any(|&id| bwms_primitives::tweak_db_id_chave(id) == slot.id)
+                })
+        })
+        .map(|slot| (slot.arquivo.clone(), slot.nome.clone()))
+        .collect()
+}
+
+unsafe fn conferir_tweaks_de_roupa() {
+    let pedidos = TWEAKS_DE_ROUPA.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if crate::tweakdb::arquivos_em_aplicacao() != 0 {
+        return;
+    }
+    let Some(t) = crate::tweakdb::singleton() else { return };
+    let ausentes = slots_ausentes(&pedidos.slots, |id| crate::tweakdb::record_existe(id), |flat| crate::tweakdb::get_flat_array_u64_by_id(t, flat));
+    // Resolve pelo pool do jogo para verificar o mesmo texto que o resolvedor do motor precisa ler.
+    let variantes = avisos_de_variantes(&pedidos.variantes, |flat| crate::tweakdb::get_flat_cname(t, flat), crate::cname::resolve_cname);
+    if crate::tweakdb::singleton() == Some(t) && crate::tweakdb::arquivos_em_aplicacao() == 0 {
+        super::pasta_mods::publicar_avisos_de_roupa(ausentes, variantes);
+    }
+}
+
+pub(crate) unsafe fn dispatch_scriptable_tweaks(reg: &crate::rtti::Registry) {
+    aplicar_scriptable_tweaks(reg);
+    conferir_tweaks_de_roupa();
+}
+
 /// Enumera todas as subclasses concretas de ScriptableTweak no RTTI e chama
 /// `OnApply()` em cada uma. Chamado pelo `cp77_tick` em 2 pontos: o 1º despacho (no menu depois dos arquivos de tweak, ou em gameplay quando
 /// o load começou antes; lib.rs) e, depois dele, o redespacho da recarga (`despachar_onapply_da_recarga`, pedido pelo `recarregar_tweaks`).
-pub(crate) unsafe fn dispatch_scriptable_tweaks(reg: &crate::rtti::Registry) {
+unsafe fn aplicar_scriptable_tweaks(reg: &crate::rtti::Registry) {
     use std::ffi::c_void;
     // Um despacho atende a recarga pedida antes dele: sem isto, recarga no menu rodava o `OnApply` 2× no gameplay.
     ONAPPLY_PENDENTE.store(false, Ordering::Release);
@@ -602,8 +754,62 @@ fn mtime_em_segundos(p: &std::path::Path) -> u64 {
 
 #[cfg(test)]
 pub(crate) mod testes {
-    use crate::arquivos_do_jogo::{PatchDeRecurso, TabelaDePatches, PATCHES_DE_RECURSO, PATCHES_DE_RECURSO_ATIVOS, A17_PROP_COMPONENTS, ESPERA_DE_PATCH_ATIVA, ESPERAS_DE_PATCH};
+    use crate::arquivos_do_jogo::{publicar_tabela_de_patches, PatchDeRecurso, TabelaDePatches, A17_PROP_COMPONENTS, ESPERA_DE_PATCH_ATIVA, PATCHES_DE_RECURSO, PATCHES_DE_RECURSO_ATIVOS};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn diagnostico_checa_slots_declarados_que_restaram_no_tweakdb() {
+        use bwms_primitives::{operacoes::{EditOp, Op}, tweak_db_id};
+        let aplica = |flat: &str, op| Op::Edit { flat: flat.into(), op };
+        let flat = "Items.yv_chainlink_necklace_01_black.placementSlots";
+        let outro = "Items.Outro.placementSlots";
+        let ops = [
+            aplica(flat, EditOp::Assign("[AttachmentSlots.Torso, OutfitSlots.Neckwear, OutfitSlots.Sobrescrito]".into())),
+            aplica(flat, EditOp::AppendOnce("t\"OutfitSlots.Neckwear\"".into())),
+            aplica(flat, EditOp::Remove("OutfitSlots.Removido".into())),
+            aplica(outro, EditOp::Append("OutfitSlots.Neckwear".into())),
+            aplica("Items.Outro.appearanceName", EditOp::Assign("OutfitSlots.Invalido".into())),
+        ];
+        let arquivo = "Colares/void_Chainlink_Necklaces.yaml";
+        let mut slots = Vec::new();
+        super::coletar_slots_de_roupa(arquivo, &ops, &mut slots);
+        assert_eq!(slots.len(), 5);
+        let torso = tweak_db_id("AttachmentSlots.Torso");
+        let pescoco = tweak_db_id("OutfitSlots.Neckwear");
+        let ler = |id| (id == tweak_db_id(flat)).then(|| vec![torso, pescoco | (0x42u64 << 40)]);
+        let faltam = super::slots_ausentes(&slots, |id| id == torso, ler);
+        assert_eq!(faltam.into_iter().collect::<Vec<_>>(), [(arquivo.into(), "OutfitSlots.Neckwear".into())]);
+        assert!(super::slots_ausentes(&slots, |id| id == torso || id == pescoco, ler).is_empty());
+    }
+
+    #[test]
+    fn diagnostico_da_variante_le_o_flat_final_e_o_pool_nativo() {
+        use super::{avisos_de_variantes, coletar_variantes_de_roupa, ProblemaDaVariante};
+        use bwms_primitives::operacoes::{EditOp, Op};
+        let flat = "Items.yv_chainlink_necklace_01_black.appearanceName";
+        let seletor = "yv_chainlink_necklace_01_!black";
+        let edicao = |texto: &str| Op::Edit { flat: flat.into(), op: EditOp::Assign(texto.into()) };
+        let mut pedidos = std::collections::BTreeMap::new();
+        coletar_variantes_de_roupa("A/colares.yaml", &[edicao("colar!red")], &mut pedidos);
+        coletar_variantes_de_roupa("B/colares.tweak", &[edicao(&format!("n\"{seletor}\""))], &mut pedidos);
+
+        let hash = crate::cname::cname(seletor);
+        let ler_flat = |id| (id == bwms_primitives::tweak_db_id(flat)).then_some(hash);
+        let unico = |avisos: std::collections::BTreeSet<super::AvisoDeVariante>| {
+            assert_eq!(avisos.len(), 1);
+            let aviso = avisos.into_iter().next().expect("aviso");
+            assert_eq!(aviso.arquivo, std::path::PathBuf::from("B/colares.tweak"));
+            assert_eq!(aviso.seletor, seletor);
+            aviso.problema
+        };
+        assert_eq!(unico(avisos_de_variantes(&pedidos, |_| None, |_| unreachable!())), ProblemaDaVariante::FlatIlegivel);
+        assert_eq!(unico(avisos_de_variantes(&pedidos, ler_flat, |_| String::new())), ProblemaDaVariante::NomeIndisponivel(hash));
+        assert_eq!(unico(avisos_de_variantes(&pedidos, ler_flat, |_| "default".into())), ProblemaDaVariante::ValorDiferente("default".into()));
+        assert!(avisos_de_variantes(&pedidos, ler_flat, |_| seletor.into()).is_empty());
+
+        coletar_variantes_de_roupa("C/colares.yaml", &[edicao("colar_padrao")], &mut pedidos);
+        assert!(avisos_de_variantes(&pedidos, |_| unreachable!(), |_| unreachable!()).is_empty());
+    }
 
     /// As tabelas que a carga dos `.xl` grava são do processo de teste inteiro, e a recarga com `substituir` troca todas de uma vez: todo teste que
     /// grava ou confere uma delas segura esta trava, ou a recarga de outro teste a esvazia no meio da asserção.
@@ -683,20 +889,65 @@ pub(crate) mod testes {
 
     #[test]
     fn recarga_sem_a_tabela_de_resource_patch_desliga_os_patches() {
+        use crate::aparencia::CARGAS_DE_DEFINICAO_PENDENTES;
         let _trava = travar_tabelas_xl();
         // Carga anterior com 1 patch ligado e 1 espera no `Deserialize`; a gravação do boot apaga o arquivo quando nenhum mod gera linha, e a
         // recarga não o acha.
-        *PATCHES_DE_RECURSO.write().expect("tabela de patches de recurso") =
-            TabelaDePatches::nova(vec![PatchDeRecurso { mod_id: "m".into(), patch: 1, alvo: 2, props: A17_PROP_COMPONENTS, token: [0; 2], alvo_token: [0; 2], app: false }]);
-        PATCHES_DE_RECURSO_ATIVOS.store(true, Ordering::Relaxed);
-        *ESPERAS_DE_PATCH.write().expect("esperas do 51k") = Some(std::collections::HashMap::from([(2u64, vec![1u64])]));
-        ESPERA_DE_PATCH_ATIVA.store(true, Ordering::Relaxed);
+        let mut tabela = TabelaDePatches::nova(vec![PatchDeRecurso {
+            mod_id: "m".into(), patch: 1, alvo: 2, props: A17_PROP_COMPONENTS, token: [1, 0], alvo_token: [0; 2],
+            caminhos_app: Some(std::sync::Arc::new(("patch.app".into(), "alvo.app".into()))),
+        }]);
+        tabela.mescla_no_builder = true;
+        tabela.mescla_de_aparencia = true;
+        publicar_tabela_de_patches(tabela, std::collections::HashMap::from([(2, vec![1])]), true).expect("publicar tabela com esperas");
+        {
+            let tabela = PATCHES_DE_RECURSO.read().expect("tabela de patches de recurso");
+            assert!(tabela.mescla_no_builder && tabela.mescla_de_aparencia);
+            assert_eq!(tabela.do_alvo(2).next().map(|p| p.patch), Some(1));
+            assert_eq!(tabela.esperas.as_ref().and_then(|mapa| mapa.get(&2)).map(Vec::as_slice), Some(&[1][..]));
+        }
+        assert!(ESPERA_DE_PATCH_ATIVA.load(Ordering::Acquire));
+        assert!(CARGAS_DE_DEFINICAO_PENDENTES.load(Ordering::Acquire));
         let red4 = std::env::temp_dir().join(format!("bwms-teste-sem-resource-patch-{}", std::process::id()));
         unsafe { super::carregar_resource_patch(&red4) };
-        assert!(PATCHES_DE_RECURSO.read().expect("tabela de patches de recurso").patches.is_empty());
+        {
+            let tabela = PATCHES_DE_RECURSO.read().expect("tabela de patches de recurso");
+            assert!(tabela.patches.is_empty());
+            assert!(tabela.esperas.is_none(), "a espera do patch sai com a tabela");
+            assert!(!tabela.mescla_no_builder && !tabela.mescla_de_aparencia);
+        }
         assert!(!PATCHES_DE_RECURSO_ATIVOS.load(Ordering::Relaxed));
-        assert!(ESPERAS_DE_PATCH.read().expect("esperas do 51k").is_none(), "a espera do patch sai com a tabela");
-        assert!(!ESPERA_DE_PATCH_ATIVA.load(Ordering::Relaxed));
+        assert!(!ESPERA_DE_PATCH_ATIVA.load(Ordering::Acquire));
+        assert!(!CARGAS_DE_DEFINICAO_PENDENTES.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn redirecionamentos_do_xl_valem_antes_do_tick_e_conservam_a_precedencia() {
+        use crate::arquivos_do_jogo::{depot, reslink_add, reslink_alvo};
+
+        let _trava = travar_tabelas_xl();
+        let red4 = pasta_vazia("redirecionamentos-do-boot");
+        let tabela = red4.join(bwms_primitives::tabelas::RESLINK.arquivo);
+        let xl = bwms_primitives::instalacao::xl::parse_xl(
+            "resource:\n  link:\n    bwms/f127p/preload.ent: bwms/f127p/alias.ent\n\
+             \x20 copy:\n    bwms/f127p/parte.ent: [bwms/f127p/alias.ent]\n",
+        ).expect("configuração do mod");
+        std::fs::write(&tabela, bwms_primitives::instalacao::tabelas_de_runtime::emit_reslink(&xl)).expect("tabela dos redirecionamentos");
+        let (pedido, alias, parte) = (h("preload.ent"), h("alias.ent"), h("parte.ent"));
+
+        super::carregar_redirecionamentos(&red4, false);
+        assert_eq!(reslink_alvo(pedido), Some(alias));
+        assert_eq!(depot::original_de(alias), Some(parte));
+
+        assert!(reslink_add(pedido, h("onload.ent")));
+        super::carregar_tabelas_xl(&red4, false);
+        assert_eq!(reslink_alvo(pedido), Some(alias));
+
+        std::fs::remove_file(&tabela).expect("tabela do teste");
+        super::carregar_redirecionamentos(&red4, true);
+        assert_eq!(reslink_alvo(pedido), None);
+        assert_eq!(depot::original_de(alias), None);
+        std::fs::remove_dir(&red4).expect("pasta do teste");
     }
 
     /// `apply-03`, a fiação: a carga contra uma pasta sem nenhuma tabela. Sem `substituir` (o boot) nada muda, e as linhas gravadas antes da carga (o

@@ -36,7 +36,7 @@ unsafe fn vizinho_de_valor(t: *const u8, id: u64, off: u32) -> Option<u64> {
 
 /// YAML de teste: clone de arma com atribuição de record (`TweakDBID`), `CName` e array de `CName` por texto, e clone de stat modifier
 /// (classe fora da antiga lista fixa de 6).
-const YAML_TESTE: &str = "Items.BwmsTesteArma:\n  $base: Items.Preset_Yukimura_Default\n  quality: Quality.Legendary\n  appearanceName: bwms_teste_aparencia\n  tags: [Weapon, BwmsTeste]\nModifiers.BwmsTesteMod:\n  $base: Modifiers.BleedingApplicationRateRandom\n";
+const YAML_TESTE: &str = "Items.BwmsTesteArma:\n  $base: Items.Preset_Yukimura_Default\n  quality: Quality.Legendary\n  appearanceName: bwms_teste_aparencia_!black\n  tags: [Weapon, BwmsTeste]\nModifiers.BwmsTesteMod:\n  $base: Modifiers.BleedingApplicationRateRandom\n";
 /// `.tweak` de teste: o formato-texto nativo, pelo mesmo aplicador.
 const TWEAK_TESTE: &str = "Items.BwmsTesteArma2 : Items.Preset_Yukimura_Default {\n    quality = \"Quality.Epic\";\n}\n";
 
@@ -80,6 +80,7 @@ pub(crate) fn tick_arquivos() {
         let arma = existe("Items.BwmsTesteArma");
         let quality = tdbid("Items.BwmsTesteArma.quality");
         let aparencia = super::get_flat_cname(t, tweak_db_id("Items.BwmsTesteArma.appearanceName"));
+        let nome_aparencia = aparencia.map(crate::cname::resolve_cname);
         let tags = super::get_flat_array_u64_by_id(t, tweak_db_id("Items.BwmsTesteArma.tags"));
         let base_depois = tdbid("Items.Preset_Yukimura_Default.quality");
         let modificador = existe("Modifiers.BwmsTesteMod");
@@ -90,7 +91,8 @@ pub(crate) fn tick_arquivos() {
         let tags_esperadas = vec![crate::cname::cname("Weapon"), crate::cname::cname("BwmsTeste")];
         let ok = arma
             && quality == Some(tweak_db_id("Quality.Legendary"))
-            && aparencia == Some(crate::cname::cname("bwms_teste_aparencia"))
+            && aparencia == Some(crate::cname::cname("bwms_teste_aparencia_!black"))
+            && nome_aparencia.as_deref() == Some("bwms_teste_aparencia_!black")
             && tags.as_ref() == Some(&tags_esperadas)
             && base_depois == Some(base_quality)
             && base_quality != 0
@@ -100,7 +102,7 @@ pub(crate) fn tick_arquivos() {
             && arma2
             && quality2 == Some(tweak_db_id("Quality.Epic"));
         crate::log_veredito(&format!(
-            "[tdbf] VEREDITO-TDBF YAML: clone da arma {arma}, quality {quality:x?} (Legendary {:#x}), appearanceName {aparencia:x?}, tags \
+            "[tdbf] VEREDITO-TDBF YAML: clone da arma {arma}, quality {quality:x?} (Legendary {:#x}), appearanceName {aparencia:x?} {nome_aparencia:?}, tags \
              {tags:x?}; base intacto {base_quality:#x} -> {base_depois:x?}; clone do stat modifier (classe fora da lista antiga) {modificador}, \
              statType {stat_mod:x?} = base {stat_base:x?}; .tweak: clone {arma2}, quality {quality2:x?} (Epic {:#x}); buffer de valores (capacidade, \
              em uso, livre) antes {folga_antes:?} depois {folga_depois:?}; arquivos-ok={ok}",

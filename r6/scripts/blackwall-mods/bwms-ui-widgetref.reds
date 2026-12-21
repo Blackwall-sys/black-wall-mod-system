@@ -1,23 +1,7 @@
-// bwms-ui-widgetref.reds — referência de widget (`inkWidgetRef` e as filhas tipadas) a partir de um widget criado pelo mod.
-//
-// O jogo só preenche `inkWidgetRef` pelo editor: é o campo `edit` de um controller, ligado ao widget na hora em que a biblioteca é instanciada.
-// Script não tem como montar um pra um widget criado em runtime, e metade da API de UI do jogo (tudo que recebe `inkTextRef`, `inkImageRef`,
-// `inkCompoundRef`...) fica fora do alcance de um mod que monta a própria tela.
-//
-// O struct vanilla tem o campo `widget` no RTTI, mas o script não o declara. A escrita vai pela native `BwmsInkWidgetRefSet` (Rust,
-// `tramp_inkwidgetref_set`, interface/mod.rs), que grava o handle no campo e mais nada. Montada a referência, a API vanilla inteira
-// (`inkWidgetRef.Get`, `SetName`, `SetVisible`, `inkTextRef.SetText`, `inkTextRef.GetFontSize`...) funciona sobre o widget do mod.
-//
-// Uma função por tipo porque o tipo da referência é o que a API vanilla pede: `inkTextRef.SetText` não aceita `inkWidgetRef`.
-// `inkGrid` não existe nesta build do jogo (o `inkGridRef` existe, mas não há widget pra pôr nele), então não há `Grid`.
-// `inkBorder`, `inkCacheWidget` e `inkVirtualCompoundWidget` são abstratos: script não os cria, mas o motor sim, e a referência
-// serve pra instância que o mod achar na árvore.
-
 native func BwmsInkWidgetRefSet(self: script_ref<inkWidgetRef>, widget: ref<inkWidget>) -> Void;
 
 public abstract class BwmsWidgetRef {
 
-    // Liga uma referência que já existe (campo de controller, variável) a outro widget.
     public static func Bind(target: script_ref<inkWidgetRef>, widget: ref<inkWidget>) -> Void {
         BwmsInkWidgetRefSet(target, widget);
     }

@@ -21,6 +21,27 @@ const MODIFICADORES: [(u64, &str, &str); 4] =
     [(CTRL, "ctrl", "Ctrl"), (OPTION, "option", "Option"), (SHIFT, "shift", "Shift"), (CMD, "cmd", "Cmd")];
 const MASCARA: u64 = CTRL | OPTION | SHIFT | CMD;
 const ESC: u16 = 53;
+const TECLAS_DE_FUNCAO: [u16; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+
+pub(super) fn corresponde_ao_padrao(codigo: u16, mods: u64, caracteres: &str) -> bool {
+    // Os códigos das teclas de texto podem produzir outros caracteres conforme o layout.
+    mods & (CMD | CTRL | OPTION) == 0 && (codigo == TECLAS_DE_FUNCAO[0] || matches!(caracteres, "`" | "~" | "˜"))
+}
+
+#[test]
+fn atalho_padrao_respeita_os_caracteres_do_layout() {
+    for (codigo, caracteres) in [(50, "<"), (10, "@"), (50, "'"), (10, "\\"), (50, "ґ"), (10, "§")] {
+        assert!(!corresponde_ao_padrao(codigo, 0, caracteres), "{codigo} {caracteres}");
+    }
+    for caracteres in ["`", "~", "˜"] {
+        assert!(corresponde_ao_padrao(30, SHIFT, caracteres));
+    }
+    assert!(corresponde_ao_padrao(TECLAS_DE_FUNCAO[0], 0, ""));
+    for modificador in [CMD, CTRL, OPTION] {
+        assert!(!corresponde_ao_padrao(TECLAS_DE_FUNCAO[0], modificador, ""));
+        assert!(!corresponde_ao_padrao(50, modificador, "`"));
+    }
+}
 
 /// O `modifierFlags` do evento tem o modificador seguro.
 pub(crate) fn modificador_seguro(mods: u64, modificador: u64) -> bool {
@@ -35,14 +56,17 @@ pub(crate) struct Atalho {
 }
 
 impl Atalho {
-    /// `"ctrl+shift+17"` → atalho; `None` se algum pedaço não é modificador conhecido nem código de tecla, ou se não há tecla.
+    /// Aceita modificadores, códigos do macOS e nomes F1–F12. Precisa de pelo menos uma tecla.
     pub(crate) fn do_texto(texto: &str) -> Option<Atalho> {
         let mut a = Atalho::default();
         for pedaco in texto.split('+').map(|p| p.trim().to_ascii_lowercase()) {
             if let Some((bit, _, _)) = MODIFICADORES.iter().find(|(_, nome, _)| *nome == pedaco) {
                 a.modificadores |= bit;
             } else {
-                let kc: u16 = pedaco.parse().ok().filter(|k| *k < 128)?;
+                let kc = pedaco.parse::<u16>().ok().filter(|k| *k < 128).or_else(|| {
+                    let numero = pedaco.strip_prefix('f')?.parse::<usize>().ok()?;
+                    TECLAS_DE_FUNCAO.get(numero.checked_sub(1)?).copied()
+                })?;
                 if !a.teclas.contains(&kc) {
                     a.teclas.push(kc);
                 }
@@ -78,11 +102,13 @@ fn nome_da_tecla(kc: u16) -> String {
         (46, "M"), (45, "N"), (31, "O"), (35, "P"), (12, "Q"), (15, "R"), (1, "S"), (17, "T"), (32, "U"), (9, "V"), (13, "W"), (7, "X"),
         (16, "Y"), (6, "Z"), (29, "0"), (18, "1"), (19, "2"), (20, "3"), (21, "4"), (23, "5"), (22, "6"), (26, "7"), (28, "8"), (25, "9"),
     ];
-    const ESPECIAIS: [(u16, &str); 25] = [
-        (36, "Enter"), (48, "Tab"), (49, "Espaço"), (51, "Apagar"), (53, "Esc"), (50, "`"), (10, "§"), (122, "F1"), (120, "F2"),
-        (99, "F3"), (118, "F4"), (96, "F5"), (97, "F6"), (98, "F7"), (100, "F8"), (101, "F9"), (109, "F10"), (103, "F11"), (111, "F12"),
+    const ESPECIAIS: [(u16, &str); 13] = [
+        (36, "Enter"), (48, "Tab"), (49, "Espaço"), (51, "Apagar"), (53, "Esc"), (50, "`"), (10, "§"),
         (123, "Esquerda"), (124, "Direita"), (125, "Baixo"), (126, "Cima"), (117, "Delete"), (76, "Enter do teclado numérico"),
     ];
+    if let Some(i) = TECLAS_DE_FUNCAO.iter().position(|k| *k == kc) {
+        return format!("F{}", i + 1);
+    }
     LETRAS
         .iter()
         .chain(ESPECIAIS.iter())
@@ -118,6 +144,11 @@ impl Teclado {
 
     pub(crate) fn gravar(&mut self) {
         self.gravando = Some(Atalho::default());
+    }
+
+    fn perdeu_foco(&mut self) {
+        self.seguras.clear();
+        self.gravando = None;
     }
 
     /// Tecla desceu (`NSEventTypeKeyDown`). A repetição de uma tecla já segura não alterna de novo.
@@ -203,7 +234,7 @@ pub(crate) fn evento(tipo: usize, kc: u16, mods: u64) -> Efeito {
         if let Efeito::Gravado(a) = &efeito {
             e.erro = gravar_texto(CHAVE, &a.texto(), COMENTARIO)
                 .err()
-                .map(|err| format!("Não consegui gravar o atalho no bwms.toml ({err}). Confira se a pasta red4ext do jogo aceita escrita."));
+                .map(|err| err.to_string());
             e.atalho = Some(a.clone());
         }
         efeito
@@ -223,18 +254,33 @@ pub(crate) fn iniciar_gravacao() {
     });
 }
 
+pub(crate) fn cancelar_gravacao() {
+    if let Ok(mut e) = ESTADO.lock() {
+        e.teclado.gravando = None;
+    }
+}
+
+pub(crate) fn perdeu_foco() {
+    if let Ok(mut e) = ESTADO.lock() {
+        e.teclado.perdeu_foco();
+    }
+}
+
 pub(crate) fn gravando() -> bool {
     com_estado(|e| e.teclado.gravando.is_some()).unwrap_or(false)
 }
 
 /// Rótulo do atalho em uso, para a aba Mods.
-pub(crate) fn rotulo() -> String {
-    com_estado(|e| e.atalho.as_ref().map(Atalho::rotulo)).flatten().unwrap_or_else(|| "` ou F1".to_string())
+pub(crate) fn rotulo(idioma: crate::localizacao::IdiomaDaInterface) -> String {
+    com_estado(|e| e.atalho.as_ref().map(Atalho::rotulo)).flatten().unwrap_or_else(|| idioma.texto("` ou F1", "` or F1", "` 或 F1").to_string())
 }
 
-/// Erro da última gravação no `bwms.toml`, em PT-BR com a ação sugerida.
-pub(crate) fn erro() -> Option<String> {
-    com_estado(|e| e.erro.clone()).flatten()
+/// Erro da última gravação no `bwms.toml`, no idioma da interface com o detalhe do sistema.
+pub(crate) fn erro(idioma: crate::localizacao::IdiomaDaInterface) -> Option<String> {
+    let erro = com_estado(|e| e.erro.clone()).flatten()?;
+    let inicio = idioma.texto("Não consegui gravar o atalho no bwms.toml", "Could not save the shortcut in bwms.toml", "无法将快捷键保存到 bwms.toml");
+    let acao = idioma.texto("Confira se a pasta red4ext do jogo aceita escrita.", "Check that the game's red4ext folder is writable.", "请检查游戏的 red4ext 文件夹是否可写。");
+    Some(format!("{inicio} ({erro}). {acao}"))
 }
 
 #[cfg(test)]
@@ -254,6 +300,21 @@ mod teste {
         assert_eq!(Atalho::do_texto("ctrl+tecla"), None);
         assert_eq!(Atalho::do_texto("200"), None);
         assert_eq!(Atalho::do_texto("17+12").map(|a| a.teclas), Some(vec![12, 17]));
+        let f8 = Atalho::do_texto("CTRL+F8").expect("atalho por nome");
+        assert_eq!(f8.texto(), "ctrl+100");
+        assert_eq!(f8.rotulo(), "Ctrl + F8");
+        assert_eq!(Atalho::do_texto("F0"), None);
+        assert_eq!(Atalho::do_texto("F13"), None);
+    }
+
+    #[test]
+    fn tecla_solta_em_outro_app_nao_bloqueia_o_proximo_atalho() {
+        let a = Atalho::do_texto("F8").expect("atalho");
+        let mut t = Teclado::novo();
+        assert_eq!(t.desceu(17, 0, Some(&a)), Efeito::Segue);
+        t.gravar();
+        t.perdeu_foco();
+        assert_eq!(t.desceu(100, 0, Some(&a)), Efeito::Alterna);
     }
 
     #[test]

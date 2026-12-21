@@ -17,9 +17,12 @@ mod cr2w;
 mod datamap;
 mod extract;
 mod hashes;
+mod penteado_adicional;
 // O `bwms tweak` descomprime a lista de nomes com o mesmo decodificador.
 pub(crate) mod kraken;
+mod slots_cabelo;
 mod time;
+mod troca_de_indice;
 mod writer;
 
 use std::io::{self, BufWriter, Write};
@@ -87,6 +90,10 @@ USO:
     archive-tool locedit <onscreens.json> [<out>]  (edita localização + re-empacota)
     archive-tool pack    <cr2w> <game-path> <out.archive>  (empacota mod .archive)
     archive-tool packdir <pasta> <out.archive>  (empacota uma pasta-mod inteira)
+    archive-tool slots-cabelo <mod.archive> [outro.archive...]
+    archive-tool criar-penteado <manifesto.json> <pasta-nova>
+    archive-tool converter-penteado <replacer.archive> <id> <pasta-nova> [paleta.json] [--fpp <primeira.archive>]
+    archive-tool mover-cabelo <entrada.archive> <feminino|masculino> <origem> <destino> <saida.archive>
     archive-tool extract-one <archive> <game-path> <out>  (1 recurso, sem extrair tudo)
     archive-tool tira-campos <cr2w> <out> <campo>...  (cópia sem os campos no chunk-raiz)
     archive-tool c2dadd  <csv> <out> <linha>...  (adiciona linha a um C2dArray/factory)
@@ -166,6 +173,10 @@ fn despachar(args: &[String]) -> Result<(), String> {
         "locedit" => cmd_locedit(&args[1..]),
         "pack" => cmd_pack(&args[1..]),
         "packdir" => cmd_packdir(&args[1..]),
+        "slots-cabelo" => slots_cabelo::executar(&args[1..]),
+        "converter-penteado" => penteado_adicional::converter(&args[1..]),
+        "criar-penteado" => penteado_adicional::executar(&args[1..]),
+        "mover-cabelo" => slots_cabelo::mover(&args[1..]),
         "extract-one" => cmd_extract_one(&args[1..]),
         "c2dadd" => cmd_c2dadd(&args[1..]),
         "c2dnew" => cmd_c2dnew(&args[1..]),
@@ -903,6 +914,32 @@ fn cmd_cr2wchunk(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn mostrar_c2d_array(campos: &[cr2w::Cr2wField], bloco: &[u8]) {
+    let valor = |nome| campos.iter().find(|f| f.name == nome).map(|f| f.value.as_slice());
+    let headers = valor("headers");
+    let data = valor("data");
+    let (fonte, tabela) = if !bloco.is_empty() {
+        ("bloco do jogo", cr2w::read_c2d_appendix(bloco))
+    } else if let (Some(headers), Some(data)) = (headers, data) {
+        ("campos CR2W, sem bloco do jogo", cr2w::read_c2d_array(headers, data))
+    } else {
+        println!("          C2dArray: sem tabela de linhas");
+        return;
+    };
+    match tabela {
+        Ok((cols, rows)) => {
+            println!("          C2dArray ({fonte}): {} header(s), {} linhas; header=[{}]", cols.len(), rows.len(), cols.join(" ¦ "));
+            for linha in rows.iter().take(3) {
+                println!("             {}", linha.join(" ¦ "));
+            }
+            if !bloco.is_empty() && cr2w::write_c2d_appendix(&cols, &rows) != bloco {
+                println!("          C2dArray: o bloco original não voltou byte a byte");
+            }
+        }
+        Err(e) => println!("          C2dArray ({fonte}): {e}"),
+    }
+}
+
 fn cmd_cr2w(args: &[String]) -> Result<(), String> {
     let path = args
         .first()
@@ -998,30 +1035,8 @@ fn cmd_cr2w(args: &[String]) -> Result<(), String> {
                                                             }
                                                         }
                                                     }
-                                                    // C2dArray (.csv do jogo: factories/stats): dump da tabela.
                                                     if c.class_name == "C2dArray" {
-                                                        let hv = fs.iter().find(|f| f.name == "headers").map(|f| f.value.as_slice());
-                                                        let dv = fs.iter().find(|f| f.name == "data").map(|f| f.value.as_slice());
-                                                        // factory VAZIO = só headers, sem campo `data` (test/quest). O chunk
-                                                        // round-trip byte-exato mesmo assim; só não há linhas p/ dumpar.
-                                                        if hv.is_some() && dv.is_none() {
-                                                            println!("          C2dArray: factory vazio (só headers, 0 linhas — sem campo data)");
-                                                        }
-                                                        if let (Some(hv), Some(dv)) = (hv, dv) {
-                                                            match crate::archive::cr2w::read_c2d_array(hv, dv) {
-                                                                Ok((cols, rows)) => {
-                                                                    println!("          C2dArray: {} header(s), {} linhas; header=[{}]",
-                                                                        cols.len(), rows.len(), cols.join(" ¦ "));
-                                                                    for r in rows.iter().take(3) {
-                                                                        println!("             {}", r.join(" ¦ "));
-                                                                    }
-                                                                    // round-trip: re-encode == valores originais? (prova a leitura)
-                                                                    let (rhv, rdv) = crate::archive::cr2w::write_c2d_array(&cols, &rows);
-                                                                    println!("          C2dArray round-trip: {}", if rhv == hv && rdv == dv { "byte-exato ✓" } else { "DIFERE ✗" });
-                                                                }
-                                                                Err(e) => println!("          C2dArray: {e}"),
-                                                            }
-                                                        }
+                                                        mostrar_c2d_array(&fs, &appendix);
                                                     }
                                                     // SELF-CHECK do writer: re-serializa os campos e compara com o
                                                     // chunk original (byte-exato) — prova o write_chunk_fields no record real.

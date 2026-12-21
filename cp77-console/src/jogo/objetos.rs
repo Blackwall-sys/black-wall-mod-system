@@ -24,10 +24,26 @@ pub(crate) const HANDLE_SOLTA_FRACO_VM: u64 = 0x1_0102_5dc8;
 
 pub(crate) const HANDLE_DESTROI_VM: u64 = 0x1_0102_5e4c;
 
+fn funcoes_de_soltura() -> [usize; 3] {
+    static ENDERECOS: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+    if let Some(&enderecos) = ENDERECOS.get() {
+        return enderecos;
+    }
+    let enderecos = [HANDLE_SOLTA_FRACO_VM, HANDLE_ULTIMA_REF_VM, HANDLE_DESTROI_VM].map(|vm| crate::rebase(vm) as usize);
+    if !enderecos.contains(&0) {
+        let _ = ENDERECOS.set(enderecos);
+    }
+    enderecos
+}
+
 /// Fraco-1 no bloco do handle, pela função do motor ([`HANDLE_SOLTA_FRACO_VM`]); o bloco é liberado quando chega a zero.
 #[inline(always)]
 pub(crate) unsafe fn soltar_fraco(h: *mut [u64; 2]) {
-    let f: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(crate::rebase(HANDLE_SOLTA_FRACO_VM));
+    let [fraco, _, _] = funcoes_de_soltura();
+    if fraco == 0 {
+        return;
+    }
+    let f: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(fraco);
     f(h)
 }
 
@@ -43,10 +59,15 @@ pub(crate) unsafe fn soltar_handle(h: &mut [u64; 2]) {
     let bloco = h[1];
     if bloco != 0 {
         let forte = &*(bloco as *const std::sync::atomic::AtomicU32);
-        if forte.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-            let ultima_ref: unsafe extern "C" fn(*mut [u64; 2]) -> u32 = std::mem::transmute(crate::rebase(HANDLE_ULTIMA_REF_VM));
-            let destroi: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(crate::rebase(HANDLE_DESTROI_VM));
-            soltar_fraco(h);
+        let [fraco, ultima_ref, destroi] = funcoes_de_soltura();
+        if fraco == 0 || ultima_ref == 0 || destroi == 0 {
+            // Sem a sequência de destruição completa, conserva a última referência do objeto.
+            let _ = forte.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n > 1).then(|| n - 1));
+        } else if forte.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let fraco: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(fraco);
+            let ultima_ref: unsafe extern "C" fn(*mut [u64; 2]) -> u32 = std::mem::transmute(ultima_ref);
+            let destroi: unsafe extern "C" fn(*mut [u64; 2]) = std::mem::transmute(destroi);
+            fraco(h);
             if ultima_ref(h) != 0 {
                 destroi(h);
             }
@@ -107,9 +128,13 @@ pub(crate) unsafe fn destravar_fraco(rc: u64) {
 /// Handle forte do objeto (`ISerializable` com auto-referência) pelo construtor do motor (`0x1010b0e90`, sret).
 pub(crate) unsafe fn handle_forte_de(obj: *mut u8) -> [u64; 2] {
     let mut h = [0u64; 2];
+    let f = crate::rebase(HANDLE_DO_OBJETO_VM);
+    if f.is_null() {
+        return h;
+    }
     core::arch::asm!(
         "blr {f}",
-        f = in(reg) crate::rebase(HANDLE_DO_OBJETO_VM) as u64,
+        f = in(reg) f as u64,
         in("x0") obj as u64,
         in("x8") h.as_mut_ptr() as u64,
         clobber_abi("C"),
@@ -159,5 +184,15 @@ mod tests {
         assert_eq!(h, [0, 0]);
         assert_eq!(bloco, [1, 1]);
         assert_eq!(CICLO_OBJ.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sem_rotina_do_motor_conserva_a_ultima_referencia() {
+        assert!(funcoes_de_soltura().contains(&0));
+        let mut bloco = [1u32, 1u32];
+        let mut h = [0x1234u64, bloco.as_mut_ptr() as u64];
+        unsafe { soltar_handle(&mut h) };
+        assert_eq!(h, [0, 0]);
+        assert_eq!(bloco, [1, 1]);
     }
 }

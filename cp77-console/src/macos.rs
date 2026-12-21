@@ -55,6 +55,7 @@ extern "C" {
     pub(crate) static mach_task_self_: MachPort;
     pub(crate) fn mach_vm_read_overwrite(task: MachPort, address: u64, size: u64, data: u64, out_size: *mut u64) -> KernReturn;
     pub(crate) fn mach_vm_protect(task: MachPort, address: u64, size: u64, set_max: i32, new_prot: i32) -> KernReturn;
+    pub(crate) fn mach_vm_write(task: MachPort, address: u64, data: usize, count: u32) -> KernReturn;
     pub(crate) fn mach_vm_allocate(target_task: MachPort, address: *mut u64, size: u64, flags: i32) -> KernReturn;
 
     pub(crate) fn sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
